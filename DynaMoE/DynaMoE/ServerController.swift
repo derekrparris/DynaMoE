@@ -2216,10 +2216,16 @@ final class ServerController: ObservableObject {
                 let grids = try vision.images.map { image in
                     try NemoChonkVisionPixels.grid(width: image.width, height: image.height)
                 }
-                promptTokenCount = NemoChonkVisionBinder.pricedPromptTokens(
-                    promptTokenIds: promptTokenIds, grids: grids,
-                    imageTokenID: visionSpec.imageTokenID
-                )
+                do {
+                    promptTokenCount = try NemoChonkVisionBinder.pricedPromptTokens(
+                        promptTokenIds: promptTokenIds, grids: grids,
+                        imageTokenID: visionSpec.imageTokenID
+                    )
+                } catch {
+                    throw ServerAPIError.badRequest(
+                        "The attached image could not be placed in the prompt: \(error.localizedDescription)"
+                    )
+                }
             } else if engine.promptModelConfig?.isInkling2Model == true {
                 // One placeholder per picture expands to one marker per 40-pixel
                 // cell, and the grids on the turns are in the order the renderer

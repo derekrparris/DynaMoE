@@ -187,6 +187,11 @@ nonisolated public enum NemoChonkTurn: Sendable, Equatable {
     /// An assistant turn: optional reasoning (`[THINK]...[/THINK]`), optional
     /// content, and zero or more tool calls (`[TOOL_CALLS]name[ARGS]{json}`).
     case assistant(reasoning: String?, content: String?, calls: [NemoChonkToolCall] = [])
+    /// An assistant turn whose body is already the model's own generation, to
+    /// be replayed byte-for-byte with only the turn closer appended. Used by
+    /// the history rebuild when the raw generation was stored beside the
+    /// trimmed display fields, so splitting/re-rendering cannot move the pin.
+    case assistantRaw(String)
     /// A tool RESULT: `[TOOL_RESULTS]content[/TOOL_RESULTS]`.
     ///
     /// `imageCount` is the number of pictures the result carries (a
@@ -201,7 +206,7 @@ nonisolated public enum NemoChonkTurn: Sendable, Equatable {
         switch self {
         case .system: return "system"
         case .user: return "user"
-        case .assistant: return "assistant"
+        case .assistant, .assistantRaw: return "assistant"
         case .toolResult: return "tool"
         }
     }
@@ -351,7 +356,7 @@ nonisolated public struct NemoChonkPrompt: Sendable {
                         output += text
                     }
                 }
-            case .user, .assistant, .toolResult:
+            case .user, .assistant, .assistantRaw, .toolResult:
                 if !toolsEmitted {
                     if !tools.isEmpty { output += try toolDeclarationBlock(tools) }
                     toolsEmitted = true
@@ -497,6 +502,13 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             }
             // A completed assistant turn ends with EOS, with no space.
             return output + markers.endOfText
+        case .assistantRaw(let raw):
+            // The model's own bytes, closed exactly once: the runner strips the
+            // EOS from the raw generation it returns, so the closer is added
+            // here; a caller that kept one already must not get a second.
+            return raw.hasSuffix(markers.endOfText)
+                ? raw
+                : raw + markers.endOfText
         case .toolResult(let content, let imageCount):
             // The payload is somebody else's bytes, so every image marker in
             // it is neutralized: a `file_read` of a file that spells `[IMG]`

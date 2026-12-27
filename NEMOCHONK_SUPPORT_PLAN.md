@@ -13,7 +13,7 @@ template. The Thinking menu offers the checkpoint's own ladder
 explicit `reasoning_effort` beats it on the server path. Phase 5 is DONE: the
 host half (prefix reuse, the memory plan, the chunked-prefill gates) and the
 device half
-(`NemoChonkMetalForward` with 25 Metal kernels, the 47.92 GB expert arena) are
+(`NemoChonkMetalForward` with 40 `nemo_*` kernels, the 47.92 GB expert arena) are
 built, and the device graph matches the host at every block on the host's own
 calibrated bars. Phase 6 is DONE: the Pixtral tower, the image token grid,
 the prompt layout, the `[IMG]` marker in both entry points, and the vision
@@ -261,52 +261,52 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 
 ### 3.1 Files
 
-`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 12,773 lines:
+`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 13,567 lines:
 
 | File | Lines | Responsibility |
 |---|---|---|
-| `NemoChonkConfig.swift` | 1,318 | Strict `params.json` decoder, block schedule, cache-size formulas, the fail-closed value pass |
-| `NemoChonkWeights.swift` | 322 | Name-based tensor catalog, `requiredTensors`, `validate` |
-| `NemoChonkElement.swift` | 231 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
+| `NemoChonkConfig.swift` | 1,545 | Strict `params.json` decoder, block schedule, cache-size formulas, the fail-closed value pass |
+| `NemoChonkWeights.swift` | 361 | Name-based tensor catalog, `requiredTensors`, `validate` |
+| `NemoChonkElement.swift` | 237 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
 | `NemoChonkSnapshotWeights.swift` | 448 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
 | `NemoChonkForward.swift` | 1,091 | The 40-block host reference graph |
-| `NemoChonkPreflight.swift` | 226 | Prompt fit, vision tower presence, shard truncation |
+| `NemoChonkPreflight.swift` | 242 | Prompt fit, vision tower presence, shard truncation |
 | `NemoChonkConformance.swift` | 190 | 14 numeric-rule gates |
-| `NemoChonkPrompt.swift` | 621 | v15 prompt renderer, `NemoChonkEffort` |
-| `NemoChonkReply.swift` | 539 | v15 reply splitter (append-only walker) |
-| `NemoChonkTurn.swift` | 534 | Turn runner over a position-forward protocol, including the head skip and the prefill block |
-| `NemoChonkEngine.swift` | 79 | Host-forward budget arithmetic: per-position bytes, fixed state, affordable context (delegates to the plan) |
-| `NemoChonkExpertArena.swift` | 1,183 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule, miss-composition counters |
-| `NemoChonkMemoryPlan.swift` | 489 | Cache and arena sizing from the checkpoint's own geometry |
-| `NemoChonkMetalForward.swift` | 4,075 | The device graph: 40 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU, the slot-major block path (`forwardBlock`), the stage-timing instrument |
+| `NemoChonkPrompt.swift` | 652 | v15 prompt renderer, `NemoChonkEffort` |
+| `NemoChonkReply.swift` | 735 | v15 reply splitter (append-only walker) |
+| `NemoChonkTurn.swift` | 541 | Turn runner over a position-forward protocol, including the head skip and the prefill block |
+| `NemoChonkEngine.swift` | 103 | Budget arithmetic: per-position bytes, fixed state, affordable context (delegates to the plan) |
+| `NemoChonkExpertArena.swift` | 1,225 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule, miss-composition counters |
+| `NemoChonkMemoryPlan.swift` | 524 | Cache and arena sizing from the checkpoint's own geometry |
+| `NemoChonkMetalForward.swift` | 4,226 | The device graph: 40 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU, the slot-major block path (`forwardBlock`), the stage-timing instrument |
 | `NemoChonkToolDialect.swift` | 185 | The v15 call contract (`[TOOL_CALLS]name[ARGS]{json}`), freeze predicate |
 | `NemoChonkVision.swift` | 885 | The Pixtral tower from the checkpoint's own vision tensors |
-| `NemoChonkVisionBinding.swift` | 357 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
+| `NemoChonkVisionBinding.swift` | 377 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 23 files, 263 cases:
+Tests — 23 files, 277 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
-| `NemoChonkPromptTests.swift` | 46 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling, empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence |
-| `NemoChonkReplyTests.swift` | 18 | thinking/answer split, canonical call blocks, append-only across every prefix |
-| `NemoChonkTurnTests.swift` | 14 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip |
-| `NemoChonkFormatterTests.swift` | 17 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip |
+| `NemoChonkPromptTests.swift` | 48 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling (including the integral-double distinction), empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence |
+| `NemoChonkReplyTests.swift` | 20 | thinking/answer split, canonical call blocks, append-only across every prefix, the closer shed once, the gesture guard's marker-built regex |
+| `NemoChonkTurnTests.swift` | 15 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip, image turns never resuming a prefix |
+| `NemoChonkFormatterTests.swift` | 21 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip, raw-generation verbatim replay and session round-trip |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
 | `NemoChonkEngineTests.swift` | 13 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the real turn (opt-in, 102 s) |
 | `NemoChonkElementTests.swift` | 15 | BF16 round-to-nearest-even, E4M3 symmetry/saturation/idempotence, the UE8M0 byte, the E2M1 nibble order |
-| `NemoChonkMemoryPlanTests.swift` | 8 | Cache and arena sizing, the affordable context |
+| `NemoChonkMemoryPlanTests.swift` | 9 | Cache and arena sizing, the affordable context, host decoded-matrix and vision-float charges, catalog-less fallback parity |
 | `NemoChonkPrefixReuseTests.swift` | 7 | Prefix reuse, rollback, the commit count |
 | `NemoChonkExpertArenaTests.swift` | 7 | The arena's capacity rule and its measured hit rate (opt-in) |
-| `NemoChonkExpertReuseTests.swift` | 1 | Expert reuse across a visit (opt-in) |
-| `NemoChonkDeviceParityTests.swift` | 8 | Device against host at every block (opt-in); the block path against the per-position path and a block of one bit-identical to `forwardToken` (opt-in); the grouped expert schedule with the arena installed bit-identical to the per-group one, and dispatching fewer kernels (opt-in); the kernel list and the 16-byte staging rule need no checkpoint |
+| `NemoChonkExpertReuseTests.swift` | 2 | Expert reuse across a visit (opt-in) |
+| `NemoChonkDeviceParityTests.swift` | 9 | Device against host at every block (opt-in); the block path against the per-position path and a block of one bit-identical to `forwardToken` (opt-in); the grouped expert schedule with the arena installed bit-identical to the per-group one, and dispatching fewer kernels (opt-in); the group reduce's selection-order arithmetic, the kernel list and the 16-byte staging rule need no checkpoint |
 | `NemoChonkDeviceResumeTests.swift` | 2 | Follow-up and cancelled-turn resume on the device graph (opt-in) |
 | `NemoChonkPreparationWindowTests.swift` | 2 | The `.preparing` / `.registering` window a model switch waits for |
 | `NemoChonkToolDialectTests.swift` | 20 | The v15 call contract, canonicalization, the freeze predicate |
 | `NemoChonkToolTurnTests.swift` | 12 | Real tool turns and multi-step agent continuations (opt-in) |
 | `NemoChonkReleaseGateTests.swift` | 7 | Both API protocols over a real listening server: text, tools, images, stop handling, queue, cancellation (opt-in) |
 | `NemoChonkVisionTests.swift` | 19 | Pixels, tiles, the grid, span pricing and order, and the tower's own rules (GELU tanh, RMSNorm variant B, the RoPE table, half-to-even rounding) |
-| `NemoChonkVisionBindingTests.swift` | 6 | The binding: marker placement, the span cache, the digest |
-| `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
+| `NemoChonkVisionBindingTests.swift` | 8 | The binding: marker placement, the span cache and its grid-keyed key, the digest, placeholder-count refusal |
+| `NemoChonkVisionGateTests.swift` | 9 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation, out-of-order range refusal (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
 | `NemoChonkStageTimingTests.swift` | 27 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, threadgroup width, float4 and register-resident forms, the arena fill's share and overlap, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the wide-residual threadgroup width and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
@@ -426,6 +426,15 @@ What is still open, named rather than implied:
    which `ThinkingEffort`'s two cases cannot carry today. The in-app menu is
    the surface that matters for running the model in DynaMoE, and it has the
    full ladder; serving `max` to another client is deferred, not scheduled.
+
+The P3 remainder the review at `351ef53` listed — the memory plan's host decoded
+matrix cache and vision floats, the catalog-less fallback's `router_biases`
+width, the grouped reduce's selection order, the closer shed once, `place`'s
+range check, the priced length's placeholder check, the grid-keyed row cache,
+prefix zeroing on image turns, the expanded `TurnPrepInfo` count, integral
+doubles in `pythonJSON`, the marker-built gesture regex, the append-only
+unrecognized frame and the stale docs — is closed in the round at the end of
+this document; nothing in the list above changed.
 
 ## 4. Implementation phases
 
@@ -1445,9 +1454,9 @@ from that pass, in the order the operator wants them worked:
    Gates: `testTheBlockPathMatchesThePerPositionPath` (router ids exact,
    indexer rows exact, argmax and top-5 exact, logits max abs 0.0, hidden 0.0),
    `testABlockOfOneIsBitIdenticalToForwardToken`, the host parity gate, both
-   resume gates, and the full NemoChonk suite (47 + 84 cases green; one
-   pre-existing failure in `NemoChonkToolDialectTests`, confirmed on a clean
-   tree).
+   resume gates, and the full NemoChonk suite (47 + 84 cases green; the one
+   `NemoChonkToolDialectTests` case that was red on a clean tree then,
+   `testAStrayThinkCloserIsDroppedNotRendered`, now passes at HEAD).
 2. **`nemo_gdp_householder` at 13 GB/s -- ATTEMPTED, REVERTED, and the
    reason is the finding.** The reshape the plan proposed (one threadgroup per
    (head, row), lanes striding `qkDim`, `simd_sum` for `u` and the read) is
@@ -2412,8 +2421,8 @@ the wrong JSON TYPE as well as a wrong value. The converted MXFP8 buffers ARE
 charged in the memory plan (`convertedWeightBytes`, 2,466,250,752 B = the 104
 `layers.*` `qscale_weight` tensors; the 8 `mtp*` ones are excluded because
 `requiredTensors` enumerates no `mtp_*` tensor). The plan's own numbers and
-test inventory are current as of the round below, and `NemoChonkConformance`
-is in the test matrix.
+the test inventory are current as of the follow-up round at the end of this
+document, and `NemoChonkConformance` is in the test matrix.
 
 What is still open, and is not a defect the decoder can refuse:
 
@@ -2423,6 +2432,11 @@ What is still open, and is not a defect the decoder can refuse:
 - `dsa.fp8_indexer`/`fp8_kv_cache` are refused when false but the published
   `true` is not modeled: the FP32 indexer and the FP32 sparse K/V are the
   recorded gap, not something a `params.json` can opt out of.
+
+Closed since this list was written: the P3 remainder, item 10 (the raw
+generation stored beside the trimmed message) and item 5's bindings half, in
+the round at the end of this document. The bullets above were re-checked at
+HEAD and still stand.
 
 ### The PR #144 re-review: the overlapped fill's own pin, and the rest
 
@@ -2592,6 +2606,148 @@ Both new gates were PROBED: with the escape undo disabled
 check disabled `testAnUnreadRootValueOfTheWrongTypeIsRefusedByName` fails with
 "did not throw an error" for every case. Both fixes were restored and rebuilt
 green afterwards.
+
+### The PR #144 review at `351ef53`, closed: the still-open list (2026-12-27)
+
+The review's "Still open from the review" list had three heads — item 10, the
+main-actor half of item 5, and the P3 remainder — and all three are closed
+here. Each is fixed at its root and paired with a gate; the opt-in
+real-checkpoint suites the kernel change touches are listed under "Not
+verified" below.
+
+**Item 10 — the raw generation, stored beside the trimmed message.**
+The rebuild trimmed every stored message's content and reasoning and reduced an
+empty `[THINK][/THINK]` to `nil`, so `[THINK]plan[/THINK]\nAnswer` rebuilt as
+`[THINK]plan[/THINK]Answer</s>` — a byte mismatch against the recorded raw
+generation that stopped `findCommonPrefix` and re-prefilled the whole
+conversation. `ChatMessage.rawGeneration` (`String?`, default nil, older
+session files decode with nil) now holds the model's own bytes,
+`ConversationTurn.verbatimAssistantRendering` makes the NemoChonk branch of
+`ChatPromptFormatter.formatConversation` append `.assistantRaw(text)` instead of
+rebuilding, and `NemoChonkPrompt.render` closes it with `markers.endOfText`
+exactly once (a suffix test, so a raw that already ends with it is not closed
+twice). `ContentView` records `frame.rawText` for the streaming frame and the
+final decoded text at finalization (nil for an empty reply, so a turn that said
+nothing is not given a closer it never emitted) and resets it on the
+empty-reply path. `AgentBackendMessage.assistant` carries `rawText` through
+`HeadlessAgentLoop` and `LocalAgentBackend.conversationTurns` replays the
+verbatim turn when the backend kept it (`CloudAgentBackend`'s wire has no such
+slot and passes nil). Gates: `testARawAssistantTurnReplaysByteForByteBesideTheTrimmedDisplay`,
+`testARawAssistantTurnIsClosedExactlyOnce`,
+`testChatMessageStoresItsRawGenerationAndOlderFilesDecode`,
+`testTheSubagentRebuildUsesTheRawGenerationWhenTheBackendKeptIt`; the
+`CloudAgentBackendLogicTests`/`LocalAgentBackendLogicTests`/`SubagentLoopTests`
+call sites moved to the four-field shape.
+
+**Item 5's main-actor half — the bindings are `nonisolated`.**
+The generated bindings carried no isolation, so under this target's
+`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` a `nonisolated` caller still warned
+about every tokenizer call. `core/src/bin/uniffi-bindgen.rs` now wraps
+`uniffi::uniffi_bindgen_main()` and, for a Swift generation, prefixes every
+unindented declaration line with `nonisolated `. A line counts as a declaration
+only when one of the keywords is on THAT line, because the generated output
+places `public` alone on a line (`GeneratedFFI/dynamoe_core.swift:1761`) and a
+keyword-anywhere test produced `nonisolated public nonisolated enum`. Both
+checked-in copies are regenerated and byte-identical (133 annotated lines),
+`CompletionEngine.tokenize` / `tokenizeOrdinary` / `detokenize` are
+`public nonisolated`, and `ChatDetailView.updateTokenCount` encodes through
+`Task.detached(priority: .utility)` so a long prompt no longer blocks the main
+actor for the token count.
+
+**P3 remainder.**
+
+- **Memory plan.** `NemoChonkMemoryPlan` gained `hostMatrixCacheBytes` and
+  `visionDecodedBytes`, summed into `fixedBytes` only when asked
+  (`hostMatrixCacheBytes:` argument, `includesVisionDecodedWeights:`). The
+  engine passes `NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit`
+  when it is going to run the host forward (the device was disabled or failed
+  to build, and the plan is recomputed after that attempt), and charges the
+  vision tower's floats (tensor shape product x 4) when the turn carries
+  images; the catalog-less fallback prices
+  `router_biases` at 4 bytes (F32 in the checkpoint, not BF16). Gate:
+  `testTheHostMatrixCacheAndDecodedVisionAreChargedOnlyWhenAsked`.
+- **Grouped MXFP4 reduce.** The "bit-identical" claim only held at `slots == 1`
+  because a per-position pass sums a slot's experts in router-selection order
+  while the grouped and bySlot paths summed in first-appearance group order.
+  Rather than weaken the claim, `nemo_mxfp4_group_reduce` takes a
+  `slotGroupOrder` table (slot x `expertsPerSlot`, built by
+  `NemoChonkMetalForward.writeGroupSlotOrder`) and sums
+  `partials[(group*8 + slot)*width + d]` over `k < expertsPerSlot`, and
+  `nemo_mxfp4_down_accumulate_slots_t` takes the slot's `group` and writes its
+  own partial row instead of `+=` into a shared one. The bySlot path now clears
+  a grouped accumulator and reduces through the same helper. Gate:
+  `testTheGroupReduceSumsInTheSlotsSelectionOrder` (no checkpoint; dispatches
+  the kernel on a table whose order turns `1e16, 1.0, -1e16` into `1.0`).
+- **The closer shed once.** `NemoChonkReply.hasMarker` now counts
+  `markers.endOfText`, so `Hello</s>` is recognized and the closer is dropped
+  instead of rendering `</s></s>`. Gate:
+  `testAnAnswerThatEndsWithTheCloserShedsItOnce`.
+- **The append-only frame.** The unrecognized early return emits `String(rest)`
+  — the walker's own leading-framing-stripped view — so the frame where the
+  first marker arrives no longer shrinks relative to the frame before it; the
+  `"  Hello [THINK]plan[/THINK]answer"` case is in the append-only gate.
+- **Placement.** `place` refuses out-of-order/overlapping ranges
+  (`spanRangeOutOfOrder`) and a span/grid count mismatch; `placeMixed`'s tail
+  refusal reports `placeholders:`/`images:` with the correct subtraction; and
+  `pricedPromptTokens` is `throws` and refuses `placeholderCountMismatch`.
+  Gates: `testPlaceRefusesOutOfOrderRangesAndMixedReportsItsCounts`,
+  `testThePricedLengthRefusesAPlaceholderCountMismatch`.
+- **Grid-keyed row cache.** `CompletionEngine.nemoChonkVisionRowKey` includes
+  the grid (`tokenRows x tokenColumns`), so two resize grids of one image cannot
+  share rows. Gate: `testTheRowCacheKeyIncludesTheGrid`.
+- **Image turns never resume.** `NemoChonkTurnRunner.run` zeroes `prefixTokens`
+  when `imageRows` is non-empty (the pin is keyed on token ids, and two
+  pictures have identical ids). Gate: `testAnImageTurnDoesNotReuseAPrefix`.
+- **Expanded prompt count.** `TurnPrepInfo.promptTokenCount` is the expanded
+  `nemoTurnPromptIds.count`, not the placeholder count.
+- **Integral doubles.** `MCPJSONValue(any:)` classifies with
+  `CFNumberIsFloatType`, so JSON `1.0` stays `.double` and `pythonJSON` renders
+  `1.0` rather than `1`. Gate:
+  `testAnIntegralDoubleSurvivesDecodingAndRendersWithADot`.
+- **The gesture guard's marker.** `AgentHarness.responseTextWithoutToolCalls`
+  builds its `[TOOL_CALLS]` arm from
+  `NemoChonkPromptMarkers.familyDefault.toolCalls` instead of a literal. Gate:
+  `testTheGestureGuardStripsAFamilyCallBuiltFromTheMarker`. Its sibling
+  marker-blind regex feeding `responseHasAnswer` is deliberately left alone —
+  a different consumer that deserves its own gate.
+- **Docs.** The PR body's "1 pre-existing failure" bullet, the
+  `NemoChonkEngine.swift` header (both executors hold Float rows), the file and
+  test tables in section 3.1, and the "Still open" pointers above were updated.
+
+**A regression the last round left, found by re-running the stage suite.**
+`74ee4dd` made `reset()` clear `recordedRouterSelections` (the right rule: the
+recording belongs to a sequence, not the executor), and that broke
+`testTheRouterFlushShareOfTheWall`'s replay arm — the test captures a routing
+once, then calls `reset()` before every arm, so the skip arm replayed nothing,
+ran no routed expert and read 0 bytes against 9.61 GB. The suite was not run
+for `74ee4dd`, so nothing saw it. The executor gained
+`recordedRouterSelectionsSnapshot` (a read/write seam, diagnostic like
+`recordsRouterSelections`), and the test puts the captured list back after each
+reset. The test's own `bytes[0] == bytes[1]` assertion is the gate.
+
+**The tally.** `cargo test` 37/37. Fast NemoChonk suites (8 classes)
+153/153. The engine/parity/conformance/prefix/preparation/vision batch: 63
+executed, 1 skipped, 1 failure that was fixed and re-run green 1/1 (so 62
+passed). The backend/subagent/MCP batch: 245 executed, 2 skipped, 0 failures.
+The two `DynaMoETests` response-stripping cases 2/2. The
+resumed/arena/reuse batch 11/11. `NemoChonkStageTimingTests` 26/27 (743 s);
+the one failure was the `reset()` regression above, fixed and re-run 1/1
+green (`testTheRouterFlushShareOfTheWall`).
+`NemoChonkToolTurnTests` 12/12 (439 s). `NemoChonkReleaseGateTests` 7/7 (77 s).
+`build-for-testing` (`-O`) succeeded; warnings 1,947 -> 1,698 (the bindings'
+`nonisolated` annotations). `Tools/plan_lint.py` 0 findings;
+`Tools/nemochonk_goldens.py --selftest` ok.
+
+**Not verified — please read before merging.** Every suite that could run ran
+here against the published snapshot, including the opt-in real-checkpoint
+ones. Not run: `NemoChonkHostForwardTests` (skipped: the NumPy dump
+`/tmp/nemochonk_host_goldens.json` is absent),
+`NemoChonkEngineTests/testARealTurnRunsThroughTheEngine` (skipped: the opt-in
+marker `/tmp/dynamoe_nemochonk_turn` is absent), and
+`NemoChonkKernelThroughputTests` (the opt-in measurement table; no kernel
+shape changed except the MXFP4 reduce, which the new no-checkpoint gate and
+both schedule-parity gates cover). The two `CloudAgentBackendLogicTests` real
+cloud runs were skipped (no cloud opt-in marker), as expected off the network.
 
 ### What is left
 

@@ -1254,6 +1254,38 @@ struct ContentView: View {
         return body
     }
 
+    /// One assistant turn of a NemoChonk history rebuild: the RAW generation
+    /// when the message stored one, else the best reconstruction from its
+    /// trimmed display parts.
+    ///
+    /// The raw bytes are the only exact answer. `content` and
+    /// `thinkingContent` have been split, trimmed and stripped of an empty
+    /// `[THINK][/THINK]` for the UI, so a turn rebuilt from them can never be
+    /// byte-identical to the generation the pin recorded: `[THINK]plan[/THINK]`
+    /// followed by `\nAnswer` rebuilt without its newline, `[THINK][/THINK]`
+    /// disappeared, and the prefix pin stopped at that turn, re-prefilling the
+    /// whole conversation from the next one onward. The verbatim replay lets
+    /// `NemoChonkPrompt` write the generation as-is and add only the turn
+    /// closer.
+    nonisolated static func nemoChonkRebuiltAssistantTurn(
+        rawGeneration: String?,
+        thinking: String?,
+        content: String,
+        calls: [ToolCallRecord],
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> ChatPromptFormatter.ConversationTurn {
+        if let raw = rawGeneration, !raw.isEmpty {
+            return ChatPromptFormatter.ConversationTurn(
+                role: .assistant, text: raw, verbatimAssistantRendering: true
+            )
+        }
+        return ChatPromptFormatter.ConversationTurn(
+            role: .assistant,
+            text: nemoChonkRebuiltAssistantBody(
+                thinking: thinking, content: content, calls: calls, markers: markers
+            )
+        )
+    }
 
     /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
     /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
@@ -6582,7 +6614,10 @@ struct ContentView: View {
                     ? (nemoChonkVision ? attachmentFragment(for: msg)
                         : Self.localAttachmentNotice(for: msg))
                     : ""
-                guard !cleanMsg.isEmpty || hasReasoning || hasTools || !attachmentNotice.isEmpty
+                let hasRawGeneration = msg.role == .assistant
+                    && !(msg.rawGeneration ?? "").isEmpty
+                guard !cleanMsg.isEmpty || hasReasoning || hasTools || hasRawGeneration
+                    || !attachmentNotice.isEmpty
                 else { continue }
                 if msg.role == .user {
                     // A picture's marker goes FIRST inside the turn (the
@@ -6593,13 +6628,13 @@ struct ContentView: View {
                         : cleanMsg + attachmentNotice
                     turns.append(.init(role: .user, text: body))
                 } else if msg.role == .assistant {
-                    let body = Self.nemoChonkRebuiltAssistantBody(
+                    turns.append(Self.nemoChonkRebuiltAssistantTurn(
+                        rawGeneration: msg.rawGeneration,
                         thinking: msg.thinkingContent,
                         content: cleanMsg,
                         calls: msg.toolCalls ?? [],
                         markers: markers
-                    )
-                    turns.append(.init(role: .assistant, text: body))
+                    ))
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
                         // A tool result that carries pictures (`view_image`):
@@ -10627,6 +10662,7 @@ struct ContentView: View {
         // mid-turn edit cannot move the directory under a running step — the
         // composer pill is disabled for the same reason.
         let turnWorkingDirectory = resolvedWorkingDirectoryURL(for: turnSessionId)
+        let isNemoChonkTurn = modelConfig?.isNemoChonkModel == true
 
         let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
@@ -10730,6 +10766,9 @@ struct ContentView: View {
 
                                 self.sessions[sIdx].messages[mIdx].thinkingContent = combinedThinking
                                 self.sessions[sIdx].messages[mIdx].content = combinedContent
+                                if isNemoChonkTurn, !frame.rawText.isEmpty {
+                                    self.sessions[sIdx].messages[mIdx].rawGeneration = frame.rawText
+                                }
                                 // Keep activity fresh while a turn streams: the
                                 // message timestamp is otherwise frozen at
                                 // placeholder creation, so a long response would
@@ -11029,6 +11068,10 @@ struct ContentView: View {
 
                         self.sessions[sIdx].messages[mIdx].thinkingContent = combinedFinalThinking
                         self.sessions[sIdx].messages[mIdx].content = combinedFinalContent
+                        if isNemoChonkTurn {
+                            self.sessions[sIdx].messages[mIdx].rawGeneration =
+                                finalDecoded.isEmpty ? nil : finalDecoded
+                        }
                         self.sessions[sIdx].messages[mIdx].timestamp = Date()
                         self.sessions[sIdx].messages[mIdx].isThinking = false
                         self.sessions[sIdx].messages[mIdx].tokenCount = tokensGenerated
@@ -11115,6 +11158,7 @@ struct ContentView: View {
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                         self.sessions[sIdx].messages[mIdx].thinkingContent = nil
                         self.sessions[sIdx].messages[mIdx].content = ""
+                        self.sessions[sIdx].messages[mIdx].rawGeneration = nil
                         self.sessions[sIdx].messages[mIdx].tokenCount = 0
                         self.sessions[sIdx].messages[mIdx].isThinking = thinkingEnabled
                     }

@@ -320,6 +320,21 @@ final class NemoChonkTurnTests: XCTestCase {
         XCTAssertEqual(skipping.headlessCalls, [0, 1, 2, 3])
     }
 
+    /// An image turn always starts from position 0 even when the caller passes
+    /// a prefix and the forward reports it can resume.
+    func testAnImageTurnDoesNotReuseAPrefix() throws {
+        let forward = ScriptedForward(script: [0])
+        forward.promptLength = 5
+        forward.canResume = true
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5], prefixTokens: 3,
+            settings: .init(maxTokens: 10), sample: sample, decode: decode,
+            imageRows: [1: [Float](repeating: 0, count: 8)]
+        )
+        XCTAssertEqual(output.prefixTokensReused, 0)
+        XCTAssertEqual(Array(forward.calls.prefix(5)), [0, 1, 2, 3, 4])
+    }
+
     /// A forward that cannot resume ignores the proposal: the prefill runs the
     /// whole prompt.
     func testANonResumableForwardIgnoresTheProposal() throws {

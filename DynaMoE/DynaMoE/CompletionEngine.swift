@@ -308,7 +308,10 @@ public final class CompletionEngine: @unchecked Sendable {
     // Loaded-model state; `configure` is called by the model load/switch path.
     private var summary: ModelSummary?
     private var modelConfig: ModelConfig?
-    private var tokenizer: DynaMoeTokenizer?
+    /// Guarded by `stateLock`: `configure` writes it under the lock and the
+    /// nonisolated tokenize bridges read it under the lock, so the binding's
+    /// nonisolated methods can run off the main actor.
+    nonisolated(unsafe) private var tokenizer: DynaMoeTokenizer?
     private var shardBuffers: [UInt32: MTLBuffer] = [:]
     /// Where each mapped shard's buffer starts inside its file, so a reader that
     /// opens the file (an expert arena's `pread`) can address it after
@@ -540,9 +543,11 @@ public final class CompletionEngine: @unchecked Sendable {
     /// The NemoChonk vision tower, built once per checkpoint and kept.
     private var cachedNemoChonkVision: (path: String, forward: NemoChonkVisionTower)?
 
-    /// Encoded image rows, keyed `snapshot path | image sha256`. A chat turn
-    /// re-renders the whole conversation, so a picture that stays in context
-    /// would otherwise re-run the tower on every turn.
+    /// Encoded image rows, keyed `snapshot path | image sha256 | grid`. A chat
+    /// turn re-renders the whole conversation, so a picture that stays in
+    /// context would otherwise re-run the tower on every turn. The grid is part
+    /// of the key because the tower's rows are produced for a specific grid:
+    /// the same pixels bound at another grid are different rows.
     private var cachedNemoChonkVisionRows: [String: [[Float]]] = [:]
     /// The cache's insertion order, oldest first. A dictionary has no order of
     /// its own, and the eviction used to pick the SHORTEST key (a string-length
@@ -566,6 +571,15 @@ public final class CompletionEngine: @unchecked Sendable {
     /// only when every entry is fresh (a turn with more than `limit` pictures)
     /// does it fall back to the oldest of this turn's own encodes, so the cache
     /// never exceeds `limit`.
+    /// The key for one encoded picture's rows. Empty when the caller supplied
+    /// no digest (nothing addressable to cache under).
+    static func nemoChonkVisionRowKey(
+        path: String, sha256: String, grid: NemoChonkVisionGrid
+    ) -> String {
+        guard !sha256.isEmpty else { return "" }
+        return "\(path)|\(sha256)|\(grid.tokenRows)x\(grid.tokenColumns)"
+    }
+
     static func insertNemoChonkVisionRows(
         _ fresh: [String: [[Float]]],
         freshOrder: [String],
@@ -729,12 +743,12 @@ public final class CompletionEngine: @unchecked Sendable {
     /// Tokenizer bridge for API callers that build their own prompts
     /// (the server owns templating via ChatPromptFormatter).
     ///
-    /// Main-actor isolated, like `DynaMoeTokenizer.encode`/`decode` themselves
-    /// (the generated bindings are unannotated, so this target's default
-    /// isolation applies to them too). A caller that wants the encoding off the
-    /// main actor would have to start at the bindings; making THIS method
-    /// `nonisolated` only moves the warning one level down.
-    public func tokenize(_ text: String) throws -> [UInt32] {
+    /// `nonisolated`: the generated bindings now annotate their declarations
+    /// `nonisolated` (the build's uniffi-bindgen post-processing), and the
+    /// tokenizer is read under `stateLock`, so encoding can run off the main
+    /// actor. Callers that need that (the composer's draft count) do their
+    /// encode on a detached task.
+    public nonisolated func tokenize(_ text: String) throws -> [UInt32] {
         stateLock.lock()
         let tok = tokenizer
         stateLock.unlock()
@@ -750,14 +764,14 @@ public final class CompletionEngine: @unchecked Sendable {
     /// template. Both backends implement it: tekken skips its special-token
     /// scan, and the Hugging Face arm runs its added-token matcher in
     /// `encode_special_tokens` mode.
-    public func tokenizeOrdinary(_ text: String) throws -> [UInt32] {
+    public nonisolated func tokenizeOrdinary(_ text: String) throws -> [UInt32] {
         stateLock.lock()
         let tok = tokenizer
         stateLock.unlock()
         return try tok?.encodeOrdinary(text: text) ?? []
     }
 
-    public func detokenize(_ ids: [UInt32]) -> String {
+    public nonisolated func detokenize(_ ids: [UInt32]) -> String {
         guard !ids.isEmpty else { return "" }
         stateLock.lock()
         let tok = tokenizer
@@ -2174,10 +2188,16 @@ public final class CompletionEngine: @unchecked Sendable {
                                 + "but \(request.images.count) image(s) were attached."
                         )
                     }
-                    nemoPricedPromptTokens = NemoChonkVisionBinder.pricedPromptTokens(
-                        promptTokenIds: request.promptTokenIds, grids: nemoGrids,
-                        imageTokenID: visionSpec.imageTokenID
-                    )
+                    do {
+                        nemoPricedPromptTokens = try NemoChonkVisionBinder.pricedPromptTokens(
+                            promptTokenIds: request.promptTokenIds, grids: nemoGrids,
+                            imageTokenID: visionSpec.imageTokenID
+                        )
+                    } catch {
+                        throw CompletionLaunchError.invalidRequest(
+                            "⚠️ Mistral 5 Nano: \(error)"
+                        )
+                    }
                 case .carriedOnly:
                     // A continuation: the prompt is already expanded, so its
                     // length is its own. The grids are the carried spans' own,
@@ -2223,6 +2243,19 @@ public final class CompletionEngine: @unchecked Sendable {
                     "⚠️ Prompt tokenization produced 0 tokens."
                 )
             }
+            // A picture turn decodes the vision tower's weights into the host
+            // weight source's Float cache; the plan charges that footprint
+            // (when a catalog is present to price it from) alongside the text
+            // terms. A host-fallback turn also charges the decoded-matrix
+            // cache the host forward may fill (up to 24 GiB); a device turn
+            // does not allocate it.
+            let nemoHasImages = !request.images.isEmpty || !nemoCarriedSpans.isEmpty
+            let nemoHostCacheLimit =
+                NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit
+            let nemoDeviceDisabled = UserDefaults.standard.bool(
+                forKey: "dynamoe_nemochonk_device_off"
+            ) || MTLCreateSystemDefaultDevice() == nil
+            var nemoHostMatrixCacheBytes = nemoDeviceDisabled ? nemoHostCacheLimit : 0
 
             // The catalog is the checkpoint's own: every required tensor must be
             // present with the shape the block schedule expects, and no tensor
@@ -2274,20 +2307,24 @@ public final class CompletionEngine: @unchecked Sendable {
             // second, hand-rolled division that ignored `convertedWeightBytes`
             // (2.30 GiB on the published checkpoint), so on a tight budget it
             // over-provisioned by ~120k positions (2.3 GiB / 20,480 B).
-            let ceilingPlan = NemoChonkMemoryPlan.make(
+            var ceilingPlan = NemoChonkMemoryPlan.make(
                 config: nemoConfig, catalog: catalog,
-                contextLength: min(policyCeiling, nemoConfig.maxPositionEmbeddings)
+                contextLength: min(policyCeiling, nemoConfig.maxPositionEmbeddings),
+                hostMatrixCacheBytes: nemoHostMatrixCacheBytes,
+                includesVisionDecodedWeights: nemoHasImages
             )
-            let contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
+            var contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
             // The arena is sized against the plan at the context ACTUALLY
             // provisioned, not at the ceiling: `affordableExpertSlots` charges
             // `fixedBytes` at the plan's own `contextLength`, so a ceiling plan
             // would charge the full 32,768-position cache (671 MB) and
             // under-size the arena on a tight budget.
-            let plan = contextLength == ceilingPlan.contextLength
+            var plan = contextLength == ceilingPlan.contextLength
                 ? ceilingPlan
                 : NemoChonkMemoryPlan.make(
-                    config: nemoConfig, catalog: catalog, contextLength: contextLength
+                    config: nemoConfig, catalog: catalog, contextLength: contextLength,
+                    hostMatrixCacheBytes: nemoHostMatrixCacheBytes,
+                    includesVisionDecodedWeights: nemoHasImages
                 )
 
             // A prompt past the provisioned cache is a REQUEST-SHAPE problem,
@@ -2296,25 +2333,25 @@ public final class CompletionEngine: @unchecked Sendable {
             // tells an SDK to retry). The rule lives in `NemoChonkPreflight`,
             // which is the one place that answers "does this prompt fit, and
             // how much reply is left".
-            let replyBudget: Int
-            do {
-                replyBudget = try NemoChonkPreflight.check(
-                    promptTokens: nemoPricedPromptTokens,
-                    contextLength: contextLength,
-                    requestedReplyTokens: request.sampling.maxTokens
-                )
-            } catch NemoChonkPreflightError.promptTooLong(let prompt, let available) {
-                throw CompletionLaunchError.promptTooLong(
-                    "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its "
-                        + "cache was provisioned for \(available); shorten the prompt."
-                )
-            } catch NemoChonkPreflightError.emptyPrompt {
-                throw CompletionLaunchError.engineNotReady(
-                    "⚠️ Prompt tokenization produced 0 tokens."
-                )
-            } catch {
-                throw error
+            func nemoPreflightReplyBudget(forContextLength length: Int) throws -> Int {
+                do {
+                    return try NemoChonkPreflight.check(
+                        promptTokens: nemoPricedPromptTokens,
+                        contextLength: length,
+                        requestedReplyTokens: request.sampling.maxTokens
+                    )
+                } catch NemoChonkPreflightError.promptTooLong(let prompt, let available) {
+                    throw CompletionLaunchError.promptTooLong(
+                        "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its "
+                            + "cache was provisioned for \(available); shorten the prompt."
+                    )
+                } catch NemoChonkPreflightError.emptyPrompt {
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Prompt tokenization produced 0 tokens."
+                    )
+                }
             }
+            var replyBudget = try nemoPreflightReplyBudget(forContextLength: contextLength)
 
             // Build once per checkpoint and keep it: a fresh forward per turn
             // would drop the resident sequence and re-prefill the conversation.
@@ -2424,6 +2461,30 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
             }
 
+            // The device graph was expected but could not be built: the host
+            // forward widens dense matrices into its bounded cache (up to
+            // 24 GiB, which the plan did not charge when it expected the
+            // device). Charge it now and re-derive the affordable context and
+            // the prompt fit from the same plan arithmetic.
+            if deviceForward == nil, nemoHostMatrixCacheBytes == 0 {
+                nemoHostMatrixCacheBytes = nemoHostCacheLimit
+                ceilingPlan = NemoChonkMemoryPlan.make(
+                    config: nemoConfig, catalog: catalog,
+                    contextLength: min(policyCeiling, nemoConfig.maxPositionEmbeddings),
+                    hostMatrixCacheBytes: nemoHostMatrixCacheBytes,
+                    includesVisionDecodedWeights: nemoHasImages
+                )
+                contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
+                plan = contextLength == ceilingPlan.contextLength
+                    ? ceilingPlan
+                    : NemoChonkMemoryPlan.make(
+                        config: nemoConfig, catalog: catalog, contextLength: contextLength,
+                        hostMatrixCacheBytes: nemoHostMatrixCacheBytes,
+                        includesVisionDecodedWeights: nemoHasImages
+                    )
+                replyBudget = try nemoPreflightReplyBudget(forContextLength: contextLength)
+            }
+
             var forward: NemoChonkCPUForward?
             stateLock.lock()
             if let cached = cachedNemoChonkForward,
@@ -2445,9 +2506,6 @@ public final class CompletionEngine: @unchecked Sendable {
                 )
                 stateLock.unlock()
                 forward = built
-                let plan = NemoChonkMemoryPlan.make(
-                    config: nemoConfig, catalog: catalog, contextLength: contextLength
-                )
                 DiagLog.info(
                     "nemochonk.plan",
                     plan.describe(expertSlots: plan.affordableExpertSlots(physicalGB: physicalGB))
@@ -2515,7 +2573,9 @@ public final class CompletionEngine: @unchecked Sendable {
                 var freshSpans: [String: [[Float]]] = [:]
                 var freshSpanOrder: [String] = []
                 func encodeRows(_ image: TurnImage, grid: NemoChonkVisionGrid) throws -> [[Float]] {
-                    let key = image.sha256.isEmpty ? "" : "\(snapshotDir.path)|\(image.sha256)"
+                    let key = Self.nemoChonkVisionRowKey(
+                        path: snapshotDir.path, sha256: image.sha256, grid: grid
+                    )
                     if !key.isEmpty {
                         stateLock.lock()
                         let hit = cachedNemoChonkVisionRows[key]
@@ -2562,8 +2622,9 @@ public final class CompletionEngine: @unchecked Sendable {
                         rows.append(try encodeRows(request.images[index], grid: nemoGrids[index]))
                         continue
                     }
-                    let key = carried.sha256.isEmpty
-                        ? "" : "\(snapshotDir.path)|\(carried.sha256)"
+                    let key = Self.nemoChonkVisionRowKey(
+                        path: snapshotDir.path, sha256: carried.sha256, grid: nemoGrids[index]
+                    )
                     stateLock.lock()
                     let hit = key.isEmpty ? nil : cachedNemoChonkVisionRows[key]
                     stateLock.unlock()
@@ -2680,7 +2741,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let nemoRunnerReused = nemoImageRows.isEmpty ? reusablePrefix : 0
             let prep = TurnPrepInfo(
                 prefixTokensReused: nemoRunnerReused,
-                promptTokenCount: request.promptTokenIds.count,
+                promptTokenCount: nemoTurnPromptIds.count,
                 effectiveKVPrecision: .fp32,
                 provisionedSequenceLength: contextLength
             )

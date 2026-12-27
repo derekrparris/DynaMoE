@@ -1805,6 +1805,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         try run()
         forward.recordsRouterSelections = false
         let recorded = forward.recordedRouterSelectionCount
+        let recordedSelections = forward.recordedRouterSelectionsSnapshot
         print("🔎 [nemochonk router flush] recorded \(recorded) MoE block selections")
 
         var withFlush: [Double] = []
@@ -1813,6 +1814,9 @@ final class NemoChonkStageTimingTests: XCTestCase {
         for round in 0..<6 {
             for skip in [false, true] {
                 forward.reset()
+                // `reset()` clears the recording (it belongs to the sequence),
+                // so put the captured routing back for both arms to replay.
+                forward.recordedRouterSelectionsSnapshot = recordedSelections
                 arena.evictAll()
                 arena.resetCounters()
                 forward.skipsRouterFlush = skip

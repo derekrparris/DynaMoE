@@ -690,7 +690,7 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             switch message {
             case .user(let text):
                 return ChatPromptFormatter.ConversationTurn(role: .user, text: text)
-            case .assistant(let text, let thinking, let calls):
+            case .assistant(let text, let thinking, let calls, let rawText):
                 let reasoning = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
                 if isInkling2 {
                     // `text` is the turn's visible prose with its call markup
@@ -717,6 +717,15 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                     return ChatPromptFormatter.ConversationTurn(role: .assistant, text: body)
                 }
                 if isNemoChonk {
+                    // The RAW generation replays byte-for-byte when the backend
+                    // kept it: a turn rebuilt from the trimmed display parts
+                    // loses a leading newline and an empty `[THINK][/THINK]`,
+                    // and the pinned prefix stops at that turn.
+                    if let rawText, !rawText.isEmpty {
+                        return ChatPromptFormatter.ConversationTurn(
+                            role: .assistant, text: rawText, verbatimAssistantRendering: true
+                        )
+                    }
                     // Mistral 5 Nano's v15 template writes a completed assistant
                     // turn as `[THINK]...[/THINK]` + text + `[TOOL_CALLS]name[ARGS]{json}`
                     // + `</s>`, and the history rebuild (`ChatPromptFormatter`'s

@@ -618,6 +618,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private let groupSlotIndices: MTLBuffer
     private let groupSlotWeights: MTLBuffer
     private let groupIds: MTLBuffer
+    /// Per-slot group order for the reduce kernel: `[slot][k] -> group` in the
+    /// router's selection order. Both expert schedules reduce through this
+    /// table so their accumulation order is the per-position kernel's.
+    private let groupSlotOrder: MTLBuffer
     /// The per-group activation and down partial: `[group][8][hidden]` and
     /// `[group][8][latent]`, the race-free rows the grouped kernels write.
     private let expertPreGrouped: MTLBuffer
@@ -767,7 +771,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// Every MoE block's selection, in call order, for the router-flush A/B.
     ///
-    /// `recordsRouterSelections` appends; `replaysRouterSelections` reads the
+    /// `recordsRouterSelections` appends; `skipsRouterFlush` reads the
     /// same list back. The point is that both arms then route to the SAME
     /// experts: reusing the previous block's selection instead changes the
     /// arena's hit rate (9.55 GB read against 4.79 GB), and the delta stops
@@ -781,6 +785,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// How many MoE block selections have been recorded.
     public var recordedRouterSelectionCount: Int { recordedRouterSelections.count }
+
+    /// The recorded selections, as a value a diagnostic A/B can keep and put
+    /// back around a `reset()`.
+    ///
+    /// `reset()` deliberately clears the recording -- it belongs to the
+    /// sequence, not the executor -- so an A/B that resets between its arms
+    /// would otherwise replay nothing and read no expert at all. Capturing the
+    /// list once and restoring it after each reset keeps the replay seam's
+    /// promise that both arms route to the same experts. Diagnostic seam, like
+    /// `recordsRouterSelections`.
+    public var recordedRouterSelectionsSnapshot: [[(experts: [Int], weights: [Float])]] {
+        get { recordedRouterSelections }
+        set { recordedRouterSelections = newValue }
+    }
 
     /// Diagnostic seam: do NOT flush after the router -- replay the recorded
     /// selection instead of reading this block's back.
@@ -872,15 +890,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// The per-group form dispatches w1 and w2 once per group (47 groups for a
     /// block of eight, ~84,000 dispatches over a 256-position prefill) and a
     /// launch costs ~3.6 us (w1) / ~5.3 us (w2) of GPU window. The grouped
-    /// form is bit-identical (the arithmetic is the slot kernel's exactly) and
-    /// measured 1.273x of the expert loop isolated.
+    /// form is bit-identical to the per-position kernel (the same arithmetic
+    /// and the reduce sums each slot's partials in its router-selection
+    /// order) and measured 1.273x of the expert loop isolated.
     public var usesGroupedExpertKernels = true
 
     /// Diagnostic seam: run the routed experts through the per-position
     /// kernels instead of the weight-stationary slot kernels.
     ///
-    /// The two are bit-identical (the slot kernel's accumulation order is the
-    /// per-position kernel's), so this is an A/B of the SCHEDULE and nothing
+    /// The two are bit-identical (the slot schedule writes per-group partials
+    /// and reduces them in each slot's router-selection order, the
+    /// per-position kernel's accumulation order), so this is an A/B of the
+    /// SCHEDULE and nothing
     /// else -- the arm that makes `testWhatABlockedPrefillCosts` an interleaved
     /// comparison in one process rather than two runs an hour apart, which is
     /// the only way a 1.6% win survives this machine's run-to-run drift.
@@ -1218,6 +1239,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.groupSlotIndices = try intBuffer(groupCap * Self.maxBlockSlots, "groupSlotIndices")
         self.groupSlotWeights = try floatBuffer(groupCap * Self.maxBlockSlots, "groupSlotWeights")
         self.groupIds = try intBuffer(groupCap, "groupIds")
+        self.groupSlotOrder = try intBuffer(slots * moe.numExpertsPerTok, "groupSlotOrder")
         self.expertPreGrouped = try floatBuffer(
             groupCap * Self.maxBlockSlots * moe.expertHiddenDim, "expertPreGrouped")
         self.routedAccumGrouped = try floatBuffer(
@@ -1722,19 +1744,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         dispatch(encoder, groups: outDim, perGroup: lanes)
     }
 
-    /// The same, for the down projection folded into the accumulator:
-    /// `accum[slot] += slotWeight[i] * (W * input[slot])`.
+    /// The same, for the down projection written to a per-group partial row:
+    /// `partial[group * 8 + slot] = slotWeight[i] * (W * input[slot])`.
     private func encodeExpertDownAccumulateSlots(
         _ encoder: MTLComputeCommandEncoder,
         bank: NemoChonkExpertBank,
         inDim: Int, outDim: Int,
         input: MTLBuffer, accumulator: MTLBuffer,
-        slotIndicesOffset: Int, slotWeightsOffset: Int, slotCount: Int
+        slotIndicesOffset: Int, slotWeightsOffset: Int, slotCount: Int,
+        group: Int
     ) throws {
         var weightOffset = bank.weightOffset
         var scaleOffset = bank.scaleOffset
         var inDimension = UInt32(inDim)
         var outDimension = UInt32(outDim)
+        var groupValue = UInt32(group)
         let lanes = 64
         encoder.setComputePipelineState(
             try pipeline(NemoChonkKernels.mxfp4DownAccumulateSlots(slotCount)))
@@ -1748,6 +1772,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&outDimension, length: 4, index: 7)
         encoder.setBuffer(expertSlotIndices, offset: slotIndicesOffset, index: 8)
         encoder.setBuffer(expertSlotWeights, offset: slotWeightsOffset, index: 9)
+        encoder.setBytes(&groupValue, length: 4, index: 10)
         encoder.setThreadgroupMemoryLength(
             Self.blockReductionStagingBytes(lanes: lanes, slots: slotCount), index: 0)
         dispatch(encoder, groups: outDim, perGroup: lanes)
@@ -3476,13 +3501,61 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                        slots: slots)
     }
 
+    /// Writes the per-slot group order the reduce kernel adds in: each slot's
+    /// selected groups in the router's own selection order. Both `bySlot` and
+    /// the grouped schedule reduce through this table, so their accumulation
+    /// order equals the per-position kernel's.
+    private func writeGroupSlotOrder(
+        _ selections: [(experts: [Int], weights: [Float])],
+        groupIndex: [Int: Int]
+    ) {
+        let stride = max(1, config.moe.numExpertsPerTok)
+        let capacity = Self.maxBlockSlots * stride
+        let pointer = groupSlotOrder.contents().bindMemory(to: Int32.self, capacity: capacity)
+        for slot in 0..<Self.maxBlockSlots {
+            for k in 0..<stride {
+                var entry: Int32 = -1
+                if slot < selections.count, k < selections[slot].experts.count,
+                   let group = groupIndex[selections[slot].experts[k]] {
+                    entry = Int32(group)
+                }
+                pointer[slot * stride + k] = entry
+            }
+        }
+    }
+
+    /// Sums the per-group down partials into the slot accumulator in each
+    /// slot's selection order (`groupSlotOrder`).
+    private func encodeGroupReduce(
+        _ encoder: MTLComputeCommandEncoder,
+        groupCount: Int, slots: Int, width: Int
+    ) throws {
+        var groups = UInt32(groupCount)
+        var slotCount = UInt32(slots)
+        var widthValue = UInt32(width)
+        var expertsPerSlot = UInt32(max(1, config.moe.numExpertsPerTok))
+        encoder.setComputePipelineState(
+            try pipeline(NemoChonkKernels.mxfp4GroupReduce))
+        encoder.setBuffer(routedAccumGrouped, offset: 0, index: 0)
+        encoder.setBuffer(routedAccum, offset: 0, index: 1)
+        encoder.setBuffer(groupSlotOrder, offset: 0, index: 2)
+        encoder.setBytes(&groups, length: 4, index: 3)
+        encoder.setBytes(&slotCount, length: 4, index: 4)
+        encoder.setBytes(&widthValue, length: 4, index: 5)
+        encoder.setBytes(&expertsPerSlot, length: 4, index: 6)
+        dispatch(encoder, threads: slots * width)
+    }
+
     /// The routed experts, weight-stationary: group the block's selections by
     /// expert and dispatch the slot kernel once per group.
     ///
     /// The groups are in first-appearance order, and each group's slot indices
     /// and routing weights go into their own slice of the two host-visible
     /// buffers -- the GPU reads a buffer when it executes, so a shared slice
-    /// would race the groups already encoded.
+    /// would race the groups already encoded. Each group writes its own down
+    /// partial rows and a final reduce sums them in each slot's selection
+    /// order, which is what makes this path bit-identical to the per-position
+    /// kernel for every slot count.
     private func encodeRoutedExpertsBySlot(
         _ encoder: MTLComputeCommandEncoder, ffnIndex: Int,
         selections: [(experts: [Int], weights: [Float])], slots: Int
@@ -3503,6 +3576,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 }
             }
         }
+        guard !groups.isEmpty else { return }
+        writeGroupSlotOrder(selections, groupIndex: groupIndex)
+        try encodeClear(
+            encoder, buffer: routedAccumGrouped,
+            count: groups.count * Self.maxBlockSlots * latent)
         let capacity = slots * moe.numExpertsPerTok * Self.maxBlockSlots
         let indexPointer = expertSlotIndices.contents().bindMemory(
             to: Int32.self, capacity: capacity)
@@ -3542,11 +3620,14 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
             try encodeExpertDownAccumulateSlots(
                 encoder, bank: banks.w2, inDim: hidden, outDim: latent,
-                input: expertPre, accumulator: routedAccum,
+                input: expertPre, accumulator: routedAccumGrouped,
                 slotIndicesOffset: slotIndicesOffset,
-                slotWeightsOffset: slotWeightsOffset, slotCount: slotCount
+                slotWeightsOffset: slotWeightsOffset, slotCount: slotCount,
+                group: g
             )
         }
+        try encodeGroupReduce(
+            encoder, groupCount: groups.count, slots: slots, width: latent)
     }
 
 
@@ -3564,7 +3645,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// appears in 10 groups. The grouped dispatch runs every bucket
     /// concurrently, so the activation and the down partial are indexed by
     /// `(group * 8 + slot)` -- each group owns its own row -- and a final
-    /// reduction sums the per-group partials into `routedAccum[slot]`. The
+    /// reduction sums the per-group partials into `routedAccum[slot]` in each
+    /// slot's OWN router-selection order (`groupSlotOrder`), so the result is
+    /// bit-identical to the per-position kernel for every slot count. The
     /// first version wrote the shared slot and differed on 4,608 of 6,144
     /// accumulator floats.
     private func encodeRoutedExpertsGrouped(
@@ -3591,6 +3674,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
         }
         guard !groups.isEmpty else { return }
+        writeGroupSlotOrder(selections, groupIndex: groupIndex)
 
         // Bucket the groups by slot count S: the kernel is templated on S, so
         // one dispatch per S is what keeps the accumulator in registers.
@@ -3842,18 +3926,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             dispatch(encoder, groups: latent * bucketCount, perGroup: lanes)
         }
 
-        // Sum the per-group partials into the slot's accumulator.
-        var groupCount = UInt32(groups.count)
-        var slotCount = UInt32(slots)
-        var width = UInt32(latent)
-        encoder.setComputePipelineState(
-            try pipeline(NemoChonkKernels.mxfp4GroupReduce))
-        encoder.setBuffer(routedAccumGrouped, offset: 0, index: 0)
-        encoder.setBuffer(routedAccum, offset: 0, index: 1)
-        encoder.setBytes(&groupCount, length: 4, index: 2)
-        encoder.setBytes(&slotCount, length: 4, index: 3)
-        encoder.setBytes(&width, length: 4, index: 4)
-        dispatch(encoder, threads: slots * latent)
+        // Sum the per-group partials into the slot's accumulator in each
+        // slot's router-selection order.
+        try encodeGroupReduce(
+            encoder, groupCount: groups.count, slots: slots, width: latent)
 
         // Join the background fill before the caller commits this buffer: the
         // GPU may read any expert slot the fill is still writing.

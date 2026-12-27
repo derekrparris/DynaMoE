@@ -3,15 +3,16 @@
 //  DynaMoE
 //
 //  What the engine needs to price a Mistral 5 Nano turn before it builds one:
-//  the bytes the host forward holds per position, the fixed recurrent state,
-//  and the context a memory budget affords.
+//  the bytes a position holds, the fixed recurrent state, and the context a
+//  memory budget affords.
 //
-//  The host forward is the only executor this family has (Phase 3). It stores
-//  its sparse K/V rows and its indexer rows as Float, so the budget has to be
-//  priced from THAT form rather than from `NemoChonkConfig.kvBytesPerPosition`
-//  (the BF16 figure a device cache would use). Pricing the BF16 number would
-//  provision twice the rows the host actually allocates, and the sequence would
-//  be refused by the allocator instead of by the budget.
+//  Both executors -- the device graph (`NemoChonkMetalForward`) and the host
+//  graph that stays as the reference and fallback (`NemoChonkCPUForward`) --
+//  hold their sparse K/V rows and indexer rows as Float, so the budget prices
+//  THAT form rather than `NemoChonkConfig.kvBytesPerPosition` (the BF16 figure
+//  a device cache would use). Pricing the BF16 number would provision twice
+//  the rows actually allocated, and the sequence would be refused by the
+//  allocator instead of by the budget.
 //
 
 import Foundation

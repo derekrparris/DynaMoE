@@ -77,6 +77,20 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     /// particular. The MTP head is a sidecar the text turn never reads, and it
     /// is not converted.
     public let convertedWeightBytes: Int
+    /// Bytes the HOST forward's decoded-matrix cache may hold on a
+    /// host-fallback turn: `NemoChonkSnapshotWeights.matrixCacheByteLimit`
+    /// bounds one matrix and `matrixCacheTotalByteLimit(physicalBytes:)` the
+    /// whole cache (up to 24 GiB, `physical / 4`). Zero when the turn runs the
+    /// device graph, which does not allocate the cache, and on any plan made
+    /// without the flag. Charged because it is real host memory the turn may
+    /// reach, not page cache.
+    public let hostMatrixCacheBytes: Int
+    /// Bytes the vision tower's decoded FP32 floats may hold on an image turn:
+    /// every vision tensor's elements at four bytes each (~6.7 GB on the
+    /// published checkpoint, twice its 3.339 GB BF16 stored weights, because
+    /// `NemoChonkSnapshotWeights` widens BF16 to Float). Zero when the turn
+    /// carries no picture or the caller did not ask for the charge.
+    public let visionDecodedBytes: Int
     /// Why this plan cannot be used, or nil. `make` cannot throw (its callers
     /// take a plan), so a term that a downloaded config or shard header made
     /// unrepresentable is named here: the affordability answers return their
@@ -126,7 +140,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     public func fixedBytes(positions: Int) -> Int {
         Self.sum([
             cacheBytes(positions: positions), fixedStateBytes, denseWeightBytes,
-            convertedWeightBytes,
+            convertedWeightBytes, hostMatrixCacheBytes, visionDecodedBytes,
         ]) ?? Int.max
     }
 
@@ -222,7 +236,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     public static func make(
         config: NemoChonkConfig,
         catalog: NemoChonkWeightCatalog?,
-        contextLength: Int
+        contextLength: Int,
+        hostMatrixCacheBytes: Int = 0,
+        includesVisionDecodedWeights: Bool = false
     ) -> NemoChonkMemoryPlan {
         let context = max(1, contextLength)
         let perPosition = NemoChonkContextBudget.hostBytesPerPosition(config)
@@ -236,6 +252,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
         var perExpert = 0
         var head = 0
         var vision = 0
+        var visionDecoded = 0
         var mtp = 0
         var converted = 0
         var unrepresentable = false
@@ -287,6 +304,16 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
                         break
                     }
                     vision = next
+                    // The tower reads its weights through the host weight
+                    // source, which widens them to Float: one four-byte value
+                    // per element is the decoded footprint.
+                    let elements = Self.product(ref.shape.map { max(1, Int($0)) })
+                    guard let elements, let decoded = Self.product([elements, 4]),
+                          let nextDecoded = Self.sum([visionDecoded, decoded]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    visionDecoded = nextDecoded
                 } else if name.hasPrefix("mtp_") {
                     guard let next = Self.sum([mtp, bytes]) else {
                         unrepresentable = true
@@ -313,6 +340,10 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
                 let bytes: Int?
                 if name.hasSuffix(".qscale_weight") {
                     // MXFP8 scale banks are stored F32 (4 bytes).
+                    bytes = Self.product([elements, 4])
+                } else if name.hasSuffix("router_biases") {
+                    // The router bias vector is F32 in the checkpoint, not
+                    // BF16 like the dense weights around it (28 KB).
                     bytes = Self.product([elements, 4])
                 } else if name.hasSuffix("_scale") {
                     // Routed experts' e8m0 weight_scale is one byte per block.
@@ -370,7 +401,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             visionWeightBytes: vision,
             mtpWeightBytes: mtp,
             headWeightBytes: head,
-            convertedWeightBytes: converted
+            convertedWeightBytes: converted,
+            hostMatrixCacheBytes: max(0, hostMatrixCacheBytes),
+            visionDecodedBytes: includesVisionDecodedWeights ? visionDecoded : 0
         )
         // A term that does not fit an Int is a refusal by name, not a trap.
         if unrepresentable || perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
@@ -392,7 +425,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             + "(\(expertSlots) slot(s) resident, \(gb(bytesPerExpertSlot)) each), "
             + "head \(gb(headWeightBytes)), "
             + "converted MXFP8 \(gb(convertedWeightBytes)), "
-            + "vision \(gb(visionWeightBytes)), mtp \(gb(mtpWeightBytes))"
+            + "host decoded matrix cache \(gb(hostMatrixCacheBytes)), "
+            + "vision \(gb(visionWeightBytes)) (\(gb(visionDecodedBytes)) decoded), "
+            + "mtp \(gb(mtpWeightBytes))"
             + (refusal.map { ", REFUSED: \($0)" } ?? "")
     }
 }

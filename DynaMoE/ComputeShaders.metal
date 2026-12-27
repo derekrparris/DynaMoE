@@ -19477,13 +19477,17 @@ inline void nemo_mxfp4_gemv_slots_t(
     }
 }
 
-/// The MXFP4 down projection over a block of positions, weight-stationary:
-/// `y[slot] += slotWeight[i] * dot(W[row], x[slot])`.
+/// The MXFP4 down projection over a block of positions, weight-stationary,
+/// written to a PER-GROUP partial row:
+/// `partial[group * 8 + slot] = slotWeight[i] * dot(W[row], x[slot])`.
 ///
 /// The same shape as `nemo_mxfp4_gemv_slots_t`, with the per-position routing
 /// weight read from `slotWeights` (buffer 9) so one weight read serves every
 /// position in the block that routes to this expert. Buffer indices 0-8 match
-/// `nemo_mxfp4_gemv_slots_t`; `slotWeights` is 9.
+/// `nemo_mxfp4_gemv_slots_t`; `slotWeights` is 9 and `group` is 10. The
+/// per-slot partials are summed by `nemo_mxfp4_group_reduce` in the slot's
+/// router-selection order, which is what makes the slot schedule's
+/// accumulation order the per-position kernel's for every slot count.
 template <int S>
 inline void nemo_mxfp4_down_accumulate_slots_t(
     device const uchar* weight, device const uchar* scale,
@@ -19491,6 +19495,7 @@ inline void nemo_mxfp4_down_accumulate_slots_t(
     uint64_t weightOffset, uint64_t scaleOffset,
     uint32_t inDim, uint32_t outDim,
     device const int* slotIndices, device const float* slotWeights,
+    uint32_t group,
     threadgroup float* partials,
     uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
 ) {
@@ -19528,7 +19533,8 @@ inline void nemo_mxfp4_down_accumulate_slots_t(
         for (int i = 0; i < S; i++) {
             float sum = 0.0f;
             for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
-            output[(uint64_t)index[i] * outDim + row] += slotWeight[i] * sum;
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] =
+                slotWeight[i] * sum;
         }
     }
 }
@@ -19571,6 +19577,7 @@ kernel void NAME( \
     constant uint32_t& outDim [[buffer(7)]], \
     device const int* slotIndices [[buffer(8)]], \
     device const float* slotWeights [[buffer(9)]], \
+    constant uint32_t& group [[buffer(10)]], \
     threadgroup float* partials [[threadgroup(0)]], \
     uint row [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_threadgroup]], \
@@ -19580,7 +19587,7 @@ kernel void NAME( \
 ) { \
     nemo_mxfp4_down_accumulate_slots_t<S>( \
         weight, scale, input, output, weightOffset, scaleOffset, inDim, outDim, \
-        slotIndices, slotWeights, partials, row, lane, laneCount, laneInSimd, simdIdx); \
+        slotIndices, slotWeights, group, partials, row, lane, laneCount, laneInSimd, simdIdx); \
 }
 
 NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_1, 1)
@@ -19628,9 +19635,11 @@ NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_8, 8)
 /// are serialized. A grouped dispatch runs every bucket concurrently, so both
 /// the activation and the down projection are indexed by (group * 8 + slot)
 /// instead -- each group owns its own row -- and a final reduction sums the
-/// per-group partials into `routedAccum[slot]`. The first version of this
+/// per-group partials into `routedAccum[slot]` in each slot's own
+/// router-selection order (`slotGroupOrder`). The first version of this
 /// kernel wrote the shared slot and differed on 4,608 of 6,144 accumulator
-/// floats; the per-group row is what makes it bit-identical (0 of 6,144).
+/// floats; the per-group row plus the selection-order reduce is what makes
+/// it bit-identical (0 of 6,144) for every slot count.
 ///
 /// The arithmetic is `nemo_mxfp4_gemv_slots_t`'s exactly.
 ///
@@ -19814,23 +19823,30 @@ DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_6, 6)
 DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_7, 7)
 DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_8, 8)
 
-// Reduction: routedAccum[slot][d] = sum over groups of partial[group*8+slot][d].
-// The partial buffer is zeroed first, so a group that does not hold `slot`
-// contributes 0.
+// Reduction into the slot's accumulator in the slot's OWN router-selection
+// order: `slotGroupOrder[slot * expertsPerSlot + k]` is the group index of
+// the slot's k-th selected expert. The partial rows are summed in that order
+// rather than in group-id (first-appearance) order, so the result is
+// bit-identical to the per-position kernel's sequential accumulation for
+// every slot count, not only a one-position block.
 kernel void nemo_mxfp4_group_reduce(
     device const float* partials [[buffer(0)]],
     device float* output [[buffer(1)]],
-    constant uint32_t& groupCount [[buffer(2)]],
-    constant uint32_t& slotCount [[buffer(3)]],
-    constant uint32_t& width [[buffer(4)]],
+    device const int* slotGroupOrder [[buffer(2)]],
+    constant uint32_t& groupCount [[buffer(3)]],
+    constant uint32_t& slotCount [[buffer(4)]],
+    constant uint32_t& width [[buffer(5)]],
+    constant uint32_t& expertsPerSlot [[buffer(6)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= slotCount * width) return;
     uint slot = gid / width;
     uint d = gid % width;
     float sum = 0.0f;
-    for (uint g = 0; g < groupCount; g++) {
-        sum += partials[(uint64_t)(g * 8u + slot) * width + d];
+    for (uint k = 0; k < expertsPerSlot; k++) {
+        int g = slotGroupOrder[slot * expertsPerSlot + k];
+        if (g < 0 || (uint)g >= groupCount) continue;
+        sum += partials[(uint64_t)((uint)g * 8u + slot) * width + d];
     }
     output[gid] = sum;
 }

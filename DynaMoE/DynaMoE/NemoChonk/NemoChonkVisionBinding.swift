@@ -79,11 +79,21 @@ nonisolated public enum NemoChonkVisionBinder {
 
     /// The prompt length the expansion will produce: the prompt's own tokens
     /// minus one placeholder per picture, plus each picture's span.
+    ///
+    /// Re-checks the placeholder/image agreement: the count is only meaningful
+    /// when each picture replaces exactly one `[IMG]`, so a prompt with a stray
+    /// marker or a missing one is refused here rather than priced at a length
+    /// the turn will never have.
     public static func pricedPromptTokens(
         promptTokenIds: [UInt32], grids: [NemoChonkVisionGrid], imageTokenID: Int
-    ) -> Int {
+    ) throws -> Int {
         let marker = UInt32(clamping: imageTokenID)
         let placeholders = promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard placeholders == grids.count else {
+            throw NemoChonkVisionBindingError.placeholderCountMismatch(
+                placeholders: placeholders, images: grids.count
+            )
+        }
         let expanded = grids.reduce(0) { $0 + $1.promptTokens }
         return promptTokenIds.count - placeholders + expanded
     }
@@ -158,14 +168,20 @@ nonisolated extension NemoChonkVisionBinder {
         rows: [[[Float]]],
         imageTokenID: Int, breakTokenID: Int, endTokenID: Int
     ) throws -> NemoChonkVisionBinding {
-        guard ranges.count == grids.count, grids.count == rows.count else {
+        guard ranges.count == grids.count else {
+            throw NemoChonkVisionError.spanCountMismatch(
+                spans: grids.count, ranges: ranges.count
+            )
+        }
+        guard grids.count == rows.count else {
             throw NemoChonkVisionBindingError.placeholderCountMismatch(
-                placeholders: ranges.count, images: grids.count
+                placeholders: grids.count, images: rows.count
             )
         }
         let ids = promptTokenIds.map { Int($0) }
         var spans: [NemoChonkVisionSpan] = []
         var imageRows: [Int: [Float]] = [:]
+        var previousEnd = 0
         for (index, grid) in grids.enumerated() {
             let range = ranges[index]
             guard range.lowerBound >= 0, range.upperBound <= ids.count else {
@@ -173,6 +189,10 @@ nonisolated extension NemoChonkVisionBinder {
                     image: index, range: range, promptTokens: ids.count
                 )
             }
+            guard range.lowerBound >= previousEnd else {
+                throw NemoChonkVisionError.spanRangeOutOfOrder(image: index)
+            }
+            previousEnd = range.upperBound
             guard rows[index].count == grid.imageTokens else {
                 throw NemoChonkVisionError.spanLengthMismatch(
                     image: index, expected: grid.imageTokens, actual: rows[index].count
@@ -339,7 +359,7 @@ nonisolated extension NemoChonkVisionBinder {
         }
         guard nextNew == grids.count else {
             throw NemoChonkVisionBindingError.placeholderCountMismatch(
-                placeholders: grids.count - nextNew, images: grids.count - ranges.count
+                placeholders: nextNew - ranges.count, images: grids.count - ranges.count
             )
         }
         // Every image marker in the result must sit inside a span.

@@ -257,6 +257,18 @@ nonisolated public struct ChatMessage: Identifiable, Codable, Equatable, Sendabl
     /// it as the collapsible summary card rather than as plain text.
     public var isCompactionSummary: Bool?
     public var toolCalls: [ToolCallRecord]?
+    /// The exact text an assistant turn generated (EOS excluded), stored beside
+    /// the display `content`/`thinkingContent`.
+    ///
+    /// The display fields are split and trimmed for the UI, so re-rendering a
+    /// history turn from them does not reproduce the bytes the model emitted:
+    /// a leading newline is trimmed and an empty `[THINK][/THINK]` block
+    /// collapses to nil. A family whose history replay is byte-sensitive
+    /// (Mistral 5 Nano) rebuilds from THIS instead, so the next turn extends
+    /// the pinned prompt+generation instead of re-prefilling the conversation.
+    /// Nil on user/system turns, on every turn written before the field
+    /// existed, and on messages whose content was folded or rewritten.
+    public var rawGeneration: String?
     /// Images the user attached to this message, in display order. Only user
     /// turns carry them; nil for every turn that predates image input.
     public var attachments: [ImageAttachmentRef]?
@@ -279,6 +291,7 @@ nonisolated public struct ChatMessage: Identifiable, Codable, Equatable, Sendabl
         isPromptOnly: Bool? = nil,
         isCompactionSummary: Bool? = nil,
         toolCalls: [ToolCallRecord]? = nil,
+        rawGeneration: String? = nil,
         attachments: [ImageAttachmentRef]? = nil,
         jetSpecTau: Double? = nil,
         jetSpecDraftAccepted: Int? = nil
@@ -298,6 +311,7 @@ nonisolated public struct ChatMessage: Identifiable, Codable, Equatable, Sendabl
         self.isPromptOnly = isPromptOnly
         self.isCompactionSummary = isCompactionSummary
         self.toolCalls = toolCalls
+        self.rawGeneration = rawGeneration
         self.attachments = attachments
         self.jetSpecTau = jetSpecTau
         self.jetSpecDraftAccepted = jetSpecDraftAccepted

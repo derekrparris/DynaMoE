@@ -623,19 +623,27 @@ public enum ChatPromptFormatter {
         /// Inkling 2 does not read this: its pictures are `imageGrids`, which
         /// the template renders as typed content blocks.
         public var imageCount: Int
+        /// True when `text` is an assistant turn's RAW generation, to be
+        /// replayed byte-for-byte (the family's renderer appends its own turn
+        /// closer) instead of being re-split and re-rendered from display
+        /// parts. Mistral 5 Nano uses this so a rebuilt history reproduces
+        /// the recorded prompt+generation and the prefix pin extends.
+        public var verbatimAssistantRendering: Bool
 
         public init(
             role: Role,
             text: String,
             kind: Kind = .text,
             imageGrids: [Inkling2ImageGrid] = [],
-            imageCount: Int = 0
+            imageCount: Int = 0,
+            verbatimAssistantRendering: Bool = false
         ) {
             self.role = role
             self.text = text
             self.kind = kind
             self.imageGrids = imageGrids
             self.imageCount = imageCount
+            self.verbatimAssistantRendering = verbatimAssistantRendering
         }
     }
 
@@ -690,6 +698,14 @@ public enum ChatPromptFormatter {
                 }
                 guard turn.role == .assistant else {
                     rendered.append(.user(turn.text))
+                    continue
+                }
+                if turn.verbatimAssistantRendering {
+                    // The exact bytes the model generated, replayed as-is: the
+                    // renderer adds the turn closer. Splitting and re-rendering
+                    // from display parts would trim a leading newline and drop
+                    // an empty `[THINK][/THINK]`, breaking the pin.
+                    rendered.append(.assistantRaw(turn.text))
                     continue
                 }
                 let text = turn.text

@@ -530,6 +530,90 @@ final class NemoChonkDeviceParityTests: XCTestCase {
     }
 
 
+    /// The group reduce adds each slot's partials in its router-selection
+    /// order, not in first-appearance group order.
+    ///
+    /// The values are chosen so the two orders differ in one bit: adding
+    /// `1e16`, `1.0`, `-1e16` in group order gives 0 (the `1.0` is lost), while
+    /// the slot's selection order `[0, 2, 1]` gives 1. The kernel reads the
+    /// order table, so a slot with the same values still answers 1.
+    func testTheGroupReduceSumsInTheSlotsSelectionOrder() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("no Metal device or library")
+        }
+        let fn = try XCTUnwrap(
+            library.makeFunction(name: NemoChonkKernels.mxfp4GroupReduce)
+        )
+        let pipeline = try device.makeComputePipelineState(function: fn)
+
+        let groupCount = 3
+        let slotCount = 2
+        let width = 1
+        let expertsPerSlot = 3
+        let partials = try XCTUnwrap(device.makeBuffer(
+            length: groupCount * 8 * width * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        let partialPointer = partials.contents().bindMemory(
+            to: Float.self, capacity: groupCount * 8 * width
+        )
+        for i in 0..<(groupCount * 8 * width) { partialPointer[i] = 0 }
+        // Slot 0's three groups, in group order: 1e16, 1.0, -1e16.
+        partialPointer[(0 * 8 + 0) * width] = 1e16
+        partialPointer[(1 * 8 + 0) * width] = 1.0
+        partialPointer[(2 * 8 + 0) * width] = -1e16
+        let output = try XCTUnwrap(device.makeBuffer(
+            length: slotCount * width * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        let order = try XCTUnwrap(device.makeBuffer(
+            length: slotCount * expertsPerSlot * MemoryLayout<Int32>.stride,
+            options: .storageModeShared
+        ))
+        let orderPointer = order.contents().bindMemory(
+            to: Int32.self, capacity: slotCount * expertsPerSlot
+        )
+        // Slot 0 selects groups in the order [0, 2, 1]; slot 1 in group order.
+        orderPointer[0] = 0
+        orderPointer[1] = 2
+        orderPointer[2] = 1
+        orderPointer[3] = 0
+        orderPointer[4] = 1
+        orderPointer[5] = 2
+
+        guard let cb = queue.makeCommandBuffer(),
+              let encoder = cb.makeComputeCommandEncoder() else {
+            throw XCTSkip("no command encoder")
+        }
+        var groups = UInt32(groupCount)
+        var slots = UInt32(slotCount)
+        var widthValue = UInt32(width)
+        var experts = UInt32(expertsPerSlot)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(partials, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBuffer(order, offset: 0, index: 2)
+        encoder.setBytes(&groups, length: 4, index: 3)
+        encoder.setBytes(&slots, length: 4, index: 4)
+        encoder.setBytes(&widthValue, length: 4, index: 5)
+        encoder.setBytes(&experts, length: 4, index: 6)
+        encoder.dispatchThreads(
+            MTLSize(width: slotCount * width, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+        let results = output.contents().bindMemory(
+            to: Float.self, capacity: slotCount * width
+        )
+        XCTAssertEqual(results[0], 1.0, "the reduce did not follow the selection order")
+        XCTAssertEqual(results[1], 0.0, "a slot in group order still loses the 1.0")
+    }
+
     /// The grouped expert schedule, with the arena installed: the shipped
     /// configuration.
     ///

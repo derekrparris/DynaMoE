@@ -383,7 +383,7 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
             switch message {
             case .user(let text):
                 wire.append(CloudChatMessage(role: "user", content: text))
-            case .assistant(let text, _, let calls):
+            case .assistant(let text, _, let calls, _):
                 let wireCalls = calls.map { call in
                     // A rejected malformed call is kept in the history (its
                     // error result is what the model must see), but its wire

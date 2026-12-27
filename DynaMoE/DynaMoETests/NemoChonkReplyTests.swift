@@ -53,6 +53,37 @@ final class NemoChonkReplyTests: XCTestCase {
         ))
     }
 
+    /// An answer that already ends with the closer is this family's rendering:
+    /// returning it unrecognized made the renderer append a SECOND `</s>`
+    /// (`Hello</s></s>`).
+    func testAnAnswerThatEndsWithTheCloserShedsItOnce() {
+        let parts = split("Hello</s>")
+        XCTAssertTrue(parts.recognized)
+        XCTAssertEqual(parts.content, "Hello")
+        let rendered = try? NemoChonkPrompt().render(turn: .assistant(
+            reasoning: nil, content: parts.content, calls: []
+        ))
+        XCTAssertEqual(rendered, "Hello</s>")
+    }
+
+    /// The gesture guard's stripper builds its NemoChonk arm from the marker
+    /// constant rather than a typed copy, so a family call still reads as "no
+    /// answer written".
+    @MainActor
+    func testTheGestureGuardStripsAFamilyCallBuiltFromTheMarker() {
+        let call = markers.toolCalls + "get_weather" + markers.args + "{}"
+        XCTAssertTrue(
+            AgentHarness.shared.responseTextWithoutToolCalls(call)
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+        let answer = "Here you go." + call
+        XCTAssertEqual(
+            AgentHarness.shared.responseTextWithoutToolCalls(answer)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            "Here you go."
+        )
+    }
+
     func testAPartialOpenerSettlesNothing() {
         let parts = split("[THI", isFinal: false)
         XCTAssertEqual(parts, NemoChonkReplyParts(
@@ -163,6 +194,10 @@ final class NemoChonkReplyTests: XCTestCase {
             "Here you go [THINK]plan[/THINK]answer",
             "Done</s>",
             "[THINK]still thinking",
+            // Leading framing before the first marker: the unrecognized frames
+            // used to emit it and the recognized frame then dropped it, a
+            // snapshot that shrank when the marker arrived.
+            "  Hello [THINK]plan[/THINK]answer",
         ]
         for full in texts {
             var previousThinking = ""

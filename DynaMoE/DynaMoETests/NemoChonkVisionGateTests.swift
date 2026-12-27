@@ -502,6 +502,46 @@ final class NemoChonkVisionGateTests: XCTestCase {
         ))
     }
 
+    /// A continuation's recorded spans must be in prompt order, and a mixed
+    /// turn whose prompt lacks a placeholder for a new picture reports the
+    /// counts it actually saw.
+    func testPlaceRefusesOutOfOrderRangesAndMixedReportsItsCounts() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let placeholderPrompt: [UInt32] = [1, 10, 10, 4]
+        let twoRows: [[Float]] = (0..<4).map { _ in [Float](repeating: 0, count: 8) }
+        let bound = try NemoChonkVisionBinder.bind(
+            promptTokenIds: placeholderPrompt, grids: [grid, grid],
+            rows: [twoRows, twoRows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )
+        let first = bound.spans[0].range
+        let second = bound.spans[1].range
+        XCTAssertThrowsError(try NemoChonkVisionBinder.place(
+            promptTokenIds: bound.promptTokenIds.map { UInt32($0) },
+            ranges: [second, first], grids: [grid, grid], rows: [twoRows, twoRows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )) { error in
+            XCTAssertEqual(error as? NemoChonkVisionError, .spanRangeOutOfOrder(image: 1))
+        }
+        // The prompt carries no bare placeholder after the carried span, so the
+        // new picture has nowhere to go: 0 placeholders for 1 new image.
+        let single = try NemoChonkVisionBinder.bind(
+            promptTokenIds: [1, 10, 4], grids: [grid], rows: [twoRows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )
+        XCTAssertThrowsError(try NemoChonkVisionBinder.placeMixed(
+            promptTokenIds: single.promptTokenIds.map { UInt32($0) },
+            ranges: [single.spans[0].range], grids: [grid, grid],
+            rows: [twoRows, twoRows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkVisionBindingError,
+                .placeholderCountMismatch(placeholders: 0, images: 1)
+            )
+        }
+    }
+
     /// A continuation whose recorded span is the wrong length for its grid is
     /// refused rather than bound.
     func testAContinuationWithAMismatchedSpanIsRefused() throws {

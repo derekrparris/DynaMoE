@@ -119,6 +119,11 @@ nonisolated public enum NemoChonkReply {
         let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
             || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
             || rest.contains(markers.endThink)
+            // An end-of-text marker anywhere closes the turn: `Hello</s>` is
+            // this family's rendering with its closer, so the walker must drop
+            // the closer rather than hand the whole string back as unrecognized
+            // text that a renderer would then close a SECOND time.
+            || rest.contains(markers.endOfText)
             // A canonical `[tool_call]` block is this family's own rendering
             // too (the splitter writes it, and the history rebuild replays it):
             // a block with no other marker in it is recognized so its calls are
@@ -129,8 +134,13 @@ nonisolated public enum NemoChonkReply {
                 markers: [markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText]
             ) > 0
         if !hasMarker {
+            // Strip the leading framing here too, not only in the walker: an
+            // unrecognized frame returned the full text (leading whitespace or
+            // a BOS included), and the frame where the first marker arrived
+            // then dropped it -- a snapshot that SHRANK, which stalls
+            // `ServerController.safeStreamDelta`. Both paths now emit `rest`.
             return NemoChonkReplyParts(
-                reasoning: "", content: text, recognized: false, isThinking: false
+                reasoning: "", content: String(rest), recognized: false, isThinking: false
             )
         }
 

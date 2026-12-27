@@ -11,7 +11,7 @@ import Foundation
 import dynamoe_coreFFI
 #endif
 
-fileprivate extension RustBuffer {
+nonisolated fileprivate extension RustBuffer {
     // Allocate a new buffer, copying the contents of a `UInt8` array.
     init(bytes: [UInt8]) {
         let rbuf = bytes.withUnsafeBufferPointer { ptr in
@@ -35,7 +35,7 @@ fileprivate extension RustBuffer {
     }
 }
 
-fileprivate extension ForeignBytes {
+nonisolated fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
@@ -60,7 +60,7 @@ fileprivate extension ForeignBytes {
 // pointer is only guaranteed valid for the duration of
 // `Data.withUnsafeBytes`. Callers must run the full FFI call inside
 // the closure body.
-fileprivate enum FfiConverterByRefBytes: FfiConverter {
+nonisolated fileprivate enum FfiConverterByRefBytes: FfiConverter {
     typealias SwiftType = Data
     typealias FfiType = ForeignBytes
 
@@ -94,7 +94,7 @@ fileprivate enum FfiConverterByRefBytes: FfiConverter {
 // Helper classes/extensions that don't change.
 // Someday, this will be in a library of its own.
 
-fileprivate extension Data {
+nonisolated fileprivate extension Data {
     init(rustBuffer: RustBuffer) {
         self.init(
             bytesNoCopy: rustBuffer.data!,
@@ -118,14 +118,14 @@ fileprivate extension Data {
 //
 // Instead, the read() method and these helper functions input a tuple of data
 
-fileprivate func createReader(data: Data) -> (data: Data, offset: Data.Index) {
+nonisolated fileprivate func createReader(data: Data) -> (data: Data, offset: Data.Index) {
     (data: data, offset: 0)
 }
 
 // Reads an integer at the current offset, in big-endian order, and advances
 // the offset on success. Throws if reading the integer would move the
 // offset past the end of the buffer.
-fileprivate func readInt<T: FixedWidthInteger>(_ reader: inout (data: Data, offset: Data.Index)) throws -> T {
+nonisolated fileprivate func readInt<T: FixedWidthInteger>(_ reader: inout (data: Data, offset: Data.Index)) throws -> T {
     let range = reader.offset..<reader.offset + MemoryLayout<T>.size
     guard reader.data.count >= range.upperBound else {
         throw UniffiInternalError.bufferOverflow
@@ -143,7 +143,7 @@ fileprivate func readInt<T: FixedWidthInteger>(_ reader: inout (data: Data, offs
 
 // Reads an arbitrary number of bytes, to be used to read
 // raw bytes, this is useful when lifting strings
-fileprivate func readBytes(_ reader: inout (data: Data, offset: Data.Index), count: Int) throws -> Array<UInt8> {
+nonisolated fileprivate func readBytes(_ reader: inout (data: Data, offset: Data.Index), count: Int) throws -> Array<UInt8> {
     let range = reader.offset..<(reader.offset+count)
     guard reader.data.count >= range.upperBound else {
         throw UniffiInternalError.bufferOverflow
@@ -157,17 +157,17 @@ fileprivate func readBytes(_ reader: inout (data: Data, offset: Data.Index), cou
 }
 
 // Reads a float at the current offset.
-fileprivate func readFloat(_ reader: inout (data: Data, offset: Data.Index)) throws -> Float {
+nonisolated fileprivate func readFloat(_ reader: inout (data: Data, offset: Data.Index)) throws -> Float {
     return Float(bitPattern: try readInt(&reader))
 }
 
 // Reads a float at the current offset.
-fileprivate func readDouble(_ reader: inout (data: Data, offset: Data.Index)) throws -> Double {
+nonisolated fileprivate func readDouble(_ reader: inout (data: Data, offset: Data.Index)) throws -> Double {
     return Double(bitPattern: try readInt(&reader))
 }
 
 // Indicates if the offset has reached the end of the buffer.
-fileprivate func hasRemaining(_ reader: (data: Data, offset: Data.Index)) -> Bool {
+nonisolated fileprivate func hasRemaining(_ reader: (data: Data, offset: Data.Index)) -> Bool {
     return reader.offset < reader.data.count
 }
 
@@ -175,11 +175,11 @@ fileprivate func hasRemaining(_ reader: (data: Data, offset: Data.Index)) -> Boo
 // struct, but we use standalone functions instead in order to make external
 // types work.  See the above discussion on Readers for details.
 
-fileprivate func createWriter() -> [UInt8] {
+nonisolated fileprivate func createWriter() -> [UInt8] {
     return []
 }
 
-fileprivate func writeBytes<S>(_ writer: inout [UInt8], _ byteArr: S) where S: Sequence, S.Element == UInt8 {
+nonisolated fileprivate func writeBytes<S>(_ writer: inout [UInt8], _ byteArr: S) where S: Sequence, S.Element == UInt8 {
     writer.append(contentsOf: byteArr)
 }
 
@@ -187,22 +187,22 @@ fileprivate func writeBytes<S>(_ writer: inout [UInt8], _ byteArr: S) where S: S
 //
 // Warning: make sure what you are trying to write
 // is in the correct type!
-fileprivate func writeInt<T: FixedWidthInteger>(_ writer: inout [UInt8], _ value: T) {
+nonisolated fileprivate func writeInt<T: FixedWidthInteger>(_ writer: inout [UInt8], _ value: T) {
     var value = value.bigEndian
     withUnsafeBytes(of: &value) { writer.append(contentsOf: $0) }
 }
 
-fileprivate func writeFloat(_ writer: inout [UInt8], _ value: Float) {
+nonisolated fileprivate func writeFloat(_ writer: inout [UInt8], _ value: Float) {
     writeInt(&writer, value.bitPattern)
 }
 
-fileprivate func writeDouble(_ writer: inout [UInt8], _ value: Double) {
+nonisolated fileprivate func writeDouble(_ writer: inout [UInt8], _ value: Double) {
     writeInt(&writer, value.bitPattern)
 }
 
 // Protocol for types that transfer other types across the FFI. This is
 // analogous to the Rust trait of the same name.
-fileprivate protocol FfiConverter {
+nonisolated fileprivate protocol FfiConverter {
     associatedtype FfiType
     associatedtype SwiftType
 
@@ -213,9 +213,9 @@ fileprivate protocol FfiConverter {
 }
 
 // Types conforming to `Primitive` pass themselves directly over the FFI.
-fileprivate protocol FfiConverterPrimitive: FfiConverter where FfiType == SwiftType { }
+nonisolated fileprivate protocol FfiConverterPrimitive: FfiConverter where FfiType == SwiftType { }
 
-extension FfiConverterPrimitive {
+nonisolated extension FfiConverterPrimitive {
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
@@ -233,9 +233,9 @@ extension FfiConverterPrimitive {
 
 // Types conforming to `FfiConverterRustBuffer` lift and lower into a `RustBuffer`.
 // Used for complex types where it's hard to write a custom lift/lower.
-fileprivate protocol FfiConverterRustBuffer: FfiConverter where FfiType == RustBuffer {}
+nonisolated fileprivate protocol FfiConverterRustBuffer: FfiConverter where FfiType == RustBuffer {}
 
-extension FfiConverterRustBuffer {
+nonisolated extension FfiConverterRustBuffer {
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
@@ -260,7 +260,7 @@ extension FfiConverterRustBuffer {
 }
 // An error type for FFI errors. These errors occur at the UniFFI level, not
 // the library level.
-fileprivate enum UniffiInternalError: LocalizedError {
+nonisolated fileprivate enum UniffiInternalError: LocalizedError {
     case bufferOverflow
     case incompleteData
     case unexpectedOptionalTag
@@ -286,7 +286,7 @@ fileprivate enum UniffiInternalError: LocalizedError {
     }
 }
 
-fileprivate extension NSLock {
+nonisolated fileprivate extension NSLock {
     func withLock<T>(f: () throws -> T) rethrows -> T {
         self.lock()
         defer { self.unlock() }
@@ -294,12 +294,12 @@ fileprivate extension NSLock {
     }
 }
 
-fileprivate let CALL_SUCCESS: Int8 = 0
-fileprivate let CALL_ERROR: Int8 = 1
-fileprivate let CALL_UNEXPECTED_ERROR: Int8 = 2
-fileprivate let CALL_CANCELLED: Int8 = 3
+nonisolated fileprivate let CALL_SUCCESS: Int8 = 0
+nonisolated fileprivate let CALL_ERROR: Int8 = 1
+nonisolated fileprivate let CALL_UNEXPECTED_ERROR: Int8 = 2
+nonisolated fileprivate let CALL_CANCELLED: Int8 = 3
 
-fileprivate extension RustCallStatus {
+nonisolated fileprivate extension RustCallStatus {
     init() {
         self.init(
             code: CALL_SUCCESS,
@@ -312,18 +312,18 @@ fileprivate extension RustCallStatus {
     }
 }
 
-private func rustCall<T>(_ callback: (UnsafeMutablePointer<RustCallStatus>) -> T) throws -> T {
+nonisolated private func rustCall<T>(_ callback: (UnsafeMutablePointer<RustCallStatus>) -> T) throws -> T {
     let neverThrow: ((RustBuffer) throws -> Never)? = nil
     return try makeRustCall(callback, errorHandler: neverThrow)
 }
 
-private func rustCallWithError<T, E: Swift.Error>(
+nonisolated private func rustCallWithError<T, E: Swift.Error>(
     _ errorHandler: @escaping (RustBuffer) throws -> E,
     _ callback: (UnsafeMutablePointer<RustCallStatus>) -> T) throws -> T {
     try makeRustCall(callback, errorHandler: errorHandler)
 }
 
-private func makeRustCall<T, E: Swift.Error>(
+nonisolated private func makeRustCall<T, E: Swift.Error>(
     _ callback: (UnsafeMutablePointer<RustCallStatus>) -> T,
     errorHandler: ((RustBuffer) throws -> E)?
 ) throws -> T {
@@ -334,7 +334,7 @@ private func makeRustCall<T, E: Swift.Error>(
     return returnedVal
 }
 
-private func uniffiCheckCallStatus<E: Swift.Error>(
+nonisolated private func uniffiCheckCallStatus<E: Swift.Error>(
     callStatus: RustCallStatus,
     errorHandler: ((RustBuffer) throws -> E)?
 ) throws {
@@ -369,7 +369,7 @@ private func uniffiCheckCallStatus<E: Swift.Error>(
     }
 }
 
-private func uniffiTraitInterfaceCall<T>(
+nonisolated private func uniffiTraitInterfaceCall<T>(
     callStatus: UnsafeMutablePointer<RustCallStatus>,
     makeCall: () throws -> T,
     writeReturn: (T) -> ()
@@ -382,7 +382,7 @@ private func uniffiTraitInterfaceCall<T>(
     }
 }
 
-private func uniffiTraitInterfaceCallWithError<T, E>(
+nonisolated private func uniffiTraitInterfaceCallWithError<T, E>(
     callStatus: UnsafeMutablePointer<RustCallStatus>,
     makeCall: () throws -> T,
     writeReturn: (T) -> (),
@@ -400,10 +400,10 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
 }
 // Initial value and increment amount for handles. 
 // These ensure that SWIFT handles always have the lowest bit set
-fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
-fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
+nonisolated fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
+nonisolated fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
 
-fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
+nonisolated fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
     // All mutation happens with this lock held, which is why we implement @unchecked Sendable.
     private let lock = NSLock()
     private var map: [UInt64: T] = [:]
@@ -465,7 +465,7 @@ fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+nonisolated fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
 
@@ -481,7 +481,7 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+nonisolated fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
 
@@ -497,7 +497,7 @@ fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
+nonisolated fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
     typealias FfiType = Float
     typealias SwiftType = Float
 
@@ -513,7 +513,7 @@ fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+nonisolated fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
     typealias FfiType = Double
     typealias SwiftType = Double
 
@@ -529,7 +529,7 @@ fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterBool : FfiConverter {
+nonisolated fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
 
@@ -553,7 +553,7 @@ fileprivate struct FfiConverterBool : FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterString: FfiConverter {
+nonisolated fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
 
@@ -599,7 +599,7 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 
-public protocol DynaMoeEngineProtocol: AnyObject, Sendable {
+nonisolated public protocol DynaMoeEngineProtocol: AnyObject, Sendable {
     
     /**
      * Asynchronously advises kernel page cache for prefetching (willneed) or proactive eviction (dontneed)
@@ -614,7 +614,7 @@ public protocol DynaMoeEngineProtocol: AnyObject, Sendable {
     func getSummary() throws  -> ModelSummary
     
 }
-open class DynaMoeEngine: DynaMoeEngineProtocol, @unchecked Sendable {
+nonisolated open class DynaMoeEngine: DynaMoeEngineProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
     /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
@@ -679,7 +679,7 @@ public convenience init(filePath: String)throws  {
     /**
      * Asynchronously advises kernel page cache for prefetching (willneed) or proactive eviction (dontneed)
      */
-open func adviseShardRange(shardIndex: UInt32, offset: UInt64, length: UInt64, advice: String)throws   {try rustCallWithError(FfiConverterTypeEngineError_lift) {
+nonisolated open func adviseShardRange(shardIndex: UInt32, offset: UInt64, length: UInt64, advice: String)throws   {try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoeengine_advise_shard_range(
             self.uniffiCloneHandle(),
@@ -694,7 +694,7 @@ open func adviseShardRange(shardIndex: UInt32, offset: UInt64, length: UInt64, a
     /**
      * Resolves sparse N-Gram Predictive Local Embedding (PLE) row offset and length without loading table into RAM
      */
-open func getNgramRowDescriptor(ngramHash: UInt32, hiddenDim: UInt32, bytesPerElem: UInt32)throws  -> NgramRowDescriptor?  {
+nonisolated open func getNgramRowDescriptor(ngramHash: UInt32, hiddenDim: UInt32, bytesPerElem: UInt32)throws  -> NgramRowDescriptor?  {
     return try  FfiConverterOptionTypeNgramRowDescriptor.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoeengine_get_ngram_row_descriptor(
@@ -706,7 +706,7 @@ open func getNgramRowDescriptor(ngramHash: UInt32, hiddenDim: UInt32, bytesPerEl
 })
 }
     
-open func getSummary()throws  -> ModelSummary  {
+nonisolated open func getSummary()throws  -> ModelSummary  {
     return try  FfiConverterTypeModelSummary_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoeengine_get_summary(
@@ -723,7 +723,7 @@ open func getSummary()throws  -> ModelSummary  {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeDynaMoeEngine: FfiConverter {
+nonisolated public struct FfiConverterTypeDynaMoeEngine: FfiConverter {
     typealias FfiType = UInt64
     typealias SwiftType = DynaMoeEngine
 
@@ -749,14 +749,14 @@ public struct FfiConverterTypeDynaMoeEngine: FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDynaMoeEngine_lift(_ handle: UInt64) throws -> DynaMoeEngine {
+nonisolated public func FfiConverterTypeDynaMoeEngine_lift(_ handle: UInt64) throws -> DynaMoeEngine {
     return try FfiConverterTypeDynaMoeEngine.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDynaMoeEngine_lower(_ value: DynaMoeEngine) -> UInt64 {
+nonisolated public func FfiConverterTypeDynaMoeEngine_lower(_ value: DynaMoeEngine) -> UInt64 {
     return FfiConverterTypeDynaMoeEngine.lower(value)
 }
 
@@ -765,7 +765,7 @@ public func FfiConverterTypeDynaMoeEngine_lower(_ value: DynaMoeEngine) -> UInt6
 
 
 
-public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
+nonisolated public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     
     /**
      * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
@@ -833,7 +833,7 @@ public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     func specialTokenId(name: String)  -> UInt32?
     
 }
-open class DynaMoeTokenizer: DynaMoeTokenizerProtocol, @unchecked Sendable {
+nonisolated open class DynaMoeTokenizer: DynaMoeTokenizerProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
     /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
@@ -901,7 +901,7 @@ public convenience init(tokenizerPath: String)throws  {
      * caller that hands this constructor a `tokenizer.json` should get a
      * refusal naming the file rather than a half-loaded tokenizer.
      */
-public static func newTekken(tekkenPath: String)throws  -> DynaMoeTokenizer  {
+nonisolated public static func newTekken(tekkenPath: String)throws  -> DynaMoeTokenizer  {
     return try  FfiConverterTypeDynaMoeTokenizer_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_constructor_dynamoetokenizer_new_tekken(
@@ -916,7 +916,7 @@ public static func newTekken(tekkenPath: String)throws  -> DynaMoeTokenizer  {
      * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
      * does not publish one. Tekken's is `<s>` (1 on the published file).
      */
-open func bosTokenId() -> UInt32?  {
+nonisolated open func bosTokenId() -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_bos_token_id(
@@ -942,7 +942,7 @@ open func bosTokenId() -> UInt32?  {
      * size, so a mismatch reads the wrong memory rows without failing. Passing 0
      * skips the comparison, which only the probe uses.
      */
-open func buildEngramTokenMap(expectedCompressedVocabSize: UInt32, padTokenId: UInt32)throws  -> EngramTokenMap  {
+nonisolated open func buildEngramTokenMap(expectedCompressedVocabSize: UInt32, padTokenId: UInt32)throws  -> EngramTokenMap  {
     return try  FfiConverterTypeEngramTokenMap_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_build_engram_token_map(
@@ -953,7 +953,7 @@ open func buildEngramTokenMap(expectedCompressedVocabSize: UInt32, padTokenId: U
 })
 }
     
-open func decode(ids: [UInt32])throws  -> String  {
+nonisolated open func decode(ids: [UInt32])throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_decode(
@@ -963,7 +963,7 @@ open func decode(ids: [UInt32])throws  -> String  {
 })
 }
     
-open func encode(text: String)throws  -> [UInt32]  {
+nonisolated open func encode(text: String)throws  -> [UInt32]  {
     return try  FfiConverterSequenceUInt32.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_encode(
@@ -987,7 +987,7 @@ open func encode(text: String)throws  -> [UInt32]  {
      * and Nanbeige's `[tool_call]` both still emitted their ids.) The ordinary
      * copy is the same tokenizer in every other respect.
      */
-open func encodeOrdinary(text: String)throws  -> [UInt32]  {
+nonisolated open func encodeOrdinary(text: String)throws  -> [UInt32]  {
     return try  FfiConverterSequenceUInt32.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_encode_ordinary(
@@ -1001,7 +1001,7 @@ open func encodeOrdinary(text: String)throws  -> [UInt32]  {
      * The checkpoint's end-of-sequence id, or nil when it publishes none.
      * Tekken's is `</s>` (2 on the published file).
      */
-open func eosTokenId() -> UInt32?  {
+nonisolated open func eosTokenId() -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_eos_token_id(
@@ -1014,7 +1014,7 @@ open func eosTokenId() -> UInt32?  {
      * Whether this object is a tekken tokenizer. The app asks so a model row
      * and a loaded turn agree about which file the tokenizer came from.
      */
-open func isTekken() -> Bool  {
+nonisolated open func isTekken() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_is_tekken(
@@ -1029,7 +1029,7 @@ open func isTekken() -> Bool  {
      * by name rather than hardcoding ids, so a tokenizer file that renumbers
      * them is a refusal instead of a wrong marker.
      */
-open func specialTokenId(name: String) -> UInt32?  {
+nonisolated open func specialTokenId(name: String) -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_special_token_id(
@@ -1047,7 +1047,7 @@ open func specialTokenId(name: String) -> UInt32?  {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeDynaMoeTokenizer: FfiConverter {
+nonisolated public struct FfiConverterTypeDynaMoeTokenizer: FfiConverter {
     typealias FfiType = UInt64
     typealias SwiftType = DynaMoeTokenizer
 
@@ -1073,21 +1073,21 @@ public struct FfiConverterTypeDynaMoeTokenizer: FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDynaMoeTokenizer_lift(_ handle: UInt64) throws -> DynaMoeTokenizer {
+nonisolated public func FfiConverterTypeDynaMoeTokenizer_lift(_ handle: UInt64) throws -> DynaMoeTokenizer {
     return try FfiConverterTypeDynaMoeTokenizer.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDynaMoeTokenizer_lower(_ value: DynaMoeTokenizer) -> UInt64 {
+nonisolated public func FfiConverterTypeDynaMoeTokenizer_lower(_ value: DynaMoeTokenizer) -> UInt64 {
     return FfiConverterTypeDynaMoeTokenizer.lower(value)
 }
 
 
 
 
-public struct DraftCandidateNode: Equatable, Hashable {
+nonisolated public struct DraftCandidateNode: Equatable, Hashable {
     public var nodeId: UInt32
     public var parentId: UInt32
     public var tokenId: UInt32
@@ -1112,13 +1112,13 @@ public struct DraftCandidateNode: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension DraftCandidateNode: Sendable {}
+nonisolated extension DraftCandidateNode: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeDraftCandidateNode: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeDraftCandidateNode: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DraftCandidateNode {
         return
             try DraftCandidateNode(
@@ -1145,14 +1145,14 @@ public struct FfiConverterTypeDraftCandidateNode: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDraftCandidateNode_lift(_ buf: RustBuffer) throws -> DraftCandidateNode {
+nonisolated public func FfiConverterTypeDraftCandidateNode_lift(_ buf: RustBuffer) throws -> DraftCandidateNode {
     return try FfiConverterTypeDraftCandidateNode.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDraftCandidateNode_lower(_ value: DraftCandidateNode) -> RustBuffer {
+nonisolated public func FfiConverterTypeDraftCandidateNode_lower(_ value: DraftCandidateNode) -> RustBuffer {
     return FfiConverterTypeDraftCandidateNode.lower(value)
 }
 
@@ -1164,7 +1164,7 @@ public func FfiConverterTypeDraftCandidateNode_lower(_ value: DraftCandidateNode
  * number of distinct keys, and `pad_id` is the compressed id of the checkpoint's
  * `engram_pad_id` (n-gram slots with no history hash as that, matching training).
  */
-public struct EngramTokenMap: Equatable, Hashable {
+nonisolated public struct EngramTokenMap: Equatable, Hashable {
     public var lookup: [UInt32]
     public var compressedVocabSize: UInt32
     public var padId: UInt32
@@ -1183,13 +1183,13 @@ public struct EngramTokenMap: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension EngramTokenMap: Sendable {}
+nonisolated extension EngramTokenMap: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeEngramTokenMap: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeEngramTokenMap: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EngramTokenMap {
         return
             try EngramTokenMap(
@@ -1210,19 +1210,19 @@ public struct FfiConverterTypeEngramTokenMap: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngramTokenMap_lift(_ buf: RustBuffer) throws -> EngramTokenMap {
+nonisolated public func FfiConverterTypeEngramTokenMap_lift(_ buf: RustBuffer) throws -> EngramTokenMap {
     return try FfiConverterTypeEngramTokenMap.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngramTokenMap_lower(_ value: EngramTokenMap) -> RustBuffer {
+nonisolated public func FfiConverterTypeEngramTokenMap_lower(_ value: EngramTokenMap) -> RustBuffer {
     return FfiConverterTypeEngramTokenMap.lower(value)
 }
 
 
-public struct JetSpecAcceptedResult: Equatable, Hashable {
+nonisolated public struct JetSpecAcceptedResult: Equatable, Hashable {
     public var acceptedTokens: [UInt32]
     public var acceptedNodeIndices: [UInt32]
     public var bonusToken: UInt32?
@@ -1245,13 +1245,13 @@ public struct JetSpecAcceptedResult: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension JetSpecAcceptedResult: Sendable {}
+nonisolated extension JetSpecAcceptedResult: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeJetSpecAcceptedResult: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeJetSpecAcceptedResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> JetSpecAcceptedResult {
         return
             try JetSpecAcceptedResult(
@@ -1276,19 +1276,19 @@ public struct FfiConverterTypeJetSpecAcceptedResult: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecAcceptedResult_lift(_ buf: RustBuffer) throws -> JetSpecAcceptedResult {
+nonisolated public func FfiConverterTypeJetSpecAcceptedResult_lift(_ buf: RustBuffer) throws -> JetSpecAcceptedResult {
     return try FfiConverterTypeJetSpecAcceptedResult.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecAcceptedResult_lower(_ value: JetSpecAcceptedResult) -> RustBuffer {
+nonisolated public func FfiConverterTypeJetSpecAcceptedResult_lower(_ value: JetSpecAcceptedResult) -> RustBuffer {
     return FfiConverterTypeJetSpecAcceptedResult.lower(value)
 }
 
 
-public struct JetSpecTreeConfig: Equatable, Hashable {
+nonisolated public struct JetSpecTreeConfig: Equatable, Hashable {
     public var maxDepth: UInt32
     public var branchingFactor: UInt32
     public var topK: UInt32
@@ -1309,13 +1309,13 @@ public struct JetSpecTreeConfig: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension JetSpecTreeConfig: Sendable {}
+nonisolated extension JetSpecTreeConfig: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeJetSpecTreeConfig: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeJetSpecTreeConfig: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> JetSpecTreeConfig {
         return
             try JetSpecTreeConfig(
@@ -1338,19 +1338,19 @@ public struct FfiConverterTypeJetSpecTreeConfig: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecTreeConfig_lift(_ buf: RustBuffer) throws -> JetSpecTreeConfig {
+nonisolated public func FfiConverterTypeJetSpecTreeConfig_lift(_ buf: RustBuffer) throws -> JetSpecTreeConfig {
     return try FfiConverterTypeJetSpecTreeConfig.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecTreeConfig_lower(_ value: JetSpecTreeConfig) -> RustBuffer {
+nonisolated public func FfiConverterTypeJetSpecTreeConfig_lower(_ value: JetSpecTreeConfig) -> RustBuffer {
     return FfiConverterTypeJetSpecTreeConfig.lower(value)
 }
 
 
-public struct JetSpecTreeMask: Equatable, Hashable {
+nonisolated public struct JetSpecTreeMask: Equatable, Hashable {
     public var nodeCount: UInt32
     public var mask: [Float]
     public var parentIndices: [UInt32]
@@ -1373,13 +1373,13 @@ public struct JetSpecTreeMask: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension JetSpecTreeMask: Sendable {}
+nonisolated extension JetSpecTreeMask: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeJetSpecTreeMask: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeJetSpecTreeMask: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> JetSpecTreeMask {
         return
             try JetSpecTreeMask(
@@ -1404,19 +1404,19 @@ public struct FfiConverterTypeJetSpecTreeMask: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecTreeMask_lift(_ buf: RustBuffer) throws -> JetSpecTreeMask {
+nonisolated public func FfiConverterTypeJetSpecTreeMask_lift(_ buf: RustBuffer) throws -> JetSpecTreeMask {
     return try FfiConverterTypeJetSpecTreeMask.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeJetSpecTreeMask_lower(_ value: JetSpecTreeMask) -> RustBuffer {
+nonisolated public func FfiConverterTypeJetSpecTreeMask_lower(_ value: JetSpecTreeMask) -> RustBuffer {
     return FfiConverterTypeJetSpecTreeMask.lower(value)
 }
 
 
-public struct LayerSummary: Equatable, Hashable {
+nonisolated public struct LayerSummary: Equatable, Hashable {
     public var layerIndex: UInt32
     public var totalTensors: UInt32
     public var routedExpertCount: UInt32
@@ -1437,13 +1437,13 @@ public struct LayerSummary: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension LayerSummary: Sendable {}
+nonisolated extension LayerSummary: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeLayerSummary: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeLayerSummary: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LayerSummary {
         return
             try LayerSummary(
@@ -1466,19 +1466,19 @@ public struct FfiConverterTypeLayerSummary: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeLayerSummary_lift(_ buf: RustBuffer) throws -> LayerSummary {
+nonisolated public func FfiConverterTypeLayerSummary_lift(_ buf: RustBuffer) throws -> LayerSummary {
     return try FfiConverterTypeLayerSummary.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeLayerSummary_lower(_ value: LayerSummary) -> RustBuffer {
+nonisolated public func FfiConverterTypeLayerSummary_lower(_ value: LayerSummary) -> RustBuffer {
     return FfiConverterTypeLayerSummary.lower(value)
 }
 
 
-public struct ModelSummary: Equatable, Hashable {
+nonisolated public struct ModelSummary: Equatable, Hashable {
     public var sizeGb: Double
     public var tensorCount: UInt32
     public var layerCount: UInt32
@@ -1505,13 +1505,13 @@ public struct ModelSummary: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension ModelSummary: Sendable {}
+nonisolated extension ModelSummary: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeModelSummary: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeModelSummary: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ModelSummary {
         return
             try ModelSummary(
@@ -1540,19 +1540,19 @@ public struct FfiConverterTypeModelSummary: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelSummary_lift(_ buf: RustBuffer) throws -> ModelSummary {
+nonisolated public func FfiConverterTypeModelSummary_lift(_ buf: RustBuffer) throws -> ModelSummary {
     return try FfiConverterTypeModelSummary.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeModelSummary_lower(_ value: ModelSummary) -> RustBuffer {
+nonisolated public func FfiConverterTypeModelSummary_lower(_ value: ModelSummary) -> RustBuffer {
     return FfiConverterTypeModelSummary.lower(value)
 }
 
 
-public struct NgramRowDescriptor: Equatable, Hashable {
+nonisolated public struct NgramRowDescriptor: Equatable, Hashable {
     public var shardIndex: UInt32
     public var rowOffsetBytes: UInt64
     public var rowLengthBytes: UInt64
@@ -1571,13 +1571,13 @@ public struct NgramRowDescriptor: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension NgramRowDescriptor: Sendable {}
+nonisolated extension NgramRowDescriptor: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeNgramRowDescriptor: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeNgramRowDescriptor: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NgramRowDescriptor {
         return
             try NgramRowDescriptor(
@@ -1598,19 +1598,19 @@ public struct FfiConverterTypeNgramRowDescriptor: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNgramRowDescriptor_lift(_ buf: RustBuffer) throws -> NgramRowDescriptor {
+nonisolated public func FfiConverterTypeNgramRowDescriptor_lift(_ buf: RustBuffer) throws -> NgramRowDescriptor {
     return try FfiConverterTypeNgramRowDescriptor.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNgramRowDescriptor_lower(_ value: NgramRowDescriptor) -> RustBuffer {
+nonisolated public func FfiConverterTypeNgramRowDescriptor_lower(_ value: NgramRowDescriptor) -> RustBuffer {
     return FfiConverterTypeNgramRowDescriptor.lower(value)
 }
 
 
-public struct ShardMetadata: Equatable, Hashable {
+nonisolated public struct ShardMetadata: Equatable, Hashable {
     public var index: UInt32
     public var filename: String
     public var baseAddress: UInt64
@@ -1631,13 +1631,13 @@ public struct ShardMetadata: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension ShardMetadata: Sendable {}
+nonisolated extension ShardMetadata: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeShardMetadata: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeShardMetadata: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShardMetadata {
         return
             try ShardMetadata(
@@ -1660,19 +1660,19 @@ public struct FfiConverterTypeShardMetadata: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeShardMetadata_lift(_ buf: RustBuffer) throws -> ShardMetadata {
+nonisolated public func FfiConverterTypeShardMetadata_lift(_ buf: RustBuffer) throws -> ShardMetadata {
     return try FfiConverterTypeShardMetadata.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeShardMetadata_lower(_ value: ShardMetadata) -> RustBuffer {
+nonisolated public func FfiConverterTypeShardMetadata_lower(_ value: ShardMetadata) -> RustBuffer {
     return FfiConverterTypeShardMetadata.lower(value)
 }
 
 
-public struct TensorMetadata: Equatable, Hashable {
+nonisolated public struct TensorMetadata: Equatable, Hashable {
     public var name: String
     public var shapeDisplay: String
     public var dtype: String
@@ -1705,13 +1705,13 @@ public struct TensorMetadata: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension TensorMetadata: Sendable {}
+nonisolated extension TensorMetadata: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeTensorMetadata: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeTensorMetadata: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TensorMetadata {
         return
             try TensorMetadata(
@@ -1746,20 +1746,20 @@ public struct FfiConverterTypeTensorMetadata: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTensorMetadata_lift(_ buf: RustBuffer) throws -> TensorMetadata {
+nonisolated public func FfiConverterTypeTensorMetadata_lift(_ buf: RustBuffer) throws -> TensorMetadata {
     return try FfiConverterTypeTensorMetadata.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTensorMetadata_lower(_ value: TensorMetadata) -> RustBuffer {
+nonisolated public func FfiConverterTypeTensorMetadata_lower(_ value: TensorMetadata) -> RustBuffer {
     return FfiConverterTypeTensorMetadata.lower(value)
 }
 
 
 public 
-enum EngineError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+nonisolated enum EngineError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -1784,13 +1784,13 @@ enum EngineError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 }
 
 #if compiler(>=6)
-extension EngineError: Sendable {}
+nonisolated extension EngineError: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
+nonisolated public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
     typealias SwiftType = EngineError
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EngineError {
@@ -1851,21 +1851,21 @@ public struct FfiConverterTypeEngineError: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngineError_lift(_ buf: RustBuffer) throws -> EngineError {
+nonisolated public func FfiConverterTypeEngineError_lift(_ buf: RustBuffer) throws -> EngineError {
     return try FfiConverterTypeEngineError.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEngineError_lower(_ value: EngineError) -> RustBuffer {
+nonisolated public func FfiConverterTypeEngineError_lower(_ value: EngineError) -> RustBuffer {
     return FfiConverterTypeEngineError.lower(value)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = UInt32?
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
@@ -1889,7 +1889,7 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeNgramRowDescriptor: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterOptionTypeNgramRowDescriptor: FfiConverterRustBuffer {
     typealias SwiftType = NgramRowDescriptor?
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
@@ -1913,7 +1913,7 @@ fileprivate struct FfiConverterOptionTypeNgramRowDescriptor: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
     typealias SwiftType = [UInt32]
 
     public static func write(_ value: [UInt32], into buf: inout [UInt8]) {
@@ -1938,7 +1938,7 @@ fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
     typealias SwiftType = [Float]
 
     public static func write(_ value: [Float], into buf: inout [UInt8]) {
@@ -1963,7 +1963,7 @@ fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeLayerSummary: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterSequenceTypeLayerSummary: FfiConverterRustBuffer {
     typealias SwiftType = [LayerSummary]
 
     public static func write(_ value: [LayerSummary], into buf: inout [UInt8]) {
@@ -1988,7 +1988,7 @@ fileprivate struct FfiConverterSequenceTypeLayerSummary: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeShardMetadata: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterSequenceTypeShardMetadata: FfiConverterRustBuffer {
     typealias SwiftType = [ShardMetadata]
 
     public static func write(_ value: [ShardMetadata], into buf: inout [UInt8]) {
@@ -2013,7 +2013,7 @@ fileprivate struct FfiConverterSequenceTypeShardMetadata: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeTensorMetadata: FfiConverterRustBuffer {
+nonisolated fileprivate struct FfiConverterSequenceTypeTensorMetadata: FfiConverterRustBuffer {
     typealias SwiftType = [TensorMetadata]
 
     public static func write(_ value: [TensorMetadata], into buf: inout [UInt8]) {
@@ -2034,7 +2034,7 @@ fileprivate struct FfiConverterSequenceTypeTensorMetadata: FfiConverterRustBuffe
         return seq
     }
 }
-public func buildJetspecCandidateTree(rootTokenId: UInt32, draftTokens: [UInt32], draftScores: [Float], depth: UInt32, branchingFactor: UInt32, maxNodes: UInt32) -> JetSpecTreeMask  {
+nonisolated public func buildJetspecCandidateTree(rootTokenId: UInt32, draftTokens: [UInt32], draftScores: [Float], depth: UInt32, branchingFactor: UInt32, maxNodes: UInt32) -> JetSpecTreeMask  {
     return try!  FfiConverterTypeJetSpecTreeMask_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_func_build_jetspec_candidate_tree(
@@ -2047,7 +2047,7 @@ public func buildJetspecCandidateTree(rootTokenId: UInt32, draftTokens: [UInt32]
     )
 })
 }
-public func pruneJetspecTreeMoe(treeTokens: [UInt32], parentIndices: [UInt32], draftScores: [Float], candidateExpertsFlat: [UInt32], expertsPerNode: UInt32, maxUniqueExperts: UInt32) -> JetSpecTreeMask  {
+nonisolated public func pruneJetspecTreeMoe(treeTokens: [UInt32], parentIndices: [UInt32], draftScores: [Float], candidateExpertsFlat: [UInt32], expertsPerNode: UInt32, maxUniqueExperts: UInt32) -> JetSpecTreeMask  {
     return try!  FfiConverterTypeJetSpecTreeMask_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_func_prune_jetspec_tree_moe(
@@ -2060,7 +2060,7 @@ public func pruneJetspecTreeMoe(treeTokens: [UInt32], parentIndices: [UInt32], d
     )
 })
 }
-public func verifyJetspecTreeGreedy(treeTokens: [UInt32], parentIndices: [UInt32], targetLogits: [Float], vocabSize: UInt32) -> JetSpecAcceptedResult  {
+nonisolated public func verifyJetspecTreeGreedy(treeTokens: [UInt32], parentIndices: [UInt32], targetLogits: [Float], vocabSize: UInt32) -> JetSpecAcceptedResult  {
     return try!  FfiConverterTypeJetSpecAcceptedResult_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_func_verify_jetspec_tree_greedy(
@@ -2071,7 +2071,7 @@ public func verifyJetspecTreeGreedy(treeTokens: [UInt32], parentIndices: [UInt32
     )
 })
 }
-public func verifyJetspecTreeSampling(treeTokens: [UInt32], parentIndices: [UInt32], draftProbs: [Float], targetLogits: [Float], vocabSize: UInt32, temperature: Float, rngSeed: UInt64) -> JetSpecAcceptedResult  {
+nonisolated public func verifyJetspecTreeSampling(treeTokens: [UInt32], parentIndices: [UInt32], draftProbs: [Float], targetLogits: [Float], vocabSize: UInt32, temperature: Float, rngSeed: UInt64) -> JetSpecAcceptedResult  {
     return try!  FfiConverterTypeJetSpecAcceptedResult_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_dynamoe_core_fn_func_verify_jetspec_tree_sampling(
@@ -2086,14 +2086,14 @@ public func verifyJetspecTreeSampling(treeTokens: [UInt32], parentIndices: [UInt
 })
 }
 
-private enum InitializationResult {
+nonisolated private enum InitializationResult {
     case ok
     case contractVersionMismatch
     case apiChecksumMismatch
 }
 // Use a global variable to perform the versioning checks. Swift ensures that
 // the code inside is only computed once.
-private let initializationResult: InitializationResult = {
+nonisolated private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
     let bindings_contract_version = 30
     // Get the scaffolding contract version by calling the into the dylib
@@ -2161,7 +2161,7 @@ private let initializationResult: InitializationResult = {
 
 // Make the ensure init function public so that other modules which have external type references to
 // our types can call it.
-public func uniffiEnsureDynamoeCoreInitialized() {
+nonisolated public func uniffiEnsureDynamoeCoreInitialized() {
     switch initializationResult {
     case .ok:
         break

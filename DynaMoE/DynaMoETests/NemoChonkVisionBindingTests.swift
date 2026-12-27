@@ -42,10 +42,55 @@ final class NemoChonkVisionBindingTests: XCTestCase {
     func testThePricedLengthIsTheExpandedLength() throws {
         let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
         let prompt: [UInt32] = [1, 36, 37, 3, 10, 159287, 1769, 1046, 4]
-        let priced = NemoChonkVisionBinder.pricedPromptTokens(
+        let priced = try NemoChonkVisionBinder.pricedPromptTokens(
             promptTokenIds: prompt, grids: [grid], imageTokenID: imageToken
         )
         XCTAssertEqual(priced, 14)
+    }
+
+    /// A price is only meaningful when each picture replaces exactly one
+    /// `[IMG]`; a stray or missing marker must be refused rather than priced.
+    func testThePricedLengthRefusesAPlaceholderCountMismatch() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let twoPlaceholders: [UInt32] = [1, 10, 10, 4]
+        XCTAssertThrowsError(try NemoChonkVisionBinder.pricedPromptTokens(
+            promptTokenIds: twoPlaceholders, grids: [grid], imageTokenID: imageToken
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkVisionBindingError,
+                .placeholderCountMismatch(placeholders: 2, images: 1)
+            )
+        }
+        let noPlaceholder: [UInt32] = [1, 4]
+        XCTAssertThrowsError(try NemoChonkVisionBinder.pricedPromptTokens(
+            promptTokenIds: noPlaceholder, grids: [grid], imageTokenID: imageToken
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkVisionBindingError,
+                .placeholderCountMismatch(placeholders: 0, images: 1)
+            )
+        }
+    }
+
+    /// The row cache key is per (snapshot, digest, grid): the same digest bound
+    /// at another grid is a different row set and must not collide.
+    func testTheRowCacheKeyIncludesTheGrid() {
+        let small = NemoChonkVisionGrid(tokenRows: 1, tokenColumns: 1)
+        let large = NemoChonkVisionGrid(tokenRows: 2, tokenColumns: 2)
+        let same = CompletionEngine.nemoChonkVisionRowKey(
+            path: "/snap", sha256: "abc", grid: small
+        )
+        XCTAssertEqual(
+            same,
+            CompletionEngine.nemoChonkVisionRowKey(path: "/snap", sha256: "abc", grid: small)
+        )
+        XCTAssertNotEqual(
+            same,
+            CompletionEngine.nemoChonkVisionRowKey(path: "/snap", sha256: "abc", grid: large)
+        )
+        XCTAssertEqual(
+            CompletionEngine.nemoChonkVisionRowKey(path: "/snap", sha256: "", grid: small), ""
+        )
     }
 
     /// The binder maps each `[IMG]` position to its row, in grid order, and

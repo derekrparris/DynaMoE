@@ -3284,8 +3284,16 @@ struct ChatDetailView: View {
                 // rendered prompt. `encode` would special-tokenize a literal
                 // `[INST]` or `[TOOL_CALLS]` the operator typed (or pasted),
                 // counting one token where the prompt will spend many.
-                count = (try? tok.encodeOrdinary(text: trimmed).count)
-                    ?? max(1, trimmed.count / 4)
+                //
+                // Off the main actor: a pasted numeric or CJK document is one
+                // long piece and encoding it on the main actor froze the UI.
+                // The tokenizer bridge and the generated bindings are
+                // `nonisolated`, so the encode runs on a detached task and only
+                // the state write hops back.
+                count = await Task.detached(priority: .utility) {
+                    (try? tok.encodeOrdinary(text: trimmed).count)
+                        ?? max(1, trimmed.count / 4)
+                }.value
             } else {
                 count = max(1, trimmed.count / 4)
             }

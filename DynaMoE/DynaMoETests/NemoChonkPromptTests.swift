@@ -257,6 +257,17 @@ final class NemoChonkPromptTests: XCTestCase {
         XCTAssertEqual(NemoChonkPrompt.pythonFloat(0.5), "0.5")
     }
 
+    /// A JSON `1.0` is a Python float, not the integer `1`: parsing must keep
+    /// the distinction and `pythonJSON` must spell it `1.0`.
+    func testAnIntegralDoubleSurvivesDecodingAndRendersWithADot() throws {
+        let value = try XCTUnwrap(
+            MCPJSONValue(data: Data("{\"i\": 1, \"n\": 1.0}".utf8))
+        )
+        XCTAssertEqual(value["i"], .int(1))
+        XCTAssertEqual(value["n"], .double(1.0))
+        XCTAssertEqual(NemoChonkPrompt.pythonJSON(value), "{\"i\": 1, \"n\": 1.0}")
+    }
+
     func testEmptyToolNameIsRefused() {
         let call = NemoChonkToolCall(name: "", argumentsJSON: "{}")
         XCTAssertThrowsError(

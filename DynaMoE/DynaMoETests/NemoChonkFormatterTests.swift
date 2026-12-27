@@ -252,6 +252,106 @@ final class NemoChonkFormatterTests: XCTestCase {
         XCTAssertFalse(body.contains("<\\/"), body.debugDescription)
     }
 
+    /// The stored RAW generation replays byte-for-byte: the display fields
+    /// are trimmed and `split` strips framing, so a turn rebuilt from them lost
+    /// `[THINK]plan[/THINK]\nAnswer`'s newline and dropped an empty
+    /// `[THINK][/THINK]`, moving the prefix pin at that turn and re-prefilling
+    /// the whole conversation from the next one on.
+    func testARawAssistantTurnReplaysByteForByteBesideTheTrimmedDisplay() throws {
+        let model = try config("mistral_large5")
+        let raw = "[THINK]plan[/THINK]\nAnswer"
+        let turn = ContentView.nemoChonkRebuiltAssistantTurn(
+            rawGeneration: raw, thinking: " plan ", content: " Answer ", calls: []
+        )
+        XCTAssertTrue(turn.verbatimAssistantRendering)
+        XCTAssertEqual(turn.text, raw, "the raw generation is the turn, not the trimmed display")
+        let rendered = ChatPromptFormatter.formatConversation(
+            turns: [
+                .init(role: .user, text: "Hi"),
+                turn,
+                .init(role: .user, text: "Again"),
+            ],
+            cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertTrue(
+            rendered.contains("[INST]Hi[/INST][THINK]plan[/THINK]\nAnswer</s>[INST]Again[/INST]"),
+            rendered.debugDescription
+        )
+
+        // An empty [THINK][/THINK] is a block the model wrote: dropping it
+        // would move the pin just as surely as trimming the newline.
+        let emptyThink = "[THINK][/THINK]Answer"
+        let emptyTurn = ContentView.nemoChonkRebuiltAssistantTurn(
+            rawGeneration: emptyThink, thinking: "", content: "Answer", calls: []
+        )
+        let withEmptyThink = ChatPromptFormatter.formatConversation(
+            turns: [.init(role: .user, text: "Hi"), emptyTurn, .init(role: .user, text: "Again")],
+            cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertTrue(
+            withEmptyThink.contains("[THINK][/THINK]Answer</s>"), withEmptyThink.debugDescription
+        )
+
+        // No stored raw generation falls back to the display rebuild, as before.
+        let fallback = ContentView.nemoChonkRebuiltAssistantTurn(
+            rawGeneration: nil, thinking: "plan", content: "Answer", calls: []
+        )
+        XCTAssertFalse(fallback.verbatimAssistantRendering)
+        XCTAssertEqual(fallback.text, "[THINK]plan[/THINK]Answer")
+    }
+
+    /// A raw generation that already carries the closer is not closed twice.
+    func testARawAssistantTurnIsClosedExactlyOnce() throws {
+        let prompt = try NemoChonkPrompt().render(turn: .assistantRaw("Answer</s>"))
+        XCTAssertEqual(prompt, "Answer</s>")
+        XCTAssertEqual(try NemoChonkPrompt().render(turn: .assistantRaw("Answer")), "Answer</s>")
+    }
+
+    /// The stored message carries the raw generation through a session file,
+    /// and an older file without the key still decodes.
+    func testChatMessageStoresItsRawGenerationAndOlderFilesDecode() throws {
+        let message = ChatMessage(
+            role: .assistant, content: "Answer", thinkingContent: "plan",
+            rawGeneration: "[THINK]plan[/THINK]\nAnswer"
+        )
+        let data = try JSONEncoder().encode(message)
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: data)
+        XCTAssertEqual(decoded.rawGeneration, "[THINK]plan[/THINK]\nAnswer")
+
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        object.removeValue(forKey: "rawGeneration")
+        let legacy = try JSONSerialization.data(withJSONObject: object)
+        let legacyDecoded = try JSONDecoder().decode(ChatMessage.self, from: legacy)
+        XCTAssertNil(legacyDecoded.rawGeneration)
+    }
+
+    /// The subagent rebuild keeps the raw generation too, so a spawned run's
+    /// next step extends its pinned prefix instead of re-prefilling.
+    @MainActor
+    func testTheSubagentRebuildUsesTheRawGenerationWhenTheBackendKeptIt() throws {
+        let model = try config("mistral_large5")
+        let raw = "[THINK]plan[/THINK]\nAnswer"
+        let turns = LocalAgentBackend.conversationTurns(from: [
+            .user("hi"),
+            .assistant(text: "Answer", thinking: "plan", calls: [], rawText: raw),
+            .user("again"),
+        ], isNemoChonk: true)
+        XCTAssertTrue(turns[1].verbatimAssistantRendering)
+        XCTAssertEqual(turns[1].text, raw)
+        let rendered = ChatPromptFormatter.formatConversation(
+            turns: turns, cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertTrue(
+            rendered.contains("[INST]hi[/INST][THINK]plan[/THINK]\nAnswer</s>"),
+            rendered.debugDescription
+        )
+    }
+
     // MARK: - The operator's effort override
 
     /// The override reaches the rendered prompt, not just the enum: this is the
@@ -444,7 +544,8 @@ final class NemoChonkFormatterTests: XCTestCase {
                         name: "shell_run",
                         arguments: ["command": "ls"],
                         rawArguments: #"{"command":"ls"}"#
-                    )]
+                    )],
+                    rawText: nil
                 ),
                 .toolResult(callId: "1", name: "shell_run", content: "[shell_run] success", isError: false),
                 .user("now summarize"),

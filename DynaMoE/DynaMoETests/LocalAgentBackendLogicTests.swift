@@ -48,7 +48,7 @@ final class LocalAgentBackendLogicTests: XCTestCase {
     func testToolResultsBecomeToolResultTurnsNotOrdinaryUserTurns() {
         let turns = LocalAgentBackend.conversationTurns(from: [
             .user("read the file"),
-            .assistant(text: "reading", thinking: "", calls: []),
+            .assistant(text: "reading", thinking: "", calls: [], rawText: nil),
             .toolResult(callId: "call_1", name: "file_read", content: "[file_read] ok", isError: false)
         ])
         XCTAssertEqual(turns.count, 3)
@@ -62,7 +62,7 @@ final class LocalAgentBackendLogicTests: XCTestCase {
 
     func testACompletedTurnKeepsItsReasoningBlockClosed() {
         let turns = LocalAgentBackend.conversationTurns(from: [
-            .assistant(text: "the answer", thinking: "the reasoning", calls: [])
+            .assistant(text: "the answer", thinking: "the reasoning", calls: [], rawText: nil)
         ])
         XCTAssertEqual(turns.count, 1)
         XCTAssertTrue(turns[0].text.contains("the reasoning"))
@@ -73,7 +73,7 @@ final class LocalAgentBackendLogicTests: XCTestCase {
     func testACallMissingFromTheAssistantTextIsEchoed() {
         let call = AgentToolCall(id: "call_1", name: "file_read", arguments: ["path": "a"], rawArguments: "{\"path\":\"a\"}")
         let turns = LocalAgentBackend.conversationTurns(from: [
-            .assistant(text: "I will read it.", thinking: "", calls: [call])
+            .assistant(text: "I will read it.", thinking: "", calls: [call], rawText: nil)
         ])
         XCTAssertTrue(turns[0].text.contains(ChatPromptFormatter.openAIToolCallEchoPrefix))
         XCTAssertTrue(turns[0].text.contains("file_read"))
@@ -84,7 +84,7 @@ final class LocalAgentBackendLogicTests: XCTestCase {
         let call = AgentToolCall(id: "call_1", name: "file_read", arguments: ["path": "a"])
         let text = "x \(StreamingToolParser.qwenToolCallOpen)<function=file_read></function>\(StreamingToolParser.qwenToolCallClose)"
         let turns = LocalAgentBackend.conversationTurns(from: [
-            .assistant(text: text, thinking: "", calls: [call])
+            .assistant(text: text, thinking: "", calls: [call], rawText: nil)
         ])
         XCTAssertFalse(
             turns[0].text.contains(ChatPromptFormatter.openAIToolCallEchoPrefix),
@@ -120,7 +120,7 @@ final class LocalAgentBackendLogicTests: XCTestCase {
             systemPrompt: "sys",
             messages: [
                 .user("first"),
-                .assistant(text: "reply", thinking: "", calls: []),
+                .assistant(text: "reply", thinking: "", calls: [], rawText: nil),
                 .user("second")
             ],
             thinkingEnabled: false,

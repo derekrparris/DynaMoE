@@ -331,7 +331,14 @@ nonisolated public enum NemoChonkTurnRunner {
             throw NemoChonkTurnError.promptTooLong(promptTokens: promptTokenIds.count, limit: limit)
         }
         // The proposal is advisory: the executor knows what it actually holds.
-        let proposed = max(0, min(prefixTokens, promptTokenIds.count - 1))
+        // An image turn always starts from position 0: the prefix rule is keyed
+        // on TOKEN IDS only, and any two pictures of the same grid expand to
+        // identical image token ids, so a token match cannot tell a changed
+        // picture from the old one. A caller that passes both `prefixTokens`
+        // and `imageRows` must not skip prefill over the span.
+        let proposed = imageRows.isEmpty
+            ? max(0, min(prefixTokens, promptTokenIds.count - 1))
+            : 0
         var reusable = proposed > 0
             ? forward.reusablePrefix(proposedPrefix: proposed, promptTokenIds: promptTokenIds)
             : 0

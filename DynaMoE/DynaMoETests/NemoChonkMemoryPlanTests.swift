@@ -36,6 +36,29 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         )
     }
 
+    /// A small synthetic `params.json` so the plan arithmetic can be gated
+    /// without the published checkpoint.
+    private func syntheticConfig() throws -> NemoChonkConfig {
+        let json = """
+        {
+          "dim": 64, "n_layers": 2, "head_dim": 16, "hidden_dim": 128,
+          "n_heads": 2, "n_kv_heads": 1, "vocab_size": 128,
+          "max_position_embeddings": 256, "rope_theta": 10000.0, "norm_eps": 1e-5,
+          "nope": "nope", "ffn_type": "squared_relu",
+          "hybrid_layer_pattern": "M*",
+          "dsa": {"topk": 4, "n_heads": 2, "head_dim": 8},
+          "moe": {"num_experts": 4, "num_experts_per_tok": 2,
+                  "num_shared_experts": 1,
+                  "expert_hidden_dim": 32, "expert_latent_dim": 32},
+          "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 8,
+                  "v_head_dim": 4, "conv_kernel_size": 4, "num_householder": 2},
+          "residual": {"wide_residual": {"num_residuals": 3}},
+          "quantization": {}
+        }
+        """
+        return try NemoChonkConfig.decode(jsonData: Data(json.utf8))
+    }
+
     /// The published checkpoint's plan, from its own catalog.
     private func publishedPlan() throws -> NemoChonkMemoryPlan {
         let directory = try snapshot()
@@ -223,5 +246,69 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         for term in ["position", "KV", "fixed state", "dense", "routed experts", "head", "vision", "mtp"] {
             XCTAssertTrue(line.contains(term), "\(term) missing from: \(line)")
         }
+    }
+
+    /// The two host-side terms P3 found missing: the decoded-matrix cache a
+    /// host-fallback turn may fill and the vision tower's widened floats are
+    /// charged when the flags ask for them, and zero otherwise.
+    func testTheHostMatrixCacheAndDecodedVisionAreChargedOnlyWhenAsked() throws {
+        let config = try syntheticConfig()
+        let required = NemoChonkWeightCatalog.requiredTensors(config: config)
+        var refs: [NemoChonkTensorRef] = []
+        for (name, shape) in required {
+            let elements = shape.reduce(1, *)
+            let width: Int
+            let dtype: String
+            if name.hasSuffix(".qscale_weight") {
+                width = 4; dtype = "F32"
+            } else if name.hasSuffix("router_biases") {
+                width = 4; dtype = "F32"
+            } else if name.hasSuffix("_scale") {
+                width = 1; dtype = "U8"
+            } else if NemoChonkContextBudget.isRoutedExpert(name) {
+                width = 1; dtype = "U8"
+            } else {
+                width = 2; dtype = "BF16"
+            }
+            refs.append(NemoChonkTensorRef(
+                name: name, shardIndex: 0, byteOffset: 0,
+                byteLength: UInt64(elements * width), dtype: dtype, shape: shape
+            ))
+        }
+        refs.append(NemoChonkTensorRef(
+            name: "vision_encoder.fake.weight", shardIndex: 0, byteOffset: 0,
+            byteLength: 20, dtype: "BF16", shape: [10]
+        ))
+        let catalog = NemoChonkWeightCatalog(mainFile: refs)
+
+        let plain = NemoChonkMemoryPlan.make(
+            config: config, catalog: catalog, contextLength: 64
+        )
+        XCTAssertEqual(plain.hostMatrixCacheBytes, 0)
+        XCTAssertEqual(plain.visionDecodedBytes, 0)
+        XCTAssertEqual(plain.visionWeightBytes, 20)
+
+        let charged = NemoChonkMemoryPlan.make(
+            config: config, catalog: catalog, contextLength: 64,
+            hostMatrixCacheBytes: 1234, includesVisionDecodedWeights: true
+        )
+        XCTAssertEqual(charged.hostMatrixCacheBytes, 1234)
+        XCTAssertEqual(charged.visionDecodedBytes, 40)
+        XCTAssertEqual(
+            charged.fixedBytes(positions: 64) - plain.fixedBytes(positions: 64),
+            1234 + 40
+        )
+        XCTAssertTrue(
+            charged.describe(expertSlots: 1).contains("decoded matrix cache"),
+            charged.describe(expertSlots: 1)
+        )
+
+        // The catalog-less fallback agrees with the catalog walk, including
+        // `router_biases` priced as F32 rather than BF16.
+        let fallback = NemoChonkMemoryPlan.make(
+            config: config, catalog: nil, contextLength: 64
+        )
+        XCTAssertEqual(fallback.denseWeightBytes, plain.denseWeightBytes)
+        XCTAssertEqual(fallback.routedExpertBytes, plain.routedExpertBytes)
     }
 }

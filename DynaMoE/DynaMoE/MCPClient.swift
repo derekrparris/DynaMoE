@@ -94,6 +94,14 @@ public nonisolated indirect enum MCPJSONValue: Sendable, Equatable {
                 self = .bool(number.boolValue)
                 return
             }
+            // A floating-point NSNumber stays a double even when its value is
+            // integral: JSON `1.0` and `1` are different Python objects, and
+            // `pythonJSON` must render `1.0` as `1.0`. The old code collapsed
+            // every whole double to an Int.
+            if CFNumberIsFloatType(number) {
+                self = .double(number.doubleValue)
+                return
+            }
             let doubleValue = number.doubleValue
             if doubleValue == doubleValue.rounded(), abs(doubleValue) < 9_007_199_254_740_992 {
                 self = .int(number.intValue)

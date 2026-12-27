@@ -711,7 +711,12 @@ nonisolated struct AgentSampling: Codable, Equatable, Sendable {
 
 nonisolated enum AgentBackendMessage: Sendable {
     case user(String)
-    case assistant(text: String, thinking: String, calls: [AgentToolCall])
+    /// `rawText` is the model's raw generation for an assistant turn (EOS
+    /// excluded) when the backend knows it. Families whose replay is
+    /// byte-sensitive (Mistral 5 Nano) rebuild the turn from this instead of
+    /// from the trimmed `text`/`thinking` display parts; nil when the content
+    /// was folded/rewritten or the backend has no separate raw form.
+    case assistant(text: String, thinking: String, calls: [AgentToolCall], rawText: String?)
     case toolResult(callId: String, name: String, content: String, isError: Bool)
 }
 
