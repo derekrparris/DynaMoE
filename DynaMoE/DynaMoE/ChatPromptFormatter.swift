@@ -975,6 +975,39 @@ public enum ChatPromptFormatter {
             .contains { trimmed.hasPrefix($0) }
     }
 
+    /// Whether a prompt is already a rendering of Mistral 5 Nano's v15
+    /// template.
+    ///
+    /// Every `NemoChonkPrompt.render` begins with `<s>` (`beginOfText`), so this
+    /// is a PREFIX test on that marker -- the same shape
+    /// `isAlreadyInklingTemplated` and `isAlreadyDeepSeekTemplated` were
+    /// hardened to. It used to be `prompt.contains("[INST]")`, which made any
+    /// user text that QUOTES a turn marker (a pasted transcript, a question
+    /// about the template, or the marker-injection case `PromptMarkers` exists
+    /// for) look like a rendered prompt and get injected verbatim -- dropping
+    /// `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]` and `[MODEL_SETTINGS]`.
+    ///
+    /// `<s>` alone is not evidence either: it is also the HTML strikethrough
+    /// tag, so a plain user prompt that starts with `<s>` used to bypass
+    /// `NemoChonkPrompt.render` the same way. Every rendering writes one of
+    /// three blocks immediately after the BOS -- `[SYSTEM_PROMPT]` when there
+    /// is a system turn, else `[AVAILABLE_TOOLS]` when there are tools, else
+    /// `[MODEL_SETTINGS]` -- so the probe requires one of those as a PREFIX of
+    /// the remainder. A `contains` here is not enough: a user prompt that
+    /// starts with `<s>` and later QUOTES `[INST]` (a pasted transcript) would
+    /// still be taken for a rendered prompt.
+    static func isAlreadyNemoChonkTemplated(
+        _ prompt: String,
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> Bool {
+        let trimmed = prompt.drop { $0.isWhitespace }
+        guard trimmed.hasPrefix(markers.beginOfText) else { return false }
+        let rest = trimmed.dropFirst(markers.beginOfText.count)
+        return [markers.beginSystem, markers.beginTools, markers.beginModelSettings]
+            .filter { !$0.isEmpty }
+            .contains { rest.hasPrefix($0) }
+    }
+
     /// Whether a prompt is already a rendering of this family's template.
     ///
     /// Every rendering begins with a ROLE marker: the tool declarations and the
@@ -989,34 +1022,6 @@ public enum ChatPromptFormatter {
     /// prompt, the effort line and every `tool_declare` message. Reachable from
     /// `/v1/chat/completions` and from the in-app send path, because both route a
     /// plain turn through `formatPrompt`.
-    /// Whether a prompt is already a rendering of Mistral 5 Nano's v15
-    /// template.
-    ///
-    /// Every `NemoChonkPrompt.render` begins with `<s>` (`beginOfText`), so this
-    /// is a PREFIX test on that marker -- the same shape
-    /// `isAlreadyInklingTemplated` and `isAlreadyDeepSeekTemplated` were
-    /// hardened to. It used to be `prompt.contains("[INST]")`, which made any
-    /// user text that QUOTES a turn marker (a pasted transcript, a question
-    /// about the template, or the marker-injection case `PromptMarkers` exists
-    /// for) look like a rendered prompt and get injected verbatim -- dropping
-    /// `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]` and `[MODEL_SETTINGS]`.
-    static func isAlreadyNemoChonkTemplated(
-        _ prompt: String,
-        markers: NemoChonkPromptMarkers = .familyDefault
-    ) -> Bool {
-        let trimmed = prompt.drop { $0.isWhitespace }
-        guard trimmed.hasPrefix(markers.beginOfText) else { return false }
-        // `<s>` alone is not evidence of a rendered prompt: it is also the
-        // HTML strikethrough tag, so a plain user prompt that starts with
-        // `<s>` (or any literal `<s>`) through `formatPrompt` used to bypass
-        // `NemoChonkPrompt.render` and drop the system prompt, the tools and
-        // the `[MODEL_SETTINGS]` block. Every rendering writes `[INST]` after
-        // the BOS (and the settings block before it), so the probe requires
-        // one of those too.
-        let rest = trimmed.dropFirst(markers.beginOfText.count)
-        return rest.contains(markers.beginInst) || rest.contains(markers.beginModelSettings)
-    }
-
     static func isAlreadyInklingTemplated(
         _ prompt: String,
         markers: Inkling2PromptMarkers = .familyDefault

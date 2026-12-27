@@ -2400,13 +2400,92 @@ skipped, 0 failures. The opt-in batch: `NemoChonkStageTimingTests` 27/27
 `Tools/plan_lint.py` 0 findings; `Tools/nemochonk_goldens.py --selftest` ok.
 
 **Still open.** `dsa.fp8_indexer` and `dsa.fp8_kv_cache` are decoded and
-neither modeled nor ledgered; `use_load_balancing_bias`, `shortcut_moe_pos1`,
-`expert_latent_rms_norm`, `num_shared_experts`, `gdp.decay.lower_bound`,
-`residual_discount` and `vision.rope_theta` are decoded and ignored; nested
-`gdp.decay`/`residual`/`mtp` skip `refuseUnknownKeys`. The converted MXFP8
-buffers are not charged in the memory plan. The plan's own numbers and test
-inventory are stale, and `NemoChonkConformance` is missing from the test
+neither modeled nor ledgered: the decoder computes FP32 indexer scores and
+stores FP32 K/V, so `validateImplementedValues` now REFUSES a file that
+declares either false rather than running the published arithmetic under a
+different declaration. The same pass now refuses `dsa.match_nope`,
+`unemb_logits_in_fp32` and the root allow-listed fields that are never decoded
+at all (`refuseUnreadRootValues`: the `null`-spelled knobs, `ssmax_scaling`,
+`lerope`, `layer_naming_convention`, `converted.PackMxfp4RoutedExperts`,
+`moe.expert_parallel`/`expert_model_parallel`). The converted MXFP8 buffers ARE
+charged in the memory plan (`convertedWeightBytes`, 2,466,250,752 B = the 104
+`layers.*` `qscale_weight` tensors; the 8 `mtp*` ones are excluded because
+`requiredTensors` enumerates no `mtp_*` tensor). The plan's own numbers and
+test inventory are stale, and `NemoChonkConformance` is missing from the test
 matrix.
+
+### The PR #144 re-review: the overlapped fill's own pin, and the rest
+
+The re-review of PR #144 found one confirmed regression (a red gate), one
+doc-comment splice, and a fail-closed pass that still let graph-changing fields
+through.
+
+**P1 — the overlapped fill threw `pairPinned` on its own reservation.**
+`testTheExpertFillOverlapsTheExpertEncode` failed with "expert 220 in layer 5
+is being filled right now". The pinning change made `resident()` refuse a
+pinned slot and `take()` refuse a pair that already has one, and the overlapped
+path does exactly that, in order: `beginPrefill` reserves and PINS the block's
+slots, then the encode loop calls `expertBanks` -> `arena.slot` -> `resident`
+(nil: pinned) -> `take` (nil: `hasSlot`) -> throws `.pairPinned`. The pin check
+is right for a CONCURRENT reader; the thread that TOOK the pin is the one that
+needs to find it.
+
+The fix is `NemoChonkExpertArena.reservedSlot(_:layer:expert:)`, which takes
+the `PendingFill` VALUE: `beginPrefill` now carries `(layer, expert) -> slot`
+for the pairs it reserved, and only the fill's owner can ask for a pinned slot.
+`resident`/`take` still refuse pinned pairs for everyone else (pinned by
+`testAFillsOwnerFindsItsOwnReservationAndNobodyElseDoes`). The lookup does the
+same LRU `touch` `resident` would have done for a hit: without it the
+overlapped arm's recency order diverged from the serial arm's and the next
+block evicted a different expert -- measured as exactly one slot (3,342,336 B)
+of extra read, which the gate's `bytes[0] == bytes[1]` assertion caught.
+
+**P2 — the doc comment splice.** `isAlreadyNemoChonkTemplated`'s doc block had
+been inserted into `isAlreadyInklingTemplated`'s, so the Inkling doc (which
+describes the role-marker prefix test) sat on a function that does not use role
+markers, and `isAlreadyInklingTemplated` had lost its doc entirely. Restored.
+
+**P2 — the probe was a `contains`, not a prefix test.** After the BOS the probe
+tested `rest.contains("[INST]") || rest.contains("[MODEL_SETTINGS]")`, so a
+user prompt that starts with `<s>` and later QUOTES `[INST]` (a pasted
+transcript) still bypassed `NemoChonkPrompt.render` and dropped the system
+prompt, the tools and the `[MODEL_SETTINGS]` block. It is now a PREFIX test
+over the three blocks a rendering can open with (`[SYSTEM_PROMPT]`,
+`[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]`), the same shape the Inkling and
+DeepSeek probes use. The probe had no test at all; it now has two
+(`testAPromptThatQuotesATurnMarkerAfterTheBosIsStillTemplated`,
+`testTheAlreadyTemplatedProbeIsAPrefixTestOverTheOpeningBlocks`).
+
+**P2 — `validateImplementedValues` still let graph-changing fields load
+clean.** `dsa.match_nope`, `dsa.fp8_indexer`, `dsa.fp8_kv_cache` and
+`unemb_logits_in_fp32` are decoded and read by NO code path; they are now
+refused by name unless they carry the published value (`dsa.fp8_kv_cache`
+defaults to `true` now, so an absent key still loads). The root keys that are
+ALLOW-LISTED and never decoded at all are refused by a new
+`refuseUnreadRootValues`: the `null`-spelled knobs (`ragged_attention`,
+`softmax_tanh_gating`, `llama_4_scaling`, `q_lora_rank`, `qk_rope_head_dim`,
+`qk_nope_head_dim`, `kv_lora_rank`, `v_head_dim`, `yarn`, `kv_sharing`),
+`ssmax_scaling`, `lerope`, `layer_naming_convention`,
+`converted.PackMxfp4RoutedExperts` (false means the routed experts are NOT
+packed MXFP4), and `moe.expert_parallel`/`expert_model_parallel`. Pinned by
+`testAnUnreadRootValueIsRefusedByName`.
+
+**P3 — the memory-plan comment's tensor count.** The comment said "112 such
+tensors (2.61 GB)" beside a number computed from 104. Measured from the
+published index: 112 `qscale_weight` tensors = 104 under `layers.*`
+(2,466,250,752 B converted) + 8 under `mtp*` (144,703,488 B; `mtp_linear`
+alone 37,748,736 B). `requiredTensors` enumerates no `mtp_*` tensor at all, so
+the MTP head is excluded because it is never enumerated, not because of
+`mtp_linear` in particular. Corrected.
+
+**P3 — the plan's "Still open" block.** It listed as open several things this
+commit fixed; rewritten to say what is true now.
+
+**The tally.** `cargo test` 31/31. `NemoChonkStageTimingTests` 27/27 (703 s) --
+including `testTheExpertFillOverlapsTheExpertEncode`, which is the gate the
+arena change broke. The fast NemoChonk suites: 190 cases, 1 skipped, 0
+failures, plus 42 cases, 1 skipped, 0 failures for the remaining classes.
+`Tools/plan_lint.py` 0 findings; `Tools/nemochonk_goldens.py --selftest` ok.
 
 ### What is left
 

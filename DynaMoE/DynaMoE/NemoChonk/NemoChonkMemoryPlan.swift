@@ -68,10 +68,14 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     /// are real allocations. Charged here because leaving them out is how a
     /// plan that says "fits" pages itself to death on a smaller machine.
     ///
-    /// The published snapshot has 112 such tensors (2.61 GB); the plan walks
-    /// `requiredTensors`, so the MTP head's own `mtp_linear.qscale_weight`
-    /// (37,748,736 B) is NOT in this number -- the MTP head is a sidecar the
-    /// text turn never reads, and it is not converted.
+    /// The published snapshot has 112 `qscale_weight` tensors, of which 104 are
+    /// under `layers.*` (2,466,250,752 B converted) and 8 under `mtp*`
+    /// (144,703,488 B converted, `mtp_linear` alone 37,748,736 B). The plan
+    /// walks `requiredTensors`, which enumerates no `mtp_*` tensor at all, so
+    /// this number is the 104 `layers.*` ones -- the MTP head is excluded
+    /// because it is never enumerated, not because of `mtp_linear` in
+    /// particular. The MTP head is a sidecar the text turn never reads, and it
+    /// is not converted.
     public let convertedWeightBytes: Int
     /// Why this plan cannot be used, or nil. `make` cannot throw (its callers
     /// take a plan), so a term that a downloaded config or shard header made

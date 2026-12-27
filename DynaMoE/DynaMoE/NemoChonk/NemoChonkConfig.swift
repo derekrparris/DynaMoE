@@ -517,6 +517,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         guard identifies(object) else { throw NemoChonkConfigError.notNemoChonk }
         let root = NemoChonkJSON(object)
         try refuseUnknownKeys(in: root, allowing: Self.rootKeys, where: "params.json")
+        try refuseUnreadRootValues(in: root)
 
         func requireInt(_ json: NemoChonkJSON, _ key: String, where where_: String) throws -> Int {
             guard let value = json.int(key) else {
@@ -578,8 +579,12 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             ssmaxScaling: dsaJSON.bool("ssmax_scaling") ?? false,
             normEps: dsaJSON.float("norm_eps") ?? 1e-6,
             sharing: dsaJSON.string("sharing"),
+            // Both default to the PUBLISHED value (`true`), so a file that
+            // omits the key still loads: `validateImplementedValues` refuses
+            // anything else, and an absent key must not decode to a value the
+            // same pass would refuse.
             fp8Indexer: dsaJSON.bool("fp8_indexer") ?? true,
-            fp8KVCache: dsaJSON.bool("fp8_kv_cache") ?? false
+            fp8KVCache: dsaJSON.bool("fp8_kv_cache") ?? true
         )
         if dsa.ropeHeadDim != 0 {
             throw NemoChonkConfigError.invalidField("dsa.rope_head_dim", "\(dsa.ropeHeadDim): this decoder implements the NoPE indexer (rope_head_dim 0)")
@@ -993,6 +998,35 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try requireEqual("moe.route_every_n", moe.routeEveryN, 1,
                          "this decoder routes every position")
 
+        // --- dsa: three decoded fields NO code path reads ---
+        // `match_nope`, `fp8_indexer` and `fp8_kv_cache` are decoded into the
+        // config and read by no code path, so a file that declares any of them
+        // otherwise loaded clean and ran the published arithmetic under a
+        // different declaration.
+        //
+        // The rule is the one the whole pass applies: the published
+        // checkpoint's values are the supported set. For the two `fp8_*` flags
+        // the published value is `true` while this decoder computes FP32
+        // indexer scores and stores the sparse K/V cache in FP32 -- that
+        // difference is the recorded gap (the plan's "Still open", the
+        // `mxfp8Activation` conformance gate), not something a params.json can
+        // opt out of. A file that declares `false` is not the checkpoint this
+        // decoder was validated against, so it is refused rather than run as if
+        // the flag were absent.
+        try requireEqual("dsa.match_nope", dsa.matchNope, true,
+                         "this decoder implements the NoPE indexer (match_nope true)")
+        try requireEqual("dsa.fp8_indexer", dsa.fp8Indexer, true,
+                         "the published checkpoint declares true; this decoder computes FP32 indexer scores")
+        try requireEqual("dsa.fp8_kv_cache", dsa.fp8KVCache, true,
+                         "the published checkpoint declares true; this decoder stores the sparse K/V cache in FP32")
+
+        // --- the head: `unemb_logits_in_fp32` is decoded and never read ---
+        // The head's logits are FP32 (`floatBuffer(config.vocabSize)`); a file
+        // that declares the head in another precision would run different
+        // arithmetic with nothing to notice it.
+        try requireEqual("unemb_logits_in_fp32", unembLogitsInFP32, true,
+                         "this decoder accumulates the head's logits in FP32")
+
         // --- gdp ---
         if let lower = gdp.decayLowerBound {
             try refuse("gdp.decay.lower_bound", "\(lower)",
@@ -1129,6 +1163,90 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "add_pre_mm_projector_layer_norm", "adapter_bias",
         "projector_gelu_tanh_approximate",
     ]
+
+    /// The root keys this decoder ALLOW-LISTS but never reads.
+    ///
+    /// They are in `rootKeys` because the published `params.json` spells them,
+    /// so refusing them as unknown would refuse the checkpoint itself. But an
+    /// allow-listed key is not a read key: a file that sets one to a value the
+    /// published snapshot does not carry is describing a graph this decoder
+    /// would run as if the key were absent. `validateImplementedValues` covers
+    /// the decoded fields; this is the other half, for the ones that are never
+    /// decoded at all.
+    ///
+    /// The published values are `null` for the first group (a JSON null is how
+    /// this format spells an absent optional), `false` for the two switches,
+    /// `"megatron"` for the naming convention, and one `converted` flag. An
+    /// ABSENT key is accepted: it decodes to the published value by definition.
+    static let unreadRootNullKeys: [String] = [
+        "ragged_attention", "softmax_tanh_gating", "llama_4_scaling",
+        "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "kv_lora_rank",
+        "v_head_dim", "yarn", "kv_sharing",
+    ]
+
+    /// Refuses a root key that is allow-listed and never read but carries a
+    /// value the published snapshot does not.
+    ///
+    /// `dsa.match_nope`/`fp8_indexer`/`fp8_kv_cache` and `unemb_logits_in_fp32`
+    /// are decoded, so they are refused by `validateImplementedValues`; these
+    /// are not decoded at all, so nothing else would ever look at them.
+    static func refuseUnreadRootValues(in root: NemoChonkJSON) throws {
+        func refuse(_ field: String, _ value: String, _ detail: String) throws {
+            throw NemoChonkConfigError.invalidField(field, "\(value): \(detail)")
+        }
+        // A key the published file spells `null` must stay null (or be absent):
+        // a number, a string or an object there is a knob this graph does not
+        // have.
+        for key in unreadRootNullKeys where root.has(key) && !root.isNull(key) {
+            try refuse(key, "\(root.raw[key] ?? "null")",
+                       "this decoder implements no such field; the published checkpoint spells it null")
+        }
+        // Two switches the published file sets false. `ssmax_scaling` also
+        // exists under `dsa` (where true is refused); this is the root copy.
+        for key in ["ssmax_scaling", "lerope"] {
+            guard let value = root.bool(key) else {
+                if root.has(key), !root.isNull(key) {
+                    try refuse(key, "\(root.raw[key] ?? "")", "must be a boolean")
+                }
+                continue
+            }
+            if value {
+                try refuse(key, "true", "this decoder implements neither the scaled softmax nor LeRoPE")
+            }
+        }
+        // Megatron naming is what the catalog's tensor paths assume: a MoE
+        // block's FFN lives at the MIXER's sublayer index.
+        if let naming = root.string("layer_naming_convention"), naming != "megatron" {
+            try refuse("layer_naming_convention", "'\(naming)'",
+                       "this decoder implements the megatron naming the published checkpoint uses")
+        }
+        // `converted` records the load-time repacking the checkpoint has already
+        // had done. `PackMxfp4RoutedExperts: false` means the routed experts are
+        // NOT packed MXFP4, which is a different tensor layout entirely -- and
+        // the decoder would read them as if they were.
+        if let converted = root.object("converted") {
+            let unknown = converted.unknownKeys(allowing: ["PackMxfp4RoutedExperts"])
+            if let first = unknown.first {
+                try refuse("converted.\(first)", "present",
+                           "this decoder knows only converted.PackMxfp4RoutedExperts")
+            }
+            if let packed = converted.bool("PackMxfp4RoutedExperts"), !packed {
+                try refuse("converted.PackMxfp4RoutedExperts", "false",
+                           "this decoder reads the routed experts as packed MXFP4")
+            }
+        }
+        // The MoE block's two parallelism counts: allow-listed, never decoded,
+        // and both 1 on the published checkpoint (a single-device graph).
+        if let moe = root.object("moe") {
+            for key in ["expert_parallel", "expert_model_parallel"] {
+                guard let value = moe.int(key) else { continue }
+                if value != 1 {
+                    try refuse("moe.\(key)", "\(value)",
+                               "this decoder implements a single-device graph")
+                }
+            }
+        }
+    }
 
     /// Refuses a key this decoder does not know, so a new architecture knob
     /// cannot load clean and be answered by whatever the graph happens to do.

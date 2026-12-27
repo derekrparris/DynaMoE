@@ -189,6 +189,70 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertNotNil(arena.resident(layer: 0, expert: 0))
     }
 
+    /// The fill's OWNER can look its reservation up on the fill, and nobody
+    /// else can.
+    ///
+    /// `resident` answers nil for a pinned slot on purpose (its bytes have not
+    /// landed), and `take` refuses a pair that already has a slot, so the
+    /// overlapped-fill path -- which reserves the block's slots in
+    /// `beginPrefill` and then resolves the SAME pairs' banks while the read is
+    /// still landing -- used to throw `pairPinned` on its own reservation.
+    /// `reservedSlot(_:layer:expert:)` is the lookup that answers it, and it
+    /// takes the fill VALUE, so a thread that does not hold the fill cannot ask
+    /// for a pinned slot.
+    func testAFillsOwnerFindsItsOwnReservationAndNobodyElseDoes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let arena = try NemoChonkExpertArena(capacity: 4, geometry: geometry, device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 4).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        let fill = try XCTUnwrap(arena.beginPrefill(
+            layer: 0, experts: [0, 1], offsets: { _ in offsets }, reader: reader
+        ))
+        // The owner finds both reservations, and they are distinct slots.
+        let first = try XCTUnwrap(arena.reservedSlot(fill, layer: 0, expert: 0))
+        let second = try XCTUnwrap(arena.reservedSlot(fill, layer: 0, expert: 1))
+        XCTAssertNotEqual(first, second)
+        // A pair the fill did not reserve answers nil, not a slot.
+        XCTAssertNil(arena.reservedSlot(fill, layer: 0, expert: 2))
+        XCTAssertNil(arena.reservedSlot(fill, layer: 1, expert: 0))
+        // The rest of the arena still refuses the pinned pairs: a reader that
+        // is not the fill must not see the bytes, and must not take a second
+        // slot for a pair that already owns one.
+        XCTAssertNil(arena.resident(layer: 0, expert: 0))
+        XCTAssertFalse(arena.isResident(layer: 0, expert: 0))
+        XCTAssertThrowsError(try arena.slot(
+            layer: 0, expert: 0, offsets: offsets, reader: reader
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkArenaError, .pairPinned(layer: 0, expert: 0),
+                "a pinned pair must refuse a second slot, not take one"
+            )
+        }
+        // Once the fill lands, the same slots are resident and the fill's own
+        // answer is unchanged.
+        try arena.finishPrefill(fill)
+        XCTAssertEqual(arena.resident(layer: 0, expert: 0), first)
+        XCTAssertEqual(arena.resident(layer: 0, expert: 1), second)
+        XCTAssertEqual(arena.reservedSlot(fill, layer: 0, expert: 0), first)
+    }
+
     /// The arena, measured on the published checkpoint: hit rate and pread
     /// time over the 16-token reference prompt.
     func testTheArenaMeasuresItsHitRateAndPreadTime() throws {

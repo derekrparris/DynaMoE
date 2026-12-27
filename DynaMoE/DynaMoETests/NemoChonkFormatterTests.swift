@@ -293,8 +293,9 @@ final class NemoChonkFormatterTests: XCTestCase {
     }
 
     /// A prompt that IS a rendering of the template still passes through
-    /// verbatim: the probe requires `[INST]` or `[MODEL_SETTINGS]` after the
-    /// BOS, which every rendering writes.
+    /// verbatim: the probe requires one of the blocks a rendering writes
+    /// immediately after the BOS (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]` or
+    /// `[MODEL_SETTINGS]`).
     func testAnAlreadyTemplatedPromptPassesThroughVerbatim() throws {
         let model = try config("mistral_large5")
         let already = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
@@ -306,6 +307,68 @@ final class NemoChonkFormatterTests: XCTestCase {
             modelConfig: model
         )
         XCTAssertEqual(rendered, already)
+    }
+
+    /// The probe is a PREFIX test over the blocks a rendering opens with, not a
+    /// `contains`: a prompt that starts with `<s>` and later QUOTES `[INST]` (a
+    /// pasted transcript) is a plain user turn and must be rendered through the
+    /// template, or the system prompt, the tools and the `[MODEL_SETTINGS]`
+    /// block are dropped.
+    func testAPromptThatQuotesATurnMarkerAfterTheBosIsStillTemplated() throws {
+        let model = try config("mistral_large5")
+        let quoted = "<s>here is a transcript: [INST]hi[/INST]"
+        XCTAssertFalse(
+            ChatPromptFormatter.isAlreadyNemoChonkTemplated(quoted),
+            "a quoted [INST] after the BOS is not a rendered prompt"
+        )
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: quoted,
+            cleanSystem: "be careful",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkTools: [NemoChonkToolDeclaration(
+                name: "get_weather", description: "Get weather",
+                parametersJSON: "{\"type\": \"object\"}"
+            )]
+        )
+        XCTAssertTrue(rendered.hasPrefix("<s>[SYSTEM_PROMPT]be careful[/SYSTEM_PROMPT]"), rendered)
+        XCTAssertTrue(rendered.contains("[AVAILABLE_TOOLS]"), rendered)
+        XCTAssertTrue(rendered.contains("[MODEL_SETTINGS]"), rendered)
+        XCTAssertTrue(rendered.contains("[INST]"), rendered)
+    }
+
+    /// The probe's own truth table: every shape a `NemoChonkPrompt.render`
+    /// opens with is accepted, and nothing else is.
+    func testTheAlreadyTemplatedProbeIsAPrefixTestOverTheOpeningBlocks() throws {
+        let markers = NemoChonkPromptMarkers.familyDefault
+        // The three openings a rendering can have, in the renderer's own order.
+        XCTAssertTrue(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + markers.beginSystem + "s" + markers.endSystem))
+        XCTAssertTrue(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + markers.beginTools + "[]" + markers.endTools))
+        XCTAssertTrue(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + markers.beginModelSettings + "{}" + markers.endModelSettings))
+        // Leading whitespace is dropped before the test, the way the siblings do.
+        XCTAssertTrue(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            "  \n" + markers.beginOfText + markers.beginModelSettings
+                + "{}" + markers.endModelSettings + markers.beginInst + "hi" + markers.endInst))
+        // `[INST]` is NOT one of them: `render` always writes the settings
+        // block before the first turn, so a BOS followed directly by a turn
+        // marker is not a rendering of this template.
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + markers.beginInst + "hi" + markers.endInst))
+        // A bare BOS, a BOS with prose, and the HTML strikethrough tag are not
+        // renderings.
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated(markers.beginOfText))
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + "hello"))
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated("<s>struck</s> text"))
+        // A marker that is not at the start of the remainder does not count.
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginOfText + "x" + markers.beginInst + "hi" + markers.endInst))
+        XCTAssertFalse(ChatPromptFormatter.isAlreadyNemoChonkTemplated(
+            markers.beginInst + "hi" + markers.endInst))
     }
 
     // MARK: - The local subagent's door into this family

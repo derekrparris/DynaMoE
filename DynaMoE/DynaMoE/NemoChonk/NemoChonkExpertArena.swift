@@ -895,6 +895,52 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         /// The slots this fill reserved and pinned. `finishPrefill` unpins them
         /// when the read has landed (or failed).
         let slots: [Int]
+        /// (layer, expert) -> slot for the pairs THIS fill reserved.
+        ///
+        /// `resident` answers nil for a pinned slot on purpose: its bytes have
+        /// not landed, so a reader that is not part of the fill must not see
+        /// it. The caller that TOOK the pin is the exception -- the overlapped
+        /// fill reserves the block's slots in `beginPrefill` and then resolves
+        /// the same pairs' banks while the read is still landing, so it has to
+        /// find the slot it reserved rather than be told the pair is pinned
+        /// (or take a second slot for it). Carrying the table on the fill is
+        /// what makes that exception the fill owner's alone: a thread that
+        /// does not hold this value cannot ask for a pinned slot.
+        let reserved: [Int: Int]
+    }
+
+    /// The slot `fill` reserved for (layer, expert), or nil when the pair was a
+    /// hit or was not part of the block.
+    ///
+    /// The fill's OWNER's lookup, and the only way to reach a pinned slot: the
+    /// caller has to hold the `PendingFill` value. It does the same LRU move
+    /// `resident` does, because the seam it serves is documented as "the bytes
+    /// and the slots are the same either way" -- without the `touch` the
+    /// overlapped arm's recency order diverged from the serial arm's and the
+    /// next block evicted a different expert (measured: one slot, 3,342,336 B,
+    /// of extra read).
+    ///
+    /// The caller must join the fill before the GPU reads the buffer: the
+    /// slot's bytes are still landing while this answers.
+    public func reservedSlot(
+        _ fill: PendingFill, layer: Int, expert: Int
+    ) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let slot = fill.reserved[pairKey(layer, expert)] else { return nil }
+        // The slot is pinned by this fill, so it is in the table and in the LRU
+        // list; the move is the one `resident` would have done for a hit.
+        if linearLookupEnabled {
+            if let index = linearOrder.firstIndex(where: {
+                $0.layer == layer && $0.expert == expert
+            }) {
+                let entry = linearOrder.remove(at: index)
+                linearOrder.insert(entry, at: 0)
+            }
+        } else {
+            touch(slot)
+        }
+        return slot
     }
 
     /// Reserves a slot for every miss of `experts` and returns the ranges to
@@ -908,7 +954,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         reader: NemoChonkArenaShardReader
     ) -> PendingFill? {
         lock.lock()
-        var pending: [(slot: Int, offsets: NemoChonkExpertOffsets)] = []
+        var pending: [(slot: Int, expert: Int, offsets: NemoChonkExpertOffsets)] = []
         var seen = Set<Int>()
         for expert in experts where seen.insert(expert).inserted {
             guard let resolved = offsets(expert) else { continue }
@@ -939,7 +985,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                     counters.refetchMisses += 1
                 }
             }
-            pending.append((slot, resolved))
+            pending.append((slot, expert, resolved))
         }
         lock.unlock()
         guard !pending.isEmpty, !skipsExpertFill else {
@@ -979,7 +1025,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 destination: slotBase.advanced(by: geometry.w2ScaleOffset),
                 length: geometry.w2ScaleBytes))
         }
-        return PendingFill(ranges: ranges, reader: reader, slots: pending.map(\.slot))
+        var reserved: [Int: Int] = [:]
+        reserved.reserveCapacity(pending.count)
+        for entry in pending {
+            reserved[pairKey(layer, entry.expert)] = entry.slot
+        }
+        return PendingFill(
+            ranges: ranges, reader: reader, slots: pending.map(\.slot), reserved: reserved
+        )
     }
 
     /// Reads a pending fill's ranges and updates the arena's counters.

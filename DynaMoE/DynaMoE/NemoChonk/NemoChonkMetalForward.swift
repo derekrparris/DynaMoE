@@ -3631,7 +3631,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             let arenaStarted = DispatchTime.now().uptimeNanoseconds
             let bank = try expertBanks(
                 layer: ffnIndex, expert: group.expert, useArena: arenaHoldsBlock,
-                countingHit: !batchedFillCounts
+                countingHit: !batchedFillCounts, reservedBy: pendingFill
             )
             if recordsStageTiming {
                 hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
@@ -3825,15 +3825,33 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// One expert's two banks: the arena slot when an arena is installed,
     /// otherwise the shard mappings.
+    ///
+    /// `reservedBy` is the in-flight fill that reserved this block's slots
+    /// (`overlapsExpertFill`). A slot that fill pinned is neither resident nor
+    /// free to reserve again -- `resident` answers nil for it (its bytes have
+    /// not landed) and `take` refuses a second slot for a pair that already
+    /// owns one -- so the fill's OWNER looks its reservation up on the fill
+    /// instead of through `slot()`. Every other caller passes nil and gets the
+    /// pinned-pair refusal, which is what a concurrent reader needs.
     private func expertBanks(
-        layer: Int, expert: Int, useArena: Bool = true, countingHit: Bool = true
+        layer: Int, expert: Int, useArena: Bool = true, countingHit: Bool = true,
+        reservedBy fill: NemoChonkExpertArena.PendingFill? = nil
     ) throws -> (w1: NemoChonkExpertBank, w2: NemoChonkExpertBank) {
         if useArena, let arena = expertArena, let reader = arenaReader,
            let offsets = expertOffsets(layer: layer, expert: expert) {
-            let slot = try arena.slot(
-                layer: layer, expert: expert, offsets: offsets, reader: reader,
-                countingHit: countingHit
-            )
+            let slot: Int
+            if let fill, let reserved = arena.reservedSlot(
+                fill, layer: layer, expert: expert
+            ) {
+                // The fill counted this pair's miss in `beginPrefill`; the
+                // lookup here is the same expert and must not count it again.
+                slot = reserved
+            } else {
+                slot = try arena.slot(
+                    layer: layer, expert: expert, offsets: offsets, reader: reader,
+                    countingHit: countingHit
+                )
+            }
             let geometry = arena.geometry
             let base = UInt64(slot * geometry.slotBytes)
             let w1 = NemoChonkExpertBank(

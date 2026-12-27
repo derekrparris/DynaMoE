@@ -862,6 +862,16 @@ final class NemoChonkPromptTests: XCTestCase {
             ("vision_encoder.adapter_bias", { withVision(&$0); var v = $0["vision_encoder"] as! [String: Any]; v["adapter_bias"] = true; $0["vision_encoder"] = v }),
             ("vision_encoder.projector_gelu_tanh_approximate", { withVision(&$0); var v = $0["vision_encoder"] as! [String: Any]; v["projector_gelu_tanh_approximate"] = false; $0["vision_encoder"] = v }),
             ("vision_encoder.rope_theta", { withVision(&$0); var v = $0["vision_encoder"] as! [String: Any]; v["rope_theta"] = 5000.0; $0["vision_encoder"] = v }),
+            // The dsa fields that are decoded and read by NO code path: the
+            // indexer is the NoPE one, its scores are FP32 and the sparse K/V
+            // cache is stored FP32, so a file that declares otherwise is a
+            // different arithmetic that used to load clean.
+            ("dsa.match_nope", { var d = $0["dsa"] as! [String: Any]; d["match_nope"] = false; $0["dsa"] = d }),
+            ("dsa.fp8_indexer", { var d = $0["dsa"] as! [String: Any]; d["fp8_indexer"] = false; $0["dsa"] = d }),
+            ("dsa.fp8_kv_cache", { var d = $0["dsa"] as! [String: Any]; d["fp8_kv_cache"] = false; $0["dsa"] = d }),
+            // The head's precision: decoded into `unembLogitsInFP32` and never
+            // read anywhere.
+            ("unemb_logits_in_fp32", { $0["unemb_logits_in_fp32"] = false }),
         ]
         // The fixture itself is accepted (every value is the published one).
         XCTAssertNoThrow(try NemoChonkConfig.decode(object: try configObject()))
@@ -900,6 +910,72 @@ final class NemoChonkPromptTests: XCTestCase {
                     return
                 }
                 XCTAssertEqual(location, where_)
+            }
+        }
+    }
+
+    /// The root keys this decoder ALLOW-LISTS but never reads are refused by
+    /// name when they carry a value the published snapshot does not.
+    ///
+    /// They are in `rootKeys` because the published `params.json` spells them,
+    /// so refusing them as unknown would refuse the checkpoint itself. But an
+    /// allow-listed key is not a read key: `converted.PackMxfp4RoutedExperts:
+    /// false` means the routed experts are not packed MXFP4 at all, and the
+    /// decoder would read them as if they were. Every one of these loaded clean
+    /// before this pass existed.
+    func testAnUnreadRootValueIsRefusedByName() throws {
+        let cases: [(String, (inout [String: Any]) -> Void)] = [
+            // The knobs the published file spells `null`: a value there is a
+            // graph this decoder does not have.
+            ("ragged_attention", { $0["ragged_attention"] = true }),
+            ("softmax_tanh_gating", { $0["softmax_tanh_gating"] = true }),
+            ("llama_4_scaling", { $0["llama_4_scaling"] = ["beta": 0.1] }),
+            ("q_lora_rank", { $0["q_lora_rank"] = 1536 }),
+            ("qk_rope_head_dim", { $0["qk_rope_head_dim"] = 64 }),
+            ("qk_nope_head_dim", { $0["qk_nope_head_dim"] = 128 }),
+            ("kv_lora_rank", { $0["kv_lora_rank"] = 512 }),
+            ("v_head_dim", { $0["v_head_dim"] = 256 }),
+            ("yarn", { $0["yarn"] = ["factor": 4] }),
+            ("kv_sharing", { $0["kv_sharing"] = true }),
+            // The two switches the published file sets false.
+            ("ssmax_scaling", { $0["ssmax_scaling"] = true }),
+            ("lerope", { $0["lerope"] = true }),
+            // Megatron naming is what the catalog's tensor paths assume.
+            ("layer_naming_convention", { $0["layer_naming_convention"] = "llama" }),
+            // The repacking record: false means the routed experts are NOT
+            // packed MXFP4, and the decoder would read them as if they were.
+            ("converted.PackMxfp4RoutedExperts", { $0["converted"] = ["PackMxfp4RoutedExperts": false] }),
+            ("converted.SomethingElse", { $0["converted"] = ["PackMxfp4RoutedExperts": true, "SomethingElse": true] }),
+            // The MoE block's two parallelism counts: allow-listed, never
+            // decoded, both 1 on the published checkpoint.
+            ("moe.expert_parallel", { var m = $0["moe"] as! [String: Any]; m["expert_parallel"] = 2; $0["moe"] = m }),
+            ("moe.expert_model_parallel", { var m = $0["moe"] as! [String: Any]; m["expert_model_parallel"] = 8; $0["moe"] = m }),
+        ]
+        // The fixture is accepted, and so is a file that spells the published
+        // values explicitly.
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: try configObject()))
+        var published = try configObject()
+        published["ragged_attention"] = NSNull()
+        published["ssmax_scaling"] = false
+        published["lerope"] = false
+        published["layer_naming_convention"] = "megatron"
+        published["converted"] = ["PackMxfp4RoutedExperts": true]
+        var moe = published["moe"] as! [String: Any]
+        moe["expert_parallel"] = 1
+        moe["expert_model_parallel"] = 1
+        published["moe"] = moe
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: published))
+        for (field, mutate) in cases {
+            var object = try configObject()
+            mutate(&object)
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: object), "expected refusal for \(field)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let name, _) = error else {
+                    XCTFail("wrong error for \(field): \(error)")
+                    return
+                }
+                XCTAssertEqual(name, field)
             }
         }
     }
