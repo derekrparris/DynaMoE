@@ -4662,7 +4662,14 @@ struct ChatMessageView: View, Equatable {
     /// suffix after a call while a non-Gemma answer that merely documents
     /// `<|tool_call>` must keep the rest of its text.
     static func cleanedMarkdown(_ content: String, isGemmaDialect: Bool) -> String {
-        var clean = content
+        // Code is not call machinery. An answer that DOCUMENTS a marker -- a
+        // backtick span or a fenced block spelling `<tool_call>` -- was being
+        // truncated at the marker, so everything from the backtick on was lost:
+        // the bubble showed `... contained \`` and nothing else. Mask the code
+        // regions first, so neither the block strips below nor the opener
+        // truncation can see a marker that is inside one, then restore them.
+        let (masked, restore) = maskingCodeRegions(content)
+        var clean = masked
         // Complete blocks go first, so a closed call is removed without discarding an
         // answer that resumes after it. What is left of a block the regexes cannot
         // match (a dialect's own spelling, or a call still streaming) is caught by the
@@ -4677,7 +4684,73 @@ struct ChatMessageView: View, Equatable {
         if let opener = firstToolCallOpenerRange(in: clean, isGemmaDialect: isGemmaDialect) {
             clean = String(clean[..<opener.lowerBound])
         }
-        return clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        return restore(clean).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Masks the answer's code regions with a UNIQUE sentinel each, and returns
+    /// the restore closure that puts them back BY IDENTITY.
+    ///
+    /// `MarkdownCodeMask.restoring` is positional -- the nth placeholder takes
+    /// the nth region -- which is right for the normalizer's passes, because
+    /// they preserve placeholders one-for-one. It is NOT right here: the block
+    /// strips above DELETE a whole call block, and a call block can hold a code
+    /// span (a `write` call whose argument is a fenced block). The placeholder
+    /// inside it goes with the block, and a positional restore then hands every
+    /// later region to the wrong span -- `Use P then P` restored `x` and `y`
+    /// where the answer had `x` and `z`.
+    private static func maskingCodeRegions(
+        _ text: String
+    ) -> (masked: String, restore: (String) -> String) {
+        let mask = MarkdownCodeMask.masking(text)
+        guard !mask.regions.isEmpty else { return (text, { $0 }) }
+        // Two private-use characters the text does not contain, so a sentinel
+        // cannot collide with the answer's own bytes.
+        var value: UInt32 = 0xE000
+        func scalar(_ v: UInt32) -> Character { Character(UnicodeScalar(v)!) }
+        while text.contains(scalar(value)) || text.contains(scalar(value + 1)) {
+            value += 2
+        }
+        let open = scalar(value)
+        let close = scalar(value + 1)
+        var masked = ""
+        masked.reserveCapacity(mask.masked.count)
+        var index = 0
+        for character in mask.masked {
+            if character == mask.placeholder, index < mask.regions.count {
+                masked.append(open)
+                masked.append(contentsOf: String(index))
+                masked.append(close)
+                index += 1
+            } else {
+                masked.append(character)
+            }
+        }
+        let regions = mask.regions
+        return (masked, { text in
+            var out = ""
+            out.reserveCapacity(text.count)
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                guard text[cursor] == open else {
+                    out.append(text[cursor])
+                    cursor = text.index(after: cursor)
+                    continue
+                }
+                let afterOpen = text.index(after: cursor)
+                guard let closeIndex = text[afterOpen...].firstIndex(of: close),
+                      let number = Int(text[afterOpen..<closeIndex]),
+                      number < regions.count else {
+                    // A sentinel the truncation cut in half: keep the character
+                    // and move on rather than dropping the rest of the answer.
+                    out.append(text[cursor])
+                    cursor = afterOpen
+                    continue
+                }
+                out.append(regions[number])
+                cursor = text.index(after: closeIndex)
+            }
+            return out
+        })
     }
 
     var body: some View {
