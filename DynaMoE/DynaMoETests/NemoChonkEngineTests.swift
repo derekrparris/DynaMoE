@@ -142,6 +142,72 @@ final class NemoChonkEngineTests: XCTestCase {
         XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.attention.wq.weight"))
     }
 
+    // MARK: - Shard containment
+
+    /// A shard whose symlink resolves to a SIBLING directory that merely shares
+    /// the snapshot's path prefix is outside the snapshot. The old containment
+    /// test was a bare string prefix (`hasPrefix(snapshotResolved)`) plus
+    /// `contains("/blobs")`, so both of those passed.
+    func testAShardResolvingToASiblingPrefixDirectoryIsRefused() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let snapshot = hub.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let sibling = hub.appendingPathComponent("snapshots/rev-evil", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        // A real safetensors-shaped file in the sibling.
+        let payload = sibling.appendingPathComponent("model.safetensors")
+        try Self.writeMinimalSafetensors(to: payload)
+        // The index names a plain shard name; the snapshot's entry is a symlink
+        // into the sibling directory that shares the prefix.
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: payload)
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        XCTAssertTrue(
+            issues.contains(where: { $0.contains("resolves outside the snapshot directory") }),
+            "\(issues)"
+        )
+    }
+
+    /// A symlink into the hub's OWN `blobs` directory is the normal hub layout
+    /// and is accepted.
+    func testAShardResolvingIntoTheHubsOwnBlobsDirectoryIsAccepted() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let snapshot = hub.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let blobs = hub.appendingPathComponent("blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let blob = blobs.appendingPathComponent("abc123")
+        try Self.writeMinimalSafetensors(to: blob)
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: blob)
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        XCTAssertEqual(issues, [], "\(issues)")
+    }
+
+    /// A minimal valid safetensors file: an 8-byte header length, a JSON header
+    /// with one tensor, and its bytes.
+    static func writeMinimalSafetensors(to url: URL) throws {
+        let header = #"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#
+        var data = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+        data.append(contentsOf: header.utf8)
+        data.append(Data(count: 4))
+        try data.write(to: url)
+    }
+
     // MARK: - The freeze predicate
 
     func testACompleteCallFreezesAndATruncatedOneDoesNot() {
@@ -248,6 +314,37 @@ extension NemoChonkEngineTests {
                 return XCTFail("expected .invalidRequest, got \(launchError)")
             }
             XCTAssertTrue(text.contains("image placeholder"), text)
+            XCTAssertTrue(launchError.isClientError)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    /// A ZERO-IMAGE prompt that spells a literal `[IMG]` is refused by name:
+    /// the token would otherwise run as an image position with no tower rows
+    /// behind it. `NemoChonkPrompt.escaped` leaves `[IMG]` alone in user text
+    /// (a user turn carries its attachments as those markers), so the count
+    /// check is what has to refuse it -- and the check used to live only in the
+    /// non-empty-image branch, which is exactly the branch this request does
+    /// not take.
+    func testAZeroImagePromptWithALiteralPlaceholderIsRefusedByName() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try configureEmptyCatalog(snapshot, config)
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        // The published checkpoint's `image_token_id` is 10.
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request(promptTokenIds: [1, 3, 10, 4]))
+            XCTFail("a literal [IMG] with no attachment cannot run as an image token")
+        } catch {
+            let launchError = try XCTUnwrap(error as? CompletionLaunchError)
+            guard case .invalidRequest(let text) = launchError else {
+                return XCTFail("expected .invalidRequest, got \(launchError)")
+            }
+            XCTAssertTrue(text.contains("image placeholder"), text)
+            XCTAssertTrue(text.contains("no image was attached"), text)
             XCTAssertTrue(launchError.isClientError)
         }
         XCTAssertFalse(CompletionEngine.shared.isActive)

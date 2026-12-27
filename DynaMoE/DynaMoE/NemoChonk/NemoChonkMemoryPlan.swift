@@ -22,11 +22,12 @@
 //  16 GB and then pages itself to death, so it is computed once, from the
 //  config and the tensor catalog, before anything is allocated.
 //
-//  The host forward is the only executor this family has (Phase 3), so the
-//  plan prices the HOST form: `NemoChonkContextBudget.hostBytesPerPosition`
+//  The plan prices the HOST form: `NemoChonkContextBudget.hostBytesPerPosition`
 //  (20,480), not the BF16 `kvBytesPerPosition` (8,192) a device cache would
 //  use. Pricing the BF16 number would provision twice the rows the host
-//  actually allocates.
+//  actually allocates. The device graph (`NemoChonkMetalForward`) is the
+//  executor a normal turn runs on and it holds the same host-form rows, so the
+//  number is the right one for both.
 //
 
 import Foundation
@@ -59,6 +60,19 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     /// The unembedding's stored bytes: 262,144 x 3,072 BF16 = 1.61 GB, read
     /// once per generated token.
     public let headWeightBytes: Int
+    /// The BF16 buffers the DEVICE graph allocates for the checkpoint's MXFP8
+    /// weights (every required tensor with a `qscale_weight` partner):
+    /// 2,466,250,752 B = 2.30 GiB on the published checkpoint. They are
+    /// converted once at first use and held for the session, so they are a
+    /// fixed term -- the stored shards are mmap'd and cost page cache, these
+    /// are real allocations. Charged here because leaving them out is how a
+    /// plan that says "fits" pages itself to death on a smaller machine.
+    ///
+    /// The published snapshot has 112 such tensors (2.61 GB); the plan walks
+    /// `requiredTensors`, so the MTP head's own `mtp_linear.qscale_weight`
+    /// (37,748,736 B) is NOT in this number -- the MTP head is a sidecar the
+    /// text turn never reads, and it is not converted.
+    public let convertedWeightBytes: Int
     /// Why this plan cannot be used, or nil. `make` cannot throw (its callers
     /// take a plan), so a term that a downloaded config or shard header made
     /// unrepresentable is named here: the affordability answers return their
@@ -106,7 +120,10 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     /// read this one function, so a term added here moves every answer without
     /// a list to keep in step.
     public func fixedBytes(positions: Int) -> Int {
-        Self.sum([cacheBytes(positions: positions), fixedStateBytes, denseWeightBytes]) ?? Int.max
+        Self.sum([
+            cacheBytes(positions: positions), fixedStateBytes, denseWeightBytes,
+            convertedWeightBytes,
+        ]) ?? Int.max
     }
 
     /// `fixedBytes(positions:)` at the context this plan was built for.
@@ -216,6 +233,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
         var head = 0
         var vision = 0
         var mtp = 0
+        var converted = 0
         var unrepresentable = false
         if let catalog {
             for (name, _) in NemoChonkWeightCatalog.requiredTensors(config: config) {
@@ -234,6 +252,21 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
                     }
                     dense = next
                     if name == "output.weight" { head = bytes }
+                }
+                // An MXFP8 weight (one with a `qscale_weight` partner) is
+                // converted once at first use into a BF16 buffer the device
+                // graph holds for the session: the same element count as the
+                // stored weight, 2 bytes each.
+                if name.hasSuffix(".weight"),
+                   catalog.tensor(name.replacingOccurrences(
+                       of: ".weight", with: ".qscale_weight")) != nil {
+                    let elements = Self.product(ref.shape.map { max(1, Int($0)) })
+                    guard let elements, let buffer = Self.product([elements, 2]),
+                          let next = Self.sum([converted, buffer]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    converted = next
                 }
             }
             // One expert's slot: its two packed matrices and both scale banks.
@@ -259,7 +292,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
                 }
             }
         } else {
-            for (name, shape) in NemoChonkWeightCatalog.requiredTensors(config: config) {
+            let required = NemoChonkWeightCatalog.requiredTensors(config: config)
+            let names = Set(required.map(\.0))
+            for (name, shape) in required {
                 // The required shapes are the STORED ones: a routed expert's
                 // `w1.weight` is already `[hidden, latent / 2]` (packed MXFP4
                 // bytes) and its `weight_scale` is `[hidden, latent / 32]`
@@ -303,6 +338,18 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
                     dense = next
                     if name == "output.weight" { head = bytes }
                 }
+                // The MXFP8 weights' converted BF16 buffers, priced from the
+                // required shapes: a weight with a `qscale_weight` partner.
+                if name.hasSuffix(".weight"),
+                   names.contains(name.replacingOccurrences(
+                       of: ".weight", with: ".qscale_weight")) {
+                    guard let buffer = Self.product([elements, 2]),
+                          let next = Self.sum([converted, buffer]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    converted = next
+                }
             }
             // One expert's slot: its two packed matrices and both scale banks.
             let expertCount = Self.product([config.moe.numExperts, config.moeBlockIndices.count]) ?? 0
@@ -318,7 +365,8 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             bytesPerExpertSlot: perExpert,
             visionWeightBytes: vision,
             mtpWeightBytes: mtp,
-            headWeightBytes: head
+            headWeightBytes: head,
+            convertedWeightBytes: converted
         )
         // A term that does not fit an Int is a refusal by name, not a trap.
         if unrepresentable || perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
@@ -339,6 +387,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             + "routed experts \(gb(routedExpertBytes)) "
             + "(\(expertSlots) slot(s) resident, \(gb(bytesPerExpertSlot)) each), "
             + "head \(gb(headWeightBytes)), "
+            + "converted MXFP8 \(gb(convertedWeightBytes)), "
             + "vision \(gb(visionWeightBytes)), mtp \(gb(mtpWeightBytes))"
             + (refusal.map { ", REFUSED: \($0)" } ?? "")
     }
@@ -357,9 +406,10 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
 /// engine failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
 ///
 /// So the arena is capped by the device's own working set, the way Inkling's
-/// is (`Inkling2ArenaCapacity`), and the floor is one visit's routing: below
-/// `numExpertsPerTok` slots the arena can only alias two experts onto one slot,
-/// and the mixture would read the later fill's bytes for both.
+/// is (`Inkling2ArenaCapacity`), and the floor is one prefill BLOCK's routing
+/// (`minimumBlockSlots`): below that the block's own encode evicts slots whose
+/// offsets are already captured in its `banks`, and the GPU reads another
+/// expert's weights as a plausible number with no error.
 nonisolated public enum NemoChonkArenaCapacity {
     /// `UserDefaults` key for the measurement override, read on the turn's own
     /// task.
@@ -419,8 +469,10 @@ nonisolated public enum NemoChonkArenaCapacity {
     ///     divided by the slot size.
     ///   - override: a positive `overrideDefaultsKey` value, still held under
     ///     the ceiling.
-    ///   - minimum: one visit's routing (`numExpertsPerTok`): below this the
-    ///     arena can only alias two experts of one block onto one slot.
+    ///   - minimum: the caller's floor. The engine passes
+    ///     `minimumBlockSlots(numExpertsPerTok:)` -- one prefill BLOCK's
+    ///     distinct routing (80 on the published checkpoint), because a block
+    ///     below that evicts slots its own encode still holds.
     public static func slots(
         planned: Int, ceilingSlots: Int,
         override: Int = 0, minimum: Int = 1

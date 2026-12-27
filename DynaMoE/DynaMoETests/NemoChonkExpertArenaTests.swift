@@ -104,6 +104,91 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertNotNil(arena.resident(layer: 0, expert: 2))
     }
 
+    /// Turning the linear-lookup seam OFF on a populated linear-run arena must
+    /// resync the indexed arm's bookkeeping: `slotByPair`/`freeSlots` are only
+    /// updated by the indexed arm, so they used to be stale and ownership was
+    /// corrupt (a pair the linear arm had evicted still read as resident, and a
+    /// slot it had reused read as free).
+    func testTurningTheLinearLookupSeamOffResyncsTheIndexedArm() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let arena = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        arena.skipsExpertFill = true
+        let reader = try NemoChonkArenaShardReader(urls: [], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: 0,
+            w2WeightShard: 0, w2WeightOffset: 0,
+            w2ScaleShard: 0, w2ScaleOffset: 0
+        )
+        // Run the LINEAR arm: fill two slots, then a third that evicts one.
+        arena.usesLinearLookup = true
+        for expert in 0..<3 {
+            _ = try arena.slot(layer: 0, expert: expert, offsets: offsets, reader: reader)
+        }
+        let residentBefore = (0..<3).filter { arena.isResident(layer: 0, expert: $0) }
+        XCTAssertEqual(residentBefore.count, 2, "the linear arm holds two of three")
+        // Flip the seam off: the indexed arm must see the SAME residents.
+        arena.usesLinearLookup = false
+        let residentAfter = (0..<3).filter { arena.isResident(layer: 0, expert: $0) }
+        XCTAssertEqual(
+            residentAfter, residentBefore,
+            "the indexed arm's slotByPair was stale after the seam was turned off"
+        )
+        // And a miss on the indexed arm still evicts rather than refusing.
+        XCTAssertNoThrow(try arena.slot(layer: 0, expert: 3, offsets: offsets, reader: reader))
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 3))
+    }
+
+    /// A slot a background fill has PINNED is not reported as resident until
+    /// the bytes land: `resident` used to answer the slot as soon as `take`
+    /// named it, so a concurrent lookup could read another expert's weights.
+    func testAPinnedSlotIsNotReportedAsResident() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let arena = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        // A real shard file, so `beginPrefill` actually reserves (with
+        // `skipsExpertFill` on it returns nil and unpins).
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 2).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        // A reservation that has not finished: the slot is pinned, not resident.
+        let fill = try XCTUnwrap(arena.beginPrefill(
+            layer: 0, experts: [0], offsets: { _ in offsets }, reader: reader
+        ))
+        XCTAssertNil(
+            arena.resident(layer: 0, expert: 0),
+            "a pinned slot's bytes have not landed, so it is not resident"
+        )
+        XCTAssertFalse(arena.isResident(layer: 0, expert: 0))
+        // A second reservation for the SAME pair must not take a second slot.
+        XCTAssertNil(arena.beginPrefill(
+            layer: 0, experts: [0], offsets: { _ in offsets }, reader: reader
+        ))
+        // Once the fill finishes, it is resident.
+        try arena.finishPrefill(fill)
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 0))
+    }
+
     /// The arena, measured on the published checkpoint: hit rate and pread
     /// time over the 16-token reference prompt.
     func testTheArenaMeasuresItsHitRateAndPreadTime() throws {

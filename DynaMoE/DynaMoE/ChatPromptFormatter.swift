@@ -1005,7 +1005,16 @@ public enum ChatPromptFormatter {
         markers: NemoChonkPromptMarkers = .familyDefault
     ) -> Bool {
         let trimmed = prompt.drop { $0.isWhitespace }
-        return trimmed.hasPrefix(markers.beginOfText)
+        guard trimmed.hasPrefix(markers.beginOfText) else { return false }
+        // `<s>` alone is not evidence of a rendered prompt: it is also the
+        // HTML strikethrough tag, so a plain user prompt that starts with
+        // `<s>` (or any literal `<s>`) through `formatPrompt` used to bypass
+        // `NemoChonkPrompt.render` and drop the system prompt, the tools and
+        // the `[MODEL_SETTINGS]` block. Every rendering writes `[INST]` after
+        // the BOS (and the settings block before it), so the probe requires
+        // one of those too.
+        let rest = trimmed.dropFirst(markers.beginOfText.count)
+        return rest.contains(markers.beginInst) || rest.contains(markers.beginModelSettings)
     }
 
     static func isAlreadyInklingTemplated(

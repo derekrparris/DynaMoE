@@ -356,18 +356,29 @@ nonisolated public enum NemoChonkReply {
 
     /// The canonical block every other family puts in `content`:
     /// `<tool_call><function=NAME>{...}</function></tool_call>`.
+    ///
+    /// The argument JSON's `</` is written as `<\/` -- JSON's own escape for
+    /// `/`, so the parsed value is unchanged. The consumers of this block are
+    /// NOT JSON-aware: `StreamingToolParser.parseStreamingToolCalls` matches
+    /// `<function=([^>]+)>([\s\S]*?)</function>` and `AgentHarness.parseToolCalls`
+    /// matches `<tool_call>([\s\S]*?)</tool_call>`, both non-greedy, so a string
+    /// argument containing `</function>` or `</tool_call>` ended the block
+    /// inside the JSON: the body was not valid JSON (the call was dropped or
+    /// misparsed by the `<parameter=...>` harvester), and the recorded call was
+    /// truncated with the remainder left as prose in the history rebuild,
+    /// losing the pinned prefix.
+    ///
+    /// `canonicalCalls` undoes the one spelling on extraction, so the model's
+    /// own bytes are what history replay renders back into the prompt -- the
+    /// escape must not leak into `rawArguments` (it did once, and the model
+    /// then saw `{"content": "<\/div>"}` instead of what it wrote).
     static func canonicalBlock(name: String, argumentsJSON: String) -> String {
-        // The argument JSON is kept VERBATIM. It used to rewrite `</` to `<\\/`,
-        // which is not reversible: `canonicalCalls` hands the body back as
-        // `rawArguments`, history replay renders it into the prompt, and the
-        // model then saw `{"content": "<\\/div>"}` instead of what it wrote --
-        // a lost pin and a wrong file body. The block's own delimiters are
-        // `</function>[/tool_call]`, and the JSON object is balanced, so a
-        // literal `</` inside it cannot end the block.
+        let escapedJSON = argumentsJSON.replacingOccurrences(of: "</", with: "<\\/")
         let safeName = name
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "<", with: "&lt;")
-        return "<tool_call><function=" + safeName + ">" + argumentsJSON + "</function></tool_call>"
+        return "<tool_call><function=" + safeName + ">" + escapedJSON
+            + "</function></tool_call>"
     }
 
     /// Whether `text` completes a tool call, i.e. whether an agent turn should
@@ -435,13 +446,13 @@ nonisolated public enum NemoChonkReply {
                 if json.hasSuffix("</function>") {
                     json = String(json.dropLast("</function>".count))
                 }
-                // Older canonical blocks were written with `</` escaped as
-                // `<\\/` (see `canonicalBlock`). Undo that one spelling so a
-                // block produced by an older build still replays the model's
-                // own bytes.
-                let legacyEscape = "<\\/"
-                if json.contains(legacyEscape) {
-                    json = json.replacingOccurrences(of: legacyEscape, with: "</")
+                // `canonicalBlock` writes `</` as `<\/` so that a
+                // non-JSON-aware consumer's non-greedy closer cannot end the
+                // block inside a string argument. Undo that one spelling here
+                // so the model's own bytes are what `rawArguments` carries and
+                // what history replay renders back into the prompt.
+                if json.contains("<\\/") {
+                    json = json.replacingOccurrences(of: "<\\/", with: "</")
                 }
                 calls.append(NemoChonkToolCall(name: name, argumentsJSON: json))
             }

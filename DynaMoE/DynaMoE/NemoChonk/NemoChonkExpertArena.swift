@@ -50,6 +50,10 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
     /// Every slot is pinned by an in-flight fill, so there is nothing safe to
     /// evict.
     case allSlotsPinned
+    /// This pair is already being filled by an in-flight fill: its bytes have
+    /// not landed, so it is neither resident nor safe to reserve a second slot
+    /// for.
+    case pairPinned(layer: Int, expert: Int)
 
     public var description: String {
         switch self {
@@ -65,6 +69,8 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
             return "NemoChonk expert arena has no slot buffer"
         case .allSlotsPinned:
             return "NemoChonk expert arena has every slot pinned by an in-flight fill"
+        case .pairPinned(let layer, let expert):
+            return "NemoChonk expert arena: expert \(expert) in layer \(layer) is being filled right now"
         }
     }
 }
@@ -508,6 +514,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         set {
             lock.lock()
             defer { lock.unlock() }
+            guard linearLookupEnabled != newValue else { return }
             linearLookupEnabled = newValue
             if newValue {
                 // Most recently used first: the intrusive list's head is the
@@ -519,6 +526,37 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                     slot = lruNext[slot]
                 }
                 linearOrder = order
+            } else {
+                // Turning the seam OFF on a populated linear-run arena used to
+                // leave `slotByPair`/`freeSlots`/the intrusive LRU list stale
+                // (they are only updated by the indexed arm), so ownership was
+                // corrupt: a pair the linear arm had evicted still read as
+                // resident, a slot it had reused read as free, and the LRU list
+                // was empty so every miss refused with `allSlotsPinned`. Rebuild
+                // all three from `linearOrder` (most recently used first) and
+                // the slot table, which is the one thing both arms keep in step.
+                slotByPair.removeAll(keepingCapacity: true)
+                for slot in 0..<capacity where slotLayer[slot] >= 0 {
+                    slotByPair[pairKey(slotLayer[slot], slotExpert[slot])] = slot
+                }
+                freeSlots = Array(
+                    (0..<capacity).filter { slotLayer[$0] < 0 }.reversed()
+                )
+                // `linearOrder` is most-recently-used first, so it IS the
+                // intrusive list walked from the head.
+                var previous = -1
+                var head = -1
+                for entry in linearOrder {
+                    guard let slot = slotLayer.indices.first(where: {
+                        slotLayer[$0] == entry.layer && slotExpert[$0] == entry.expert
+                    }) else { continue }
+                    lruPrev[slot] = previous
+                    lruNext[slot] = -1
+                    if previous >= 0 { lruNext[previous] = slot } else { head = slot }
+                    previous = slot
+                }
+                lruHead = head
+                lruTail = previous
             }
         }
     }
@@ -637,10 +675,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             guard let slot = slotLayer.indices.first(where: {
                 slotLayer[$0] == layer && slotExpert[$0] == expert
             }) else { return nil }
+            // A PINNED slot is a reservation whose bytes have not landed: it
+            // must not read as resident, or a concurrent lookup would read
+            // another expert's weights as a plausible number.
+            guard slotPins[slot] == 0 else { return nil }
             if countingHit { counters.hits += 1 }
             return slot
         }
         guard let slot = slotByPair[pairKey(layer, expert)] else { return nil }
+        guard slotPins[slot] == 0 else { return nil }
         touch(slot)
         if countingHit { counters.hits += 1 }
         return slot
@@ -651,7 +694,25 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if linearLookupEnabled {
-            return slotLayer.indices.contains { slotLayer[$0] == layer && slotExpert[$0] == expert }
+            return slotLayer.indices.contains {
+                slotLayer[$0] == layer && slotExpert[$0] == expert && slotPins[$0] == 0
+            }
+        }
+        guard let slot = slotByPair[pairKey(layer, expert)] else { return false }
+        return slotPins[slot] == 0
+    }
+
+    /// Whether (layer, expert) has a slot in the table, whether or not its
+    /// bytes have landed.
+    ///
+    /// `isResident` answers false for a PINNED slot (a reservation whose bytes
+    /// are still being read), so this is the separate question the callers
+    /// below need: `beginPrefill` uses it to tell "another fill is already
+    /// fetching this pair" from "the arena is out of slots", and `take` uses it
+    /// to refuse a second slot for a pair that already owns one.
+    private func hasSlot(layer: Int, expert: Int) -> Bool {
+        if linearLookupEnabled {
+            return linearOrder.contains { $0.layer == layer && $0.expert == expert }
         }
         return slotByPair[pairKey(layer, expert)] != nil
     }
@@ -664,6 +725,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// Returns nil only when every slot is pinned by an in-flight fill. Callers
     /// that hold no pins (the serial path) therefore never see nil.
     private func take(layer: Int, expert: Int) -> Int? {
+        // A pair that already has a slot is either resident or PINNED by an
+        // in-flight fill. `resident` answers nil for a pinned slot (its bytes
+        // have not landed), so without this a second reservation for the same
+        // pair would take a second slot and overwrite the pair's mapping,
+        // orphaning the pinned one. Each arm keeps its own table.
+        if hasSlot(layer: layer, expert: expert) { return nil }
         let slot: Int
         if linearLookupEnabled {
             // The old form: first free slot by scan, else the tail of an
@@ -751,9 +818,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             }
         }
         guard let slot = take(layer: layer, expert: expert) else {
-            // Every slot is pinned by an in-flight fill. Refuse rather than
-            // evicting one: the background read is still writing it.
+            // Either this pair is already being filled (its bytes have not
+            // landed, so it is neither resident nor safe to reserve a second
+            // slot for), or every slot is pinned by an in-flight fill. Refuse
+            // rather than evicting one: the background read is still writing it.
             counters.misses -= 1
+            if hasSlot(layer: layer, expert: expert) {
+                throw NemoChonkArenaError.pairPinned(layer: layer, expert: expert)
+            }
             throw NemoChonkArenaError.allSlotsPinned
         }
         let base = slotBuffer.contents().advanced(by: slot * geometry.slotBytes)
@@ -846,6 +918,11 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 counters.hits += 1
                 continue
             }
+            // This pair is already being filled by another in-flight fill:
+            // `resident` answers nil for it (its bytes have not landed), and
+            // `take` refuses it. Skip it rather than breaking the loop -- the
+            // rest of the block still needs its slots reserved.
+            if hasSlot(layer: layer, expert: expert) { continue }
             // Never reserve more slots than the arena has: a reservation past
             // capacity would evict one of this same fill's earlier slots.
             if pending.count >= capacity { break }
@@ -969,6 +1046,23 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func evictAll() {
         lock.lock()
         defer { lock.unlock() }
+        // Capture the kept (pinned) slots in their CURRENT recency order BEFORE
+        // clearing: the clearing loop below severs the list at every unpinned
+        // slot (`lruNext[slot] = -1`), so a walk from the head after it would
+        // stop at the first unpinned slot and drop every pinned slot behind it.
+        // Rebuilding in index order (the old form) made the eviction order
+        // depend on slot index rather than on use.
+        var kept: [Int] = []
+        var cursor = lruHead
+        while cursor >= 0 {
+            if slotPins[cursor] > 0 { kept.append(cursor) }
+            cursor = lruNext[cursor]
+        }
+        // A pinned slot the list did not reach (a corrupted list must not
+        // silently drop a live pin) is appended.
+        for slot in 0..<capacity where slotPins[slot] > 0 && !kept.contains(slot) {
+            kept.append(slot)
+        }
         for slot in 0..<capacity where slotPins[slot] == 0 {
             slotLayer[slot] = -1
             slotExpert[slot] = -1
@@ -976,8 +1070,6 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             lruNext[slot] = -1
         }
         slotByPair = slotByPair.filter { slotPins[$0.value] > 0 }
-        // Rebuild the LRU list over the kept (pinned) slots, in index order.
-        let kept = (0..<capacity).filter { slotPins[$0] > 0 }
         lruHead = kept.first ?? -1
         lruTail = kept.last ?? -1
         for (index, slot) in kept.enumerated() {
@@ -985,6 +1077,8 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             lruNext[slot] = index == kept.count - 1 ? -1 : kept[index + 1]
         }
         freeSlots = Array((0..<capacity).filter { slotPins[$0] == 0 }.reversed())
+        // The linear arm's order is most-recently-used first, which is the
+        // list walked from the head.
         linearOrder = kept.map { (layer: slotLayer[$0], expert: slotExpert[$0]) }
     }
 

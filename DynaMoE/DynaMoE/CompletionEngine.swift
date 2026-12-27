@@ -533,10 +533,56 @@ public final class CompletionEngine: @unchecked Sendable {
     /// re-renders the whole conversation, so a picture that stays in context
     /// would otherwise re-run the tower on every turn.
     private var cachedNemoChonkVisionRows: [String: [[Float]]] = [:]
+    /// The cache's insertion order, oldest first. A dictionary has no order of
+    /// its own, and the eviction used to pick the SHORTEST key (a string-length
+    /// comparison with unspecified ties), which could evict the picture the
+    /// turn had just encoded.
+    private var cachedNemoChonkVisionRowOrder: [String] = []
     /// How many pictures' rows the cache keeps before it resets to this turn's
     /// encodes: a conversation addresses the same few pictures over and over,
     /// and an unbounded cache of multi-megabyte row sets is a leak.
     static let nemoChonkImageRowCacheLimit = 8
+
+    /// Inserts this turn's encoded rows into the cache and evicts down to
+    /// `limit`, oldest first, preferring entries this turn did not just encode.
+    ///
+    /// The victim used to be the SHORTEST key (the keys are
+    /// `snapshotPath|sha256`, so that was a string-length comparison with
+    /// unspecified ties): a turn with more than `limit` pictures could evict
+    /// the picture it had just encoded, and a carried-only continuation then
+    /// hit `spanRowsUnavailable`. `order` is the insertion order, oldest
+    /// first, so the victim is the oldest entry this turn did not just encode;
+    /// only when every entry is fresh (a turn with more than `limit` pictures)
+    /// does it fall back to the oldest of this turn's own encodes, so the cache
+    /// never exceeds `limit`.
+    static func insertNemoChonkVisionRows(
+        _ fresh: [String: [[Float]]],
+        freshOrder: [String],
+        into cache: inout [String: [[Float]]],
+        order: inout [String],
+        limit: Int
+    ) {
+        // `freshOrder` is the turn's own prompt order: a dictionary has none,
+        // and an arbitrary iteration order would make WHICH of a >limit turn's
+        // pictures is evicted depend on hashing.
+        for key in freshOrder {
+            guard let value = fresh[key] else { continue }
+            if cache[key] == nil { order.append(key) }
+            cache[key] = value
+        }
+        for (key, value) in fresh where cache[key] == nil {
+            order.append(key)
+            cache[key] = value
+        }
+        // A key the cache no longer holds must not linger in the order list.
+        order.removeAll { cache[$0] == nil }
+        while cache.count > max(0, limit) {
+            let victim = order.first { fresh[$0] == nil } ?? order.first
+            guard let victim else { break }
+            cache.removeValue(forKey: victim)
+            order.removeAll { $0 == victim }
+        }
+    }
 
     /// Why the last Inkling turn's Metal visit runner was or was not installed.
     ///
@@ -2052,6 +2098,26 @@ public final class CompletionEngine: @unchecked Sendable {
             let nemoGrids: [NemoChonkVisionGrid]
             let nemoPricedPromptTokens: Int
             if request.images.isEmpty && nemoCarriedSpans.isEmpty {
+                // No picture is attached, so the prompt must carry no image
+                // token either. `NemoChonkPrompt.escaped` leaves a literal
+                // `[IMG]` in user text alone (a user turn carries its
+                // attachments as those markers), so a message that spells one
+                // -- or an API client that sends one -- would otherwise run as
+                // an image token with no tower rows behind it. The count check
+                // used to live only in the non-empty branch, which is exactly
+                // the branch this request does not take.
+                if let visionSpec = nemoConfig.vision {
+                    let marker = UInt32(clamping: visionSpec.imageTokenID)
+                    let placeholders = request.promptTokenIds.reduce(0) {
+                        $0 + ($1 == marker ? 1 : 0)
+                    }
+                    guard placeholders == 0 else {
+                        throw CompletionLaunchError.invalidRequest(
+                            "⚠️ Mistral 5 Nano's prompt has \(placeholders) image placeholder(s) "
+                                + "but no image was attached."
+                        )
+                    }
+                }
                 nemoGrids = []
                 nemoPricedPromptTokens = request.promptTokenIds.count
             } else {
@@ -2400,6 +2466,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                 }
                 var freshSpans: [String: [[Float]]] = [:]
+                var freshSpanOrder: [String] = []
                 func encodeRows(_ image: TurnImage, grid: NemoChonkVisionGrid) throws -> [[Float]] {
                     let key = image.sha256.isEmpty ? "" : "\(snapshotDir.path)|\(image.sha256)"
                     if !key.isEmpty {
@@ -2414,7 +2481,10 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                     let patches = try NemoChonkVisionPixels.patches(from: pixels)
                     let rows = try tower.encode(patches: patches.values, grid: grid)
-                    if !key.isEmpty { freshSpans[key] = rows }
+                    if !key.isEmpty {
+                        if freshSpans[key] == nil { freshSpanOrder.append(key) }
+                        freshSpans[key] = rows
+                    }
                     return rows
                 }
                 // A continuation's carried spans must be the pictures the prompt
@@ -2468,17 +2538,12 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 if !freshSpans.isEmpty {
                     stateLock.lock()
-                    for (key, value) in freshSpans { cachedNemoChonkVisionRows[key] = value }
-                    // Evict down to the limit instead of resetting the cache to
-                    // this turn's encodes: a turn with more than
-                    // `nemoChonkImageRowCacheLimit` pictures used to leave the
-                    // cache over its limit, and a later turn lost the earlier
-                    // pictures' rows.
-                    while cachedNemoChonkVisionRows.count > Self.nemoChonkImageRowCacheLimit,
-                          let victim = cachedNemoChonkVisionRows.keys
-                            .sorted(by: { $0.count < $1.count }).first {
-                        cachedNemoChonkVisionRows.removeValue(forKey: victim)
-                    }
+                    Self.insertNemoChonkVisionRows(
+                        freshSpans, freshOrder: freshSpanOrder,
+                        into: &cachedNemoChonkVisionRows,
+                        order: &cachedNemoChonkVisionRowOrder,
+                        limit: Self.nemoChonkImageRowCacheLimit
+                    )
                     stateLock.unlock()
                 }
                 switch nemoLayout {
@@ -14460,6 +14525,7 @@ if layer.attnGateProjTensor != nil,
         cachedNemoChonkDevice = nil
         cachedNemoChonkVision = nil
         cachedNemoChonkVisionRows.removeAll()
+        cachedNemoChonkVisionRowOrder.removeAll()
         nemoChonkConformanceLogged = false
         cachedImageSpans.removeAll()
         stateLock.unlock()

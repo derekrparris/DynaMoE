@@ -301,7 +301,6 @@ nonisolated extension NemoChonkVisionBinder {
         // picture's span.
         var out: [Int] = []
         out.reserveCapacity(ids.count)
-        var newSpans: [Range<Int>] = []
         var nextNew = ranges.count
         var position = 0
         var carriedIndex = 0
@@ -325,7 +324,6 @@ nonisolated extension NemoChonkVisionBinder {
                 spans.append(NemoChonkVisionSpan(
                     grid: grid, range: start..<out.count, rows: rows[nextNew]
                 ))
-                newSpans.append(start..<out.count)
                 let positions = NemoChonkVisionPixels.imagePositions(
                     grid: grid, imageTokenID: imageTokenID
                 )

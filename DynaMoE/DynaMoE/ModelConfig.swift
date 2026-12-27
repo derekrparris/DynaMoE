@@ -1855,8 +1855,17 @@ public struct ModelConfig: Codable {
     nonisolated static func nemoChonkEffortLadder(_ directory: URL) -> [String]? {
         let key = directory.path as NSString
         let stamp = snapshotStamp(directory)
+        // The SAME rule as `supportsVision`: a POSITIVE (a non-empty ladder) is
+        // kept -- the checkpoint's own `tekken.json` does not grow a ladder
+        // twice -- and a NEGATIVE is only kept while the snapshot's stamp is
+        // unchanged, because a half-finished download lands `tekken.json`
+        // later. The condition used to be inverted (`cached.ladder.isEmpty ||
+        // ...`), so a positive was never reused and the ~33 MB `tekken.json`
+        // was re-read and JSON-parsed on every call (the menu reads this from
+        // `ContentView.body`, and the server's `buildTurnPlan` reads it per
+        // request), while a negative was returned forever.
         if let cached = nemoChonkLadderCache.object(forKey: key) as? StampedLadderBox,
-           cached.ladder.isEmpty || (cached.stamp != nil && cached.stamp == stamp) {
+           !cached.ladder.isEmpty || (cached.stamp != nil && cached.stamp == stamp) {
             return cached.ladder.isEmpty ? nil : cached.ladder
         }
         let ladder = isNemoChonkDirectory(directory)
@@ -1899,6 +1908,13 @@ public struct ModelConfig: Codable {
     }
 
     nonisolated(unsafe) private static let nemoChonkLadderCache = NSCache<NSString, NSObject>()
+
+    /// Drops every memoized effort ladder, so the next call re-reads the
+    /// snapshot's `tekken.json`. Used by tests and by anything that knows a
+    /// snapshot changed.
+    nonisolated public static func invalidateNemoChonkLadderCache() {
+        nemoChonkLadderCache.removeAllObjects()
+    }
 
     /// Whether the model directory holds an Inkling 2 checkpoint. Uses the same
     /// identity probe as the full decode so discovery and load agree: the

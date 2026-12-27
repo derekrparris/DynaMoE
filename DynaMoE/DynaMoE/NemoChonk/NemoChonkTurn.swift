@@ -460,7 +460,10 @@ nonisolated public enum NemoChonkTurnRunner {
             if isEos, matchedStop == nil {
                 text = shown
                 finishReason = .eos
-                onText(text, generated.count)
+                // The EOS is a stop signal, not a token the turn generated:
+                // `Output.tokensGenerated` excludes it, so the frame must too
+                // or the UI telemetry reads one more token than the result.
+                onText(text, max(0, generated.count - 1))
                 break
             }
             text = shown

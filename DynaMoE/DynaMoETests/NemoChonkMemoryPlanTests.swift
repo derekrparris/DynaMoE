@@ -73,6 +73,19 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         XCTAssertEqual(plan.bytesPerExpertSlot, 3_342_336)
         // The unembedding: 262,144 x 3,072 BF16.
         XCTAssertEqual(plan.headWeightBytes, 1_610_612_736)
+        // The MXFP8 weights' converted BF16 buffers: 112 tensors, 2.61 GB.
+        // They are real allocations the device graph holds for the session, so
+        // the plan charges them as a fixed term.
+        // 2.30 GiB / 2.47 GB: the plan's catalog walk covers the REQUIRED
+        // tensors, so the MTP head's own `mtp_linear.qscale_weight` (0.035 GiB)
+        // is not in it -- the MTP head is a sidecar the text turn never reads.
+        XCTAssertEqual(
+            Double(plan.convertedWeightBytes) / 1_073_741_824, 2.2969, accuracy: 0.02,
+            "converted \(plan.convertedWeightBytes) B"
+        )
+        XCTAssertEqual(
+            Double(plan.convertedWeightBytes) / 1_000_000_000, 2.466, accuracy: 0.02
+        )
         // The vision tower and the MTP head are sidecars.
         XCTAssertEqual(
             Double(plan.visionWeightBytes) / 1_073_741_824 * 1.073_741_824, 3.339, accuracy: 0.05
@@ -94,6 +107,7 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         XCTAssertEqual(
             plan.fixedBytes(positions: 100),
             100 * 20_480 + plan.fixedStateBytes + plan.denseWeightBytes
+                + plan.convertedWeightBytes
         )
         XCTAssertEqual(plan.fixedBytes, plan.fixedBytes(positions: 32_768))
     }
@@ -123,11 +137,17 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         XCTAssertEqual(plan.affordableContextLength(budgetGB: .nan), 1)
         // A finite budget: the dense weights are not charged (the caller
         // already took them off the top), so the answer is the rows the budget
-        // affords after the fixed state.
-        let budgetGB = 0.5
+        // affords after the fixed state and the converted MXFP8 buffers. 2.6 GB
+        // is chosen so the answer lands strictly inside [1, contextLength]:
+        // the converted buffers alone are 2.30 GiB, so a 0.5 GB budget now
+        // affords nothing and answers the floor.
+        let budgetGB = 2.6
         let expected = Int(
-            (budgetGB * 1_073_741_824 - Double(plan.fixedStateBytes)) / Double(plan.bytesPerPosition)
+            (budgetGB * 1_073_741_824 - Double(plan.fixedStateBytes)
+                - Double(plan.convertedWeightBytes)) / Double(plan.bytesPerPosition)
         )
+        XCTAssertGreaterThan(expected, 1)
+        XCTAssertLessThan(expected, plan.contextLength)
         XCTAssertEqual(plan.affordableContextLength(budgetGB: budgetGB), expected)
     }
 

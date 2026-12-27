@@ -268,4 +268,109 @@ final class NemoChonkFormatterTests: XCTestCase {
         )
     }
 
+    /// A plain user prompt that merely STARTS with `<s>` (the HTML
+    /// strikethrough tag) must still be rendered through the template: the
+    /// probe used to be `hasPrefix("<s>")` alone, so such a prompt bypassed
+    /// `NemoChonkPrompt.render` and dropped the system prompt, the tools and
+    /// the `[MODEL_SETTINGS]` block.
+    func testAPromptStartingWithTheStrikethroughTagIsStillTemplated() throws {
+        let model = try config("mistral_large5")
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: "<s>struck</s> text",
+            cleanSystem: "be careful",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkTools: [NemoChonkToolDeclaration(
+                name: "get_weather", description: "Get weather",
+                parametersJSON: "{\"type\": \"object\"}"
+            )]
+        )
+        XCTAssertTrue(rendered.hasPrefix("<s>[SYSTEM_PROMPT]be careful[/SYSTEM_PROMPT]"), rendered)
+        XCTAssertTrue(rendered.contains("[AVAILABLE_TOOLS]"), rendered)
+        XCTAssertTrue(rendered.contains("[MODEL_SETTINGS]"), rendered)
+        XCTAssertTrue(rendered.contains("[INST]"), rendered)
+    }
+
+    /// A prompt that IS a rendering of the template still passes through
+    /// verbatim: the probe requires `[INST]` or `[MODEL_SETTINGS]` after the
+    /// BOS, which every rendering writes.
+    func testAnAlreadyTemplatedPromptPassesThroughVerbatim() throws {
+        let model = try config("mistral_large5")
+        let already = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: already,
+            cleanSystem: "be careful",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model
+        )
+        XCTAssertEqual(rendered, already)
+    }
+
+    // MARK: - The local subagent's door into this family
+
+    /// A subagent run on this checkpoint renders the same prompt shape every
+    /// other door does: the `[AVAILABLE_TOOLS]` declaration block, the family's
+    /// own `[TOOL_CALLS]name[ARGS]{...}` call shape, and a bare
+    /// `[TOOL_RESULTS]payload[/TOOL_RESULTS]` result. Before this the run had no
+    /// declaration block at all and echoed calls as the generic
+    /// `Function calls made:` JSON, which is not a prompt the checkpoint was
+    /// trained on.
+    @MainActor
+    func testASubagentRunRendersTheNemoChonkShape() throws {
+        let model = try config("mistral_large5")
+        let tools = [NemoChonkToolDeclaration(
+            name: "shell_run", description: "Run a command",
+            parametersJSON: "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}}"
+        )]
+        let prompt = LocalAgentBackend.renderPrompt(
+            systemPrompt: "be careful",
+            messages: [
+                .user("list the files"),
+                .assistant(
+                    text: "Looking.",
+                    thinking: "I should run ls.",
+                    calls: [AgentToolCall(
+                        name: "shell_run",
+                        arguments: ["command": "ls"],
+                        rawArguments: #"{"command":"ls"}"#
+                    )]
+                ),
+                .toolResult(callId: "1", name: "shell_run", content: "[shell_run] success", isError: false),
+                .user("now summarize"),
+            ],
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkTools: tools
+        )
+        // The declaration block is present and carries this run's own tool.
+        XCTAssertTrue(prompt.contains("[AVAILABLE_TOOLS]"), prompt)
+        XCTAssertTrue(prompt.contains("\"name\": \"shell_run\""), prompt)
+        XCTAssertTrue(prompt.contains("[/AVAILABLE_TOOLS]"), prompt)
+        // The assistant turn is the family's own shape: reasoning, text, then
+        // the call as `[TOOL_CALLS]name[ARGS]{json}`, closed by `</s>`.
+        XCTAssertTrue(
+            prompt.contains(
+                "[THINK]I should run ls.[/THINK]Looking.[TOOL_CALLS]shell_run[ARGS]{\"command\":\"ls\"}</s>"
+            ),
+            prompt
+        )
+        // The result is the family's bare block, not a "Function result (…)" line.
+        XCTAssertTrue(prompt.contains("[TOOL_RESULTS][shell_run] success[/TOOL_RESULTS]"), prompt)
+        XCTAssertFalse(prompt.contains("Function result ("), prompt)
+        XCTAssertFalse(prompt.contains("Function calls made"), prompt)
+        XCTAssertFalse(prompt.contains("[im_start]"), prompt)
+    }
+
+    /// The generic shape is unchanged for every other family: this must not be
+    /// a change to what a Qwen or Gemma subagent sees.
+    @MainActor
+    func testAnotherFamilyKeepsTheGenericSubagentShape() {
+        let turns = LocalAgentBackend.conversationTurns(from: [
+            .toolResult(callId: "1", name: "shell_run", content: "ok", isError: false)
+        ])
+        XCTAssertEqual(turns[0].text, "Function result (shell_run):\nok")
+    }
 }

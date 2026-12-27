@@ -213,17 +213,83 @@ final class NemoChonkReplyTests: XCTestCase {
         )
     }
 
-    /// The argument JSON is kept verbatim: a `</` inside a string is not
-    /// rewritten to `<\/`, so `canonicalCalls` hands the model back its own
+    /// The argument JSON round-trips through the canonical block unchanged: a
+    /// `</` inside a string is escaped to `<\/` in the BLOCK (so a non-JSON-aware
+    /// consumer's non-greedy closer cannot end the block inside the JSON) and
+    /// undone on extraction, so `canonicalCalls` hands the model back its own
     /// bytes.
-    func testTheArgumentJSONIsNotRewritten() {
+    func testTheArgumentJSONRoundTripsThroughTheCanonicalBlock() {
         let json = "{\"content\": \"</div>\"}"
         let parts = split("[TOOL_CALLS]write[ARGS]" + json + "</s>")
         let calls = NemoChonkReply.canonicalCalls(in: parts.content)
         XCTAssertEqual(calls.count, 1)
         XCTAssertEqual(calls[0].name, "write")
         XCTAssertEqual(calls[0].argumentsJSON, json)
-        XCTAssertTrue(parts.content.contains(json), parts.content.debugDescription)
+        XCTAssertFalse(
+            parts.content.contains(json),
+            "the block must not carry a literal `</`: \(parts.content.debugDescription)"
+        )
+        XCTAssertTrue(parts.content.contains("<\\/div>"), parts.content.debugDescription)
+    }
+
+    /// A string argument containing a CANONICAL CLOSER must not end the block
+    /// for the consumers that scan for it: `StreamingToolParser`'s non-greedy
+    /// `<function=...>([\s\S]*?)</function>` and `AgentHarness.parseToolCalls`'
+    /// `<tool_call>([\s\S]*?)</tool_call>`. Before the escape was restored the
+    /// body was truncated inside the JSON, the call was dropped or misparsed by
+    /// the `<parameter=...>` harvester, and the history rebuild left the
+    /// remainder as prose (losing the pinned prefix).
+    func testAClosingTagArgumentDoesNotEndTheCanonicalBlock() {
+        for closer in ["</function>", "</tool_call>"] {
+            let json = "{\"content\": \"a \(closer) b\"}"
+            let parts = split("[TOOL_CALLS]write[ARGS]" + json + "</s>")
+            XCTAssertTrue(parts.recognized)
+            // The block is one whole block: exactly one opener and one closer.
+            XCTAssertEqual(
+                parts.content.components(separatedBy: NemoChonkReply.canonicalOpen).count - 1, 1,
+                "\(closer): \(parts.content.debugDescription)"
+            )
+            XCTAssertEqual(
+                parts.content.components(separatedBy: NemoChonkReply.canonicalClose).count - 1, 1,
+                "\(closer): \(parts.content.debugDescription)"
+            )
+            XCTAssertEqual(
+                parts.content.components(separatedBy: "</function>").count - 1, 1,
+                "\(closer): \(parts.content.debugDescription)"
+            )
+            // The shared streaming parser reads the whole JSON body.
+            let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+                from: parts.content, format: .qwenXML
+            )
+            XCTAssertEqual(parsed.calls.count, 1, "\(closer): \(parsed.brokenFragments)")
+            XCTAssertEqual(parsed.calls.first?.name, "write")
+            XCTAssertEqual(
+                parsed.calls.first?.arguments["content"] as? String, "a \(closer) b",
+                "\(closer): the argument value must be the model's own bytes"
+            )
+            // And the extraction hands back the model's own JSON.
+            let calls = NemoChonkReply.canonicalCalls(in: parts.content)
+            XCTAssertEqual(calls.count, 1, closer)
+            XCTAssertEqual(calls[0].argumentsJSON, json, closer)
+        }
+    }
+
+    /// The history rebuild renders the extracted call back into the prompt: the
+    /// escape must not leak into `rawArguments`, so the model sees its own
+    /// bytes and the pinned prefix survives.
+    func testAClosingTagArgumentReplaysTheModelsOwnBytes() {
+        let json = "{\"content\": \"</function> and </tool_call>\"}"
+        let parts = split("[TOOL_CALLS]write[ARGS]" + json + "</s>")
+        let calls = NemoChonkReply.canonicalCalls(in: parts.content)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].argumentsJSON, json)
+        let prompt = try? NemoChonkPrompt().render(turn: .assistant(
+            reasoning: nil, content: nil, calls: calls
+        ))
+        XCTAssertEqual(
+            prompt, "[TOOL_CALLS]write[ARGS]" + json + "</s>",
+            "history replay must carry the model's own bytes, not the block's escape"
+        )
     }
 
     /// An unparseable call is left as the model wrote it at the final render,

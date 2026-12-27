@@ -286,6 +286,10 @@ nonisolated public struct NemoChonkToolDeclaration: Sendable, Equatable {
 nonisolated public enum NemoChonkPromptError: Error, Equatable, CustomStringConvertible {
     case emptyToolName
     case invalidArgumentsJSON(String)
+    /// A tool NAME that spells one of this family's marker literals. A name is
+    /// matched against the executor's registry exactly, so it cannot be
+    /// neutralized the way a description is: it is refused by name instead.
+    case markerInToolName(String)
 
     public var description: String {
         switch self {
@@ -293,6 +297,8 @@ nonisolated public enum NemoChonkPromptError: Error, Equatable, CustomStringConv
             return "a NemoChonk tool call must name a tool"
         case .invalidArgumentsJSON(let text):
             return "NemoChonk tool arguments are not valid JSON: \(text)"
+        case .markerInToolName(let name):
+            return "a NemoChonk tool name may not spell a prompt marker: \(name)"
         }
     }
 }
@@ -373,18 +379,75 @@ nonisolated public struct NemoChonkPrompt: Sendable {
     /// `[AVAILABLE_TOOLS][{...}][/AVAILABLE_TOOLS]` — a JSON array of
     /// `{"type": "function", "function": {"name": ..., "description": ...,
     /// "parameters": ...}}`, Python `json.dumps` spelling.
+    ///
+    /// The declaration's strings are somebody else's bytes too: a tool
+    /// description or a schema string can come from an MCP server or an API
+    /// client, and the tekken tokenizer special-tokenizes `[INST]`,
+    /// `[TOOL_CALLS]name[ARGS]{...}` or `</s>` ANYWHERE in the prompt. A
+    /// marker inside the declaration would forge a turn boundary or a call
+    /// inside the `[AVAILABLE_TOOLS]` block. Every string the declaration
+    /// carries is therefore neutralized the same way `escaped(_:)` neutralizes
+    /// a user turn's: a zero-width no-break space after the first character
+    /// breaks the exact special-token spelling while the visible text is
+    /// unchanged. The JSON stays valid JSON -- the BOM is a legal JSON string
+    /// character -- and the parsed value is the tool's own description.
     public func toolDeclarationBlock(_ tools: [NemoChonkToolDeclaration]) throws -> String {
         var entries: [String] = []
         for tool in tools {
             guard !tool.name.isEmpty else { throw NemoChonkPromptError.emptyToolName }
+            // A NAME is matched against the executor's registry exactly, so it
+            // cannot be neutralized: a name that spells a marker is refused.
+            let safeName = escaped(tool.name)
+            guard safeName == tool.name else {
+                throw NemoChonkPromptError.markerInToolName(tool.name)
+            }
             let name = NemoChonkPrompt.pythonQuoted(tool.name)
-            let description = NemoChonkPrompt.pythonQuoted(tool.description)
+            let description = NemoChonkPrompt.pythonQuoted(escaped(tool.description))
+            // `parametersJSON` is emitted as the caller wrote it, so its
+            // STRING VALUES are neutralized in place: parse, walk the value,
+            // re-encode with the same Python spelling. A schema that does not
+            // parse is refused by name rather than emitted verbatim.
+            let parameters = try neutralizedSchemaJSON(tool.parametersJSON)
             entries.append(
                 "{\"type\": \"function\", \"function\": {\"name\": \(name), "
-                    + "\"description\": \(description), \"parameters\": \(tool.parametersJSON)}}"
+                    + "\"description\": \(description), \"parameters\": \(parameters)}}"
             )
         }
         return markers.beginTools + "[" + entries.joined(separator: ", ") + "]" + markers.endTools
+    }
+
+    /// `parametersJSON` with every string value's marker literals neutralized.
+    ///
+    /// Emitted VERBATIM when it carries no marker literal, so a caller's own
+    /// spelling (key order, number lexemes) is byte-identical to what it wrote
+    /// -- the goldens and the prompt digest do not move. Only a schema that
+    /// actually spells a marker is re-encoded, in the Python `json.dumps`
+    /// spelling the template uses.
+    ///
+    /// A schema that is not a JSON object is refused rather than passed
+    /// through: the declaration is a JSON array, and a malformed schema would
+    /// break the block for every tool after it.
+    func neutralizedSchemaJSON(_ text: String) throws -> String {
+        guard let data = text.data(using: .utf8),
+              let parsed = MCPJSONValue(data: data),
+              case .object = parsed else {
+            throw NemoChonkPromptError.invalidArgumentsJSON(text)
+        }
+        let neutralizedValue = neutralized(parsed)
+        let reencoded = NemoChonkPrompt.pythonJSON(neutralizedValue)
+        return reencoded == NemoChonkPrompt.pythonJSON(parsed) ? text : reencoded
+    }
+
+    /// A `MCPJSONValue` with every string's marker literals neutralized.
+    private func neutralized(_ value: MCPJSONValue) -> MCPJSONValue {
+        switch value {
+        case .string(let text): return .string(escaped(text))
+        case .array(let items): return .array(items.map(neutralized))
+        case .object(let fields):
+            return .object(fields.mapValues(neutralized))
+        case .null, .bool, .int, .double:
+            return value
+        }
     }
 
     /// One turn.
@@ -450,8 +513,11 @@ nonisolated public struct NemoChonkPrompt: Sendable {
     /// `includingImagePlaceholder` is true, because a user turn carries its
     /// attachments as literal `[IMG]` markers that the engine expands -- the
     /// same exception DeepSeek V4.1's `escaped` documents for its own
-    /// placeholder. A literal `[IMG]` in a user message therefore still
-    /// counts as a placeholder and is refused by the engine's count check.
+    /// placeholder. A literal `[IMG]` in a user message therefore still counts
+    /// as a placeholder, and the engine's count check refuses it in BOTH
+    /// branches: a prompt with images must carry exactly one placeholder per
+    /// image, and a prompt with none must carry zero (a zero-image prompt with
+    /// a literal `[IMG]` used to run as an image token with no tower rows).
     public func escaped(
         _ text: String, includingImagePlaceholder: Bool = false
     ) -> String {

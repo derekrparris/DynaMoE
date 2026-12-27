@@ -83,6 +83,61 @@ final class NemoChonkVisionBindingTests: XCTestCase {
         ))
     }
 
+    /// The row cache evicts the OLDEST entry, never one this turn just
+    /// encoded. The old form sorted the keys by string LENGTH (they are
+    /// `snapshotPath|sha256`), so a turn with more than the limit could evict
+    /// the picture it had just encoded and a carried-only continuation then
+    /// hit `spanRowsUnavailable`.
+    func testTheRowCacheEvictsOldestAndKeepsThisTurnsEncodes() {
+        let limit = 3
+        var cache: [String: [[Float]]] = [:]
+        var order: [String] = []
+        // Three old pictures, with keys of DIFFERENT lengths so a length sort
+        // would pick a different victim than insertion order does.
+        let old = ["a".padding(toLength: 40, withPad: "x", startingAt: 0),
+                   "b", "c".padding(toLength: 30, withPad: "y", startingAt: 0)]
+        for key in old {
+            CompletionEngine.insertNemoChonkVisionRows(
+                [key: [[Float]](repeating: [1], count: 1)], freshOrder: [key],
+                into: &cache, order: &order, limit: limit
+            )
+        }
+        XCTAssertEqual(Set(cache.keys), Set(old))
+        // A turn that encodes two NEW pictures: the oldest old one goes, and
+        // both fresh ones stay.
+        let fresh = ["new-one", "new-two"]
+        var freshSpans: [String: [[Float]]] = [:]
+        for key in fresh { freshSpans[key] = [[Float]](repeating: [2], count: 1) }
+        CompletionEngine.insertNemoChonkVisionRows(
+            freshSpans, freshOrder: fresh, into: &cache, order: &order, limit: limit
+        )
+        XCTAssertEqual(cache.count, limit)
+        for key in fresh {
+            XCTAssertNotNil(cache[key], "this turn's encode was evicted: \(key)")
+        }
+        // Two fresh pictures into a cache of three at limit three: the two
+        // OLDEST entries are the victims, and the newest old one survives.
+        XCTAssertNil(cache[old[0]], "the oldest entry must be the victim")
+        XCTAssertNil(cache[old[1]], "the second oldest is the next victim")
+        XCTAssertNotNil(cache[old[2]], "the newest old entry survives")
+        // A turn with MORE pictures than the limit evicts every non-fresh
+        // entry first, then the oldest of its own encodes: the cache never
+        // exceeds the limit, and what survives is the most recent pictures.
+        var many: [String: [[Float]]] = [:]
+        let manyKeys = (0..<5).map { "many-\($0)" }
+        for key in manyKeys { many[key] = [[Float]](repeating: [3], count: 1) }
+        CompletionEngine.insertNemoChonkVisionRows(
+            many, freshOrder: manyKeys, into: &cache, order: &order, limit: limit
+        )
+        XCTAssertEqual(cache.count, limit, "the cache never exceeds the limit")
+        for key in manyKeys.prefix(2) {
+            XCTAssertNil(cache[key], "the oldest of a >limit turn's encodes is the victim: \(key)")
+        }
+        for key in manyKeys.suffix(3) {
+            XCTAssertNotNil(cache[key], "the newest encodes survive: \(key)")
+        }
+    }
+
     /// The marker strings are the checkpoint's own special tokens.
     func testTheMarkersAreTheCheckpointsSpecialTokens() {
         let markers = NemoChonkVisionMarkers.familyDefault

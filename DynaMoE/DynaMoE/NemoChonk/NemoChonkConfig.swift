@@ -598,7 +598,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             numExpertsPerTok: try requireInt(moeJSON, "num_experts_per_tok", where: "moe"),
             routedScale: moeJSON.float("routed_scale") ?? 1.0,
             expertHiddenDim: try requireInt(moeJSON, "expert_hidden_dim", where: "moe"),
-            numSharedExperts: moeJSON.int("num_shared_experts") ?? 0,
+            // Default 1, the published value: the graph always requires the
+            // shared expert's tensors, so a file that omits the key means the
+            // one shared expert this decoder implements -- not zero, which
+            // `validateImplementedValues` would refuse.
+            numSharedExperts: moeJSON.int("num_shared_experts") ?? 1,
             expertLatentDim: try requireInt(moeJSON, "expert_latent_dim", where: "moe"),
             expertLatentRMSNorm: moeJSON.bool("expert_latent_rms_norm") ?? true,
             shortcutMoEPos1: moeJSON.bool("shortcut_moe_pos1") ?? true,
@@ -618,6 +622,22 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         guard moe.expertsFakeQuant == "mxfp4" else {
             throw NemoChonkConfigError.invalidField("moe.experts_fake_quant", "'\(moe.expertsFakeQuant)' is not the packed MXFP4 layout this decoder reads")
         }
+        // Two allowed keys the decoder does not carry in the struct: they are
+        // refused by name here rather than silently ignored, because a value
+        // other than the published one describes a grouped router this graph
+        // does not implement.
+        if let groups = moeJSON.int("num_expert_groups"), groups != 1 {
+            throw NemoChonkConfigError.invalidField(
+                "moe.num_expert_groups",
+                "\(groups): this decoder implements an ungrouped router"
+            )
+        }
+        if let groupsPerTok = moeJSON.int("num_expert_groups_per_tok"), groupsPerTok != 1 {
+            throw NemoChonkConfigError.invalidField(
+                "moe.num_expert_groups_per_tok",
+                "\(groupsPerTok): this decoder implements an ungrouped router"
+            )
+        }
 
         // --- gdp ---
         guard let gdpJSON = root.object("gdp") else {
@@ -625,6 +645,12 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         }
         try refuseUnknownKeys(in: gdpJSON, allowing: Self.gdpKeys, where: "params.json.gdp")
         let decayJSON = gdpJSON.object("decay")
+        if let decayJSON {
+            try refuseUnknownKeys(
+                in: decayJSON, allowing: ["activation", "lower_bound"],
+                where: "params.json.gdp.decay"
+            )
+        }
         let gdp = NemoChonkGDPConfig(
             nQKHeads: try requireInt(gdpJSON, "n_qk_heads", where: "gdp"),
             nVHeads: try requireInt(gdpJSON, "n_v_heads", where: "gdp"),
@@ -651,6 +677,12 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try refuseUnknownKeys(in: residualJSON, allowing: ["wide_residual", "residual_discount"], where: "params.json.residual")
         try refuseUnknownKeys(in: wideJSON, allowing: ["num_residuals", "wide_embedding", "write_init_scale", "retention"], where: "params.json.residual.wide_residual")
         let retentionJSON = wideJSON.object("retention")
+        if let retentionJSON {
+            try refuseUnknownKeys(
+                in: retentionJSON, allowing: ["init", "max_forget"],
+                where: "params.json.residual.wide_residual.retention"
+            )
+        }
         let wideResidual = NemoChonkWideResidualConfig(
             numResiduals: try requireInt(wideJSON, "num_residuals", where: "residual.wide_residual"),
             wideEmbedding: wideJSON.bool("wide_embedding") ?? false,
@@ -660,6 +692,14 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         )
         if wideResidual.wideEmbedding {
             throw NemoChonkConfigError.invalidField("residual.wide_residual.wide_embedding", "true: this decoder implements the shared-embedding stream layout")
+        }
+        // The published file spells this `null` (no discount). A number is a
+        // residual-stream discount this decoder does not implement.
+        if let discount = residualJSON.float("residual_discount") {
+            throw NemoChonkConfigError.invalidField(
+                "residual.residual_discount",
+                "\(discount): this decoder implements the undiscounted residual stream"
+            )
         }
 
         // --- quantization ---
@@ -709,6 +749,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         // --- mtp (optional) ---
         var mtp: NemoChonkMTPConfig?
         if let m = root.object("mtp") {
+            try refuseUnknownKeys(in: m, allowing: Self.mtpKeys, where: "params.json.mtp")
             mtp = NemoChonkMTPConfig(
                 nLayers: m.int("n_layers") ?? 1,
                 depth: m.int("depth") ?? 3,
@@ -883,6 +924,106 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             try requirePositive(vision.maxImageSize, "vision_encoder.max_image_size")
             try requirePositive(vision.patchSize, "vision_encoder.patch_size")
         }
+        try validateImplementedValues()
+    }
+
+    /// Refuses a decoded value this decoder does not implement, BY FIELD NAME.
+    ///
+    /// `validate()` above covers the geometry the forward indexes by. This is
+    /// the other half: fields that are decoded, that change the GRAPH or the
+    /// arithmetic, and that no code path reads. A downloaded or hand-edited
+    /// `params.json` with `expert_latent_rms_norm: false` or
+    /// `vision_encoder.patch_size: 16` used to load clean and run a different
+    /// graph than the file declared -- the kernels assume block 32, E4M3/E8M0,
+    /// a 14-pixel patch merged 2x2, one shared expert, the shortcut read at
+    /// position 1, and so on.
+    ///
+    /// The published checkpoint's values are the supported set. A field that is
+    /// absent from `params.json` decodes to its default, which is the published
+    /// value, so an older file with fewer keys still loads.
+    func validateImplementedValues() throws {
+        func refuse(_ field: String, _ value: String, _ detail: String) throws {
+            throw NemoChonkConfigError.invalidField(field, "\(value): \(detail)")
+        }
+        func requireEqual<T: Equatable>(
+            _ field: String, _ value: T, _ supported: T, _ detail: String
+        ) throws {
+            if value != supported {
+                try refuse(field, "\(value)", detail)
+            }
+        }
+
+        // --- quantization: the kernels hardcode block 32, E4M3, UE8M0 ---
+        try requireEqual("quantization.block_size_in", quantization.blockSizeIn, 32,
+                         "this decoder implements 32-element MXFP8 blocks")
+        try requireEqual("quantization.block_size_out", quantization.blockSizeOut, 1,
+                         "this decoder implements per-row output blocks")
+        try requireEqual("quantization.qformat_weight", quantization.qformatWeight, "fp8_e4m3",
+                         "this decoder implements E4M3 weights")
+        try requireEqual("quantization.qscheme_weight", quantization.qschemeWeight, "BLOCK",
+                         "this decoder implements block-scaled weights")
+        try requireEqual("quantization.qformat_act", quantization.qformatAct, "fp8_e4m3",
+                         "this decoder implements E4M3 activations")
+        try requireEqual("quantization.qscheme_act", quantization.qschemeAct, "BLOCK",
+                         "this decoder implements block-scaled activations")
+        try requireEqual("quantization.use_ue8m0_for_qscales", quantization.useUE8M0ForQScales, true,
+                         "this decoder implements UE8M0 block scales")
+        try requireEqual("quantization.qdynamic_act", quantization.qdynamicAct, true,
+                         "this decoder implements dynamic activation quantization")
+        try requireEqual("quantization.quantize_kv_a", quantization.quantizeKVA, false,
+                         "this decoder implements an unquantized KV-a projection")
+        try requireEqual("quantization.quantize_attn_projections",
+                         quantization.quantizeAttnProjections, true,
+                         "this decoder implements quantized attention projections")
+        try requireEqual("quantization.quantize_indexer_q_projection",
+                         quantization.quantizeIndexerQProjection, true,
+                         "this decoder implements a quantized indexer q projection")
+
+        // --- moe: one shared expert, latent RMSNorm, shortcut read at pos 1 ---
+        try requireEqual("moe.num_shared_experts", moe.numSharedExperts, 1,
+                         "this decoder implements one shared expert per MoE block")
+        try requireEqual("moe.expert_latent_rms_norm", moe.expertLatentRMSNorm, true,
+                         "this decoder implements the latent RMSNorm")
+        try requireEqual("moe.shortcut_moe_pos1", moe.shortcutMoEPos1, true,
+                         "this decoder reads the shortcut at the block input (position 1)")
+        try requireEqual("moe.use_load_balancing_bias", moe.useLoadBalancingBias, true,
+                         "this decoder implements the router bias")
+        try requireEqual("moe.first_k_dense_replace", moe.firstKDenseReplace, 0,
+                         "this decoder implements the pattern's own dense/MoE schedule")
+        try requireEqual("moe.route_every_n", moe.routeEveryN, 1,
+                         "this decoder routes every position")
+
+        // --- gdp ---
+        if let lower = gdp.decayLowerBound {
+            try refuse("gdp.decay.lower_bound", "\(lower)",
+                       "this decoder implements the unbounded softplus decay")
+        }
+
+        // --- vision: the pixel rule is hardcoded to 14 / 2 / 1540 ---
+        if let vision {
+            try requireEqual("vision_encoder.patch_size", vision.patchSize, 14,
+                             "this decoder implements 14-pixel patches")
+            try requireEqual("vision_encoder.spatial_merge_size", vision.spatialMergeSize, 2,
+                             "this decoder implements a 2x2 spatial merge")
+            try requireEqual("vision_encoder.image_size", vision.imageSize, 1540,
+                             "this decoder implements the 1540-pixel image size")
+            try requireEqual("vision_encoder.max_image_size", vision.maxImageSize, 1540,
+                             "this decoder implements the 1540-pixel maximum image size")
+            try requireEqual("vision_encoder.num_channels", vision.numChannels, 3,
+                             "this decoder implements RGB input")
+            try requireEqual("vision_encoder.mm_projector_id", vision.mmProjectorID, "patch_merge",
+                             "this decoder implements the patch_merge projector")
+            try requireEqual("vision_encoder.add_pre_mm_projector_layer_norm",
+                             vision.addPreMMProjectorLayerNorm, true,
+                             "this decoder implements the pre-projector layer norm")
+            try requireEqual("vision_encoder.adapter_bias", vision.adapterBias, false,
+                             "this decoder implements a bias-free adapter")
+            try requireEqual("vision_encoder.projector_gelu_tanh_approximate",
+                             vision.projectorGeluTanhApproximate, true,
+                             "this decoder implements the tanh-approximate GELU projector")
+            try requireEqual("vision_encoder.rope_theta", vision.ropeTheta, 10000.0,
+                             "this decoder implements the 10000 rope theta")
+        }
     }
 
     // MARK: Pattern
@@ -970,6 +1111,14 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "qscheme_act", "qformat_weight", "qdynamic_act", "qscheme_weight",
         "use_ue8m0_for_qscales", "block_size_out", "block_size_in", "quantize_kv_a",
         "qformat_act", "quantize_attn_projections", "quantize_indexer_q_projection",
+    ]
+
+    /// The published file's own MTP keys. The MTP head is not wired (Phase 7),
+    /// so the block is decoded for the memory plan and the log only -- but a
+    /// key this decoder does not know is still refused rather than ignored.
+    static let mtpKeys: Set<String> = [
+        "n_layers", "depth", "ragged_attention", "target_activation_layers",
+        "norm_strategy", "dspark", "is_moe", "nope", "shortcut_moe", "dsa",
     ]
 
     static let visionKeys: Set<String> = [

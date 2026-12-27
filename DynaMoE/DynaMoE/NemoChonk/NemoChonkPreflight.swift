@@ -140,11 +140,25 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
             // resolved file or every complete snapshot reads as truncated.
             let resolved = url.resolvingSymlinksInPath()
             // The resolved target must still be inside the snapshot's own hub
-            // directory (or a blob it links to), not somewhere else entirely.
-            let snapshotResolved = snapshotDir.resolvingSymlinksInPath().path
-            let resolvedParent = resolved.deletingLastPathComponent().path
-            if !resolved.path.hasPrefix(snapshotResolved)
-                && !resolvedParent.contains("/blobs") {
+            // directory, or a blob in the hub's OWN `blobs` directory that the
+            // snapshot links to. The old test was a bare string prefix
+            // (`hasPrefix(snapshotResolved)`) plus `contains("/blobs")`: a
+            // sibling directory sharing the prefix, or any path with `/blobs/`
+            // anywhere in its parent, passed. Compare PATH COMPONENTS, and
+            // derive the blobs directory from the snapshot's own hub layout
+            // (`snapshots/<rev>` -> `../../blobs`).
+            let snapshotResolved = snapshotDir.resolvingSymlinksInPath()
+            let resolvedPath = resolved.standardizedFileURL.path
+            let snapshotPath = snapshotResolved.standardizedFileURL.path
+            let insideSnapshot = resolvedPath == snapshotPath
+                || resolvedPath.hasPrefix(snapshotPath + "/")
+            let hubRoot = snapshotResolved
+                .deletingLastPathComponent()   // snapshots
+                .deletingLastPathComponent()   // hub root
+            let blobsPath = hubRoot.appendingPathComponent("blobs").standardizedFileURL.path
+            let resolvedParent = resolved.deletingLastPathComponent().standardizedFileURL.path
+            let insideOwnBlobs = resolvedParent == blobsPath
+            if !insideSnapshot && !insideOwnBlobs {
                 issues.append("\(shard) resolves outside the snapshot directory")
                 continue
             }
