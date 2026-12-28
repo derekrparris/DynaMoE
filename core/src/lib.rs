@@ -2,6 +2,8 @@ uniffi::setup_scaffolding!();
 
 pub mod jetspec;
 pub use jetspec::*;
+pub mod tekken;
+use tekken::TekkenBackend;
 
 use memmap2::{Mmap, MmapOptions};
 use safetensors::SafeTensors;
@@ -37,9 +39,53 @@ impl fmt::Display for EngineError {
 
 // MARK: - Tokenizer Engine
 
+/// Which tokenizer file the object was built from.
+///
+/// Two backends, one object: the Hugging Face `tokenizer.json` path every
+/// existing family uses, and Mistral's `tekken.json` (a tiktoken-style byte
+/// BPE whose regular ids are offset by the special-token count). The engine
+/// only ever calls `encode`/`decode`, so the dispatch lives here rather than
+/// in a second UniFFI object the Swift side would have to branch on.
+enum TokenizerBackend {
+    /// The tokenizer as loaded. `encode_ordinary` uses `ordinary_backend`'s
+    /// clone instead; `Tokenizer::encode` has no argument for skipping added
+    /// tokens -- `add_special_tokens: false` only suppresses the
+    /// post-processor's BOS/EOS -- so the mode is a property of the clone.
+    HuggingFace(Tokenizer),
+    HuggingFaceOrdinary(Tokenizer),
+    Tekken(TekkenBackend),
+}
+
 #[derive(uniffi::Object)]
 pub struct DynaMoeTokenizer {
-    tokenizer: Tokenizer,
+    backend: TokenizerBackend,
+    /// The ordinary-encoding form of `backend`, built once at load.
+    ordinary_backend: Option<TokenizerBackend>,
+}
+
+/// A clone of `tokenizer` with NO added-token vocabulary at all.
+///
+/// `encode_ordinary` uses it so a user message containing `[im_start]` or
+/// `[INST]` is encoded as ordinary vocabulary rather than as the special token.
+///
+/// `set_encode_special_tokens(true)` alone is NOT enough: in `tokenizers`
+/// 0.23.2 that flag only skips tokens in `special_tokens_set`
+/// (`added_vocabulary.rs`, `find_matches`), so an added token flagged
+/// `special: false` still matched and emitted its own id. Measured on the
+/// published checkpoints: DeepSeek V4.1's `encode_ordinary("<|tool▁calls▁begin|>")`
+/// answered `[128806]` and `<|User|>` answered 128803; Nanbeige's `[tool_call]`
+/// answered 166105 and `<think>` 166103 -- all `special: false` added tokens.
+/// The API doc ("cannot forge a turn boundary or a tool call") was false for
+/// this arm.
+///
+/// Clearing the whole added vocabulary is the only way to get "no added token
+/// is recognised": every added token then encodes through the model's own
+/// vocabulary, which is what "ordinary" means. The clone is used for nothing
+/// else, so nothing loses the added tokens it needs.
+fn ordinary_hf_tokenizer(mut tokenizer: Tokenizer) -> Tokenizer {
+    tokenizer.set_encode_special_tokens(true);
+    tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+    tokenizer
 }
 
 #[uniffi::export]
@@ -48,19 +94,133 @@ impl DynaMoeTokenizer {
     pub fn new(tokenizer_path: String) -> Result<Arc<Self>, EngineError> {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(Arc::new(Self { tokenizer }))
+        Ok(Arc::new(Self {
+            backend: TokenizerBackend::HuggingFace(tokenizer.clone()),
+            ordinary_backend: Some(TokenizerBackend::HuggingFaceOrdinary(
+                ordinary_hf_tokenizer(tokenizer),
+            )),
+        }))
+    }
+
+    /// Builds the tokenizer from a Mistral `tekken.json`.
+    ///
+    /// A separate constructor rather than a sniff inside `new`: `tokenizer.json`
+    /// and `tekken.json` are different formats with different id spaces, and a
+    /// caller that hands this constructor a `tokenizer.json` should get a
+    /// refusal naming the file rather than a half-loaded tokenizer.
+    #[uniffi::constructor]
+    pub fn new_tekken(tekken_path: String) -> Result<Arc<Self>, EngineError> {
+        let backend = TekkenBackend::from_file(&tekken_path)?;
+        Ok(Arc::new(Self {
+            backend: TokenizerBackend::Tekken(backend),
+            ordinary_backend: None,
+        }))
+    }
+
+    /// Whether this object is a tekken tokenizer. The app asks so a model row
+    /// and a loaded turn agree about which file the tokenizer came from.
+    pub fn is_tekken(&self) -> bool {
+        matches!(self.backend, TokenizerBackend::Tekken(_))
+    }
+
+    /// The checkpoint's beginning-of-sequence id, or nil when the tokenizer
+    /// does not publish one. Tekken's is `<s>` (1 on the published file).
+    ///
+    /// The Hugging Face arms look the token up with `token_to_id` rather than
+    /// `get_vocab(true).get(...)`: `get_vocab` clones the WHOLE vocabulary into
+    /// a fresh `HashMap` on every call (150k+ entries on the published files),
+    /// and these are read per turn.
+    pub fn bos_token_id(&self) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id("<s>"),
+            TokenizerBackend::Tekken(tekken) => Some(tekken.bos_id()),
+        }
+    }
+
+    /// The checkpoint's end-of-sequence id, or nil when it publishes none.
+    /// Tekken's is `</s>` (2 on the published file).
+    pub fn eos_token_id(&self) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id("</s>"),
+            TokenizerBackend::Tekken(tekken) => Some(tekken.eos_id()),
+        }
+    }
+
+    /// The id of a named special token, or nil when the vocabulary has no such
+    /// token. The NemoChonk launch path resolves the family's prompt and image
+    /// markers by name (`CompletionEngine.nemoChonkMarkerMismatch`) and refuses
+    /// a tokenizer that drops or renumbers one, rather than hardcoding ids and
+    /// silently running ordinary tokens for a marker.
+    pub fn special_token_id(&self, name: String) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id(&name),
+            TokenizerBackend::Tekken(tekken) => tekken.special_id(&name),
+        }
     }
 
     pub fn encode(&self, text: String) -> Result<Vec<u32>, EngineError> {
-        let encoding = self.tokenizer.encode(text, false)
-            .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(encoding.get_ids().to_vec())
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                let encoding = tokenizer.encode(text, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(encoding.get_ids().to_vec())
+            }
+            TokenizerBackend::Tekken(tekken) => tekken.encode(&text),
+        }
+    }
+
+    /// Encodes text with NO special-token recognition. A user's message
+    /// content goes through this, so a message that literally contains
+    /// `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+    ///
+    /// Both backends really do it: Tekken skips its special-token scan, and the
+    /// Hugging Face backend runs a clone built at load whose added-token
+    /// vocabulary is EMPTY, so no added token -- special or not -- can match
+    /// and emit its own id. (`set_encode_special_tokens(true)` alone only skips
+    /// the tokens flagged `special`, and a checkpoint's added vocabulary also
+    /// carries `special: false` markers: DeepSeek V4.1's `<|tool▁calls▁begin|>`
+    /// and Nanbeige's `[tool_call]` both still emitted their ids.) The ordinary
+    /// copy is the same tokenizer in every other respect.
+    pub fn encode_ordinary(&self, text: String) -> Result<Vec<u32>, EngineError> {
+        // The ordinary clone is the one that answers for a Hugging Face
+        // tokenizer (its added vocabulary is empty). The match is exhaustive
+        // rather than an `unreachable!`: a future backend that puts something
+        // else in `ordinary_backend` should fall through to the backend's own
+        // ordinary form, not abort the process.
+        if let Some(TokenizerBackend::HuggingFaceOrdinary(tokenizer)) = &self.ordinary_backend {
+            let encoding = tokenizer.encode(text, false)
+                .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+            return Ok(encoding.get_ids().to_vec());
+        }
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                let encoding = tokenizer.encode(text, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(encoding.get_ids().to_vec())
+            }
+            TokenizerBackend::Tekken(tekken) => {
+                let mut out = Vec::new();
+                tekken.encode_ordinary(&text, &mut out)?;
+                Ok(out)
+            }
+        }
     }
 
     pub fn decode(&self, ids: Vec<u32>) -> Result<String, EngineError> {
-        let text = self.tokenizer.decode(&ids, false)
-            .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(text)
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                let text = tokenizer.decode(&ids, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(text)
+            }
+            TokenizerBackend::Tekken(tekken) => tekken.decode(&ids),
+        }
     }
 
     /// Builds DeepSeek-V4.1's Engram compressed token map: every token id mapped
@@ -83,19 +243,32 @@ impl DynaMoeTokenizer {
         expected_compressed_vocab_size: u32,
         pad_token_id: u32,
     ) -> Result<EngramTokenMap, EngineError> {
+        // Engram is a DeepSeek-V4.1 feature and that checkpoint ships a
+        // `tokenizer.json`; a tekken tokenizer has no `id_to_token` table to
+        // walk, and answering with a map built from the wrong id space would
+        // silently rehash every n-gram.
+        let tokenizer = match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer,
+            TokenizerBackend::Tekken(_) => {
+                return Err(EngineError::TokenizerError {
+                    details: "build_engram_token_map needs a Hugging Face tokenizer.json; this tokenizer is tekken".to_string(),
+                })
+            }
+        };
         let normalizer = engram_normalizer();
-        let vocab_size = self.tokenizer.get_vocab_size(true);
+        let vocab_size = tokenizer.get_vocab_size(true);
         // A new compressed id is handed out in first-seen order as the vocabulary is
         // walked, which is what makes the map reproducible.
         let mut key_to_new: HashMap<String, u32> = HashMap::new();
         let mut lookup = vec![0u32; vocab_size];
         for token_id in 0..vocab_size as u32 {
-            let text = self.tokenizer.decode(&[token_id], false)
+            let text = tokenizer.decode(&[token_id], false)
                 .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
             let key = if text.contains('\u{fffd}') {
                 // A partial UTF-8 byte token: nothing to normalize, so key it by its
                 // raw form.
-                self.tokenizer.id_to_token(token_id).unwrap_or(text)
+                tokenizer.id_to_token(token_id).unwrap_or(text)
             } else {
                 let normalized = normalize_str(&normalizer, &text);
                 if normalized.is_empty() { text } else { normalized }
@@ -298,10 +471,17 @@ fn resolve_model_index(target_path: &Path) -> Option<(WeightIndex, PathBuf)> {
         target_path.parent().unwrap_or(Path::new(""))
     };
 
-    // 2. Direct model.safetensors.index.json
-    let direct_index = search_dir.join("model.safetensors.index.json");
-    if let Some(res) = try_read_index_from_file(&direct_index) {
-        return Some(res);
+    // 2. Direct model.safetensors.index.json, then Mistral's consolidated
+    //    spelling. The consolidated name is checked BY NAME rather than left to
+    //    the *.json scan below: that scan reads every JSON file in the directory
+    //    and parses each one, and `tekken.json` is 1.3M lines -- a 60 MB parse
+    //    that fails serde after reading the whole file. Naming the file keeps a
+    //    Mistral snapshot to one index read.
+    for candidate in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
+        let direct_index = search_dir.join(candidate);
+        if let Some(res) = try_read_index_from_file(&direct_index) {
+            return Some(res);
+        }
     }
 
     // 3. Hugging Face hub root containing snapshots/
@@ -311,9 +491,17 @@ fn resolve_model_index(target_path: &Path) -> Option<(WeightIndex, PathBuf)> {
             for entry in entries.flatten() {
                 let snapshot_path = entry.path();
                 if snapshot_path.is_dir() {
-                    let snapshot_index = snapshot_path.join("model.safetensors.index.json");
-                    if let Some(res) = try_read_index_from_file(&snapshot_index) {
-                        return Some(res);
+                    // Both spellings, in the loader's own order: a Mistral
+                    // snapshot reached through a HUB ROOT path has only the
+                    // consolidated index, and step 3 used to miss it (the
+                    // direct lookup in step 2 never runs for a hub root).
+                    for candidate in
+                        ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+                    {
+                        let snapshot_index = snapshot_path.join(candidate);
+                        if let Some(res) = try_read_index_from_file(&snapshot_index) {
+                            return Some(res);
+                        }
                     }
                 }
             }
@@ -340,6 +528,24 @@ fn parse_layer_and_expert(name: &str) -> (String, Option<u32>, Option<u32>) {
     if name.starts_with("mtp.") || name.starts_with("visual.") {
         let cat = if name.starts_with("mtp.") { "Multi-Token Prediction" } else { "Vision" };
         return (cat.to_string(), None, None);
+    }
+
+    // Mistral 5's consolidated checkpoints spell the same two sidecars
+    // differently: `mtp_layers.N.*` / `mtp_linear.*` / `mtp_norm*` for the MTP
+    // head, and `vision_encoder.*` / `vision_language_adapter.*` /
+    // `patch_merger.*` / `pre_mm_projector_norm.*` for the Pixtral tower. None
+    // of them is a backbone layer, and counting them as one inflated the
+    // layer count by 30 (the tower's own 30 blocks) and put the MTP head's
+    // experts into the backbone's expert map.
+    if name.starts_with("mtp_") {
+        return ("Multi-Token Prediction".to_string(), None, None);
+    }
+    if name.starts_with("vision_encoder.")
+        || name.starts_with("vision_language_adapter.")
+        || name.starts_with("patch_merger.")
+        || name.starts_with("pre_mm_projector_norm.")
+    {
+        return ("Vision".to_string(), None, None);
     }
 
     // Gemma 4 multimodal wrapper: vision/audio towers and the embedding projector
@@ -1487,6 +1693,55 @@ mod tests {
             let g2_ids = tok.encode(garbled2.to_string()).unwrap();
             println!("GARBLED 2 IDS: {:?}", g2_ids);
         }
+    }
+
+    /// The Hugging Face arms of `bos_token_id`, `eos_token_id` and
+    /// `special_token_id` look the token up with `token_to_id` instead of
+    /// cloning the whole vocabulary through `get_vocab(true)` on every call.
+    /// The added vocabulary wins over the model's own lookup, and the ordinary
+    /// clone still recognizes neither added token.
+    #[test]
+    fn test_hf_special_token_ids_are_looked_up_directly() {
+        let path = std::env::temp_dir().join(format!(
+            "dynamoe_hf_tokenizer_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 2, "content": "<s>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": true},
+            {"id": 3, "content": "</s>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": true},
+            {"id": 4, "content": "[THINK]", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": false}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "Whitespace"},
+          "post_processor": null,
+          "decoder": null,
+          "model": {
+            "type": "WordLevel",
+            "vocab": {"hello": 0, "world": 1},
+            "unk_token": "hello"
+          }
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let tok = DynaMoeTokenizer::new(path.to_string_lossy().to_string()).unwrap();
+        assert_eq!(tok.bos_token_id(), Some(2));
+        assert_eq!(tok.eos_token_id(), Some(3));
+        assert_eq!(tok.special_token_id("[THINK]".to_string()), Some(4));
+        // A token in the model's own vocabulary is still found.
+        assert_eq!(tok.special_token_id("world".to_string()), Some(1));
+        assert_eq!(tok.special_token_id("[missing]".to_string()), None);
+        // The ordinary clone recognizes neither added token.
+        assert_ne!(tok.encode_ordinary("[THINK]".to_string()).unwrap(), vec![4]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[inline]
@@ -2711,6 +2966,95 @@ mod tests {
         assert_eq!(call_ids[0], 166100);
     }
 
+    /// The Hugging Face arm of `encode_ordinary` is NOT `encode`: a special
+    /// token spelled inside the text must not become its special id. Before
+    /// this, the HF arm was a byte-identical copy of `encode` and only the
+    /// Tekken arm skipped special recognition.
+    #[test]
+    fn test_hf_encode_ordinary_does_not_emit_special_ids() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/derekparris".to_string());
+        let snap = PathBuf::from(home)
+            .join(".cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-33B/snapshots/df919e1e2cf077a22204c78b6c826bf3db18bc08");
+        let tok_path = format!("{}/tokenizer.json", snap.display());
+        if !PathBuf::from(&tok_path).exists() {
+            println!("Nanbeige 4.3 tokenizer snapshot not present; skipping");
+            return;
+        }
+        let tok = DynaMoeTokenizer::new(tok_path).unwrap();
+        // The checkpoint's added tokens are the `<|...|>` spellings; the
+        // fixture's own test above uses `[im_start]` only in a comment.
+        let im_start = format!("<|{}|>", "im_start");
+        let encoded = tok.encode(format!("{im_start}user")).unwrap();
+        assert_eq!(encoded[0], 166100, "encode recognizes the special as its id");
+        let ordinary = tok.encode_ordinary(format!("{im_start}user")).unwrap();
+        assert!(
+            !ordinary.contains(&166100),
+            "encode_ordinary must not emit the special id: {ordinary:?}"
+        );
+        assert!(
+            ordinary.len() > 1,
+            "the text is still encoded as ordinary tokens: {ordinary:?}"
+        );
+        // A plain string without any special spelling encodes identically.
+        let plain = "Hello, world!";
+        assert_eq!(
+            tok.encode(plain.to_string()).unwrap(),
+            tok.encode_ordinary(plain.to_string()).unwrap()
+        );
+    }
+
+    /// A NON-special added token is not recognised either.
+    ///
+    /// `set_encode_special_tokens(true)` only skips tokens flagged `special`,
+    /// and a checkpoint's added vocabulary also carries `special: false`
+    /// markers: DeepSeek V4.1's `<|tool▁calls▁begin|>` and Nanbeige's
+    /// `[tool_call]` both still emitted their own ids from `encode_ordinary`.
+    /// The ordinary clone has an EMPTY added vocabulary, so no added token can
+    /// match.
+    #[test]
+    fn test_hf_encode_ordinary_does_not_emit_non_special_added_tokens() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/derekparris".to_string());
+        // DeepSeek V4.1's `<｜User｜>` (128803) and `<｜tool▁calls▁begin｜>`
+        // (128806) are `special: false` added tokens: `encode` recognizes them
+        // and `encode_ordinary` used to as well, because
+        // `set_encode_special_tokens(true)` only skips the tokens flagged
+        // `special`.
+        let model = "models--deepseek-ai--DeepSeek-V4.1-Flash-1214";
+        let hub = PathBuf::from(&home).join(".cache/huggingface/hub").join(model);
+        let Ok(entries) = std::fs::read_dir(hub.join("snapshots")) else { return };
+        let Some(snapshot) = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.join("tokenizer.json").exists())
+        else {
+            return;
+        };
+        let tok = DynaMoeTokenizer::new(
+            snapshot.join("tokenizer.json").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        for (marker, id) in [
+            ("<\u{ff5c}User\u{ff5c}>", 128803u32),
+            ("<\u{ff5c}tool\u{2581}calls\u{2581}begin\u{ff5c}>", 128806),
+        ] {
+            let encoded = tok.encode(marker.to_string()).unwrap();
+            assert!(
+                encoded.contains(&id),
+                "encode recognizes {marker} as its id: {encoded:?}"
+            );
+            let ordinary = tok.encode_ordinary(marker.to_string()).unwrap();
+            assert!(
+                !ordinary.contains(&id),
+                "encode_ordinary must not emit the added token's id: {ordinary:?}"
+            );
+            assert!(
+                ordinary.len() > 1,
+                "the text is still encoded as ordinary tokens: {ordinary:?}"
+            );
+        }
+    }
+
+
     /// The compressed map is what the whole Engram hash is built on, so its two
     /// rules get a self-contained fixture: tokens that normalize alike collapse
     /// (case, accents, whitespace runs), a lone space survives as its own key
@@ -2744,7 +3088,10 @@ mod tests {
           }
         }"#;
         let tokenizer = Tokenizer::from_bytes(json.as_bytes()).unwrap();
-        let engine = DynaMoeTokenizer { tokenizer };
+        let engine = DynaMoeTokenizer {
+            backend: TokenizerBackend::HuggingFace(tokenizer),
+            ordinary_backend: None,
+        };
 
         let map = engine.build_engram_token_map(0, 0).unwrap();
         // Hello / hello / HELLO / héllo all normalize to "hello"; the / the collapse
@@ -2774,7 +3121,8 @@ mod tests {
           "model": {"type": "WordLevel", "vocab": {" a": 0, "b": 1}, "unk_token": "<unk>"}
         }"#;
         let engine = DynaMoeTokenizer {
-            tokenizer: Tokenizer::from_bytes(json.as_bytes()).unwrap(),
+            backend: TokenizerBackend::HuggingFace(Tokenizer::from_bytes(json.as_bytes()).unwrap()),
+            ordinary_backend: None,
         };
         let error = engine.build_engram_token_map(99_092, 0).unwrap_err();
         assert!(format!("{error}").contains("engram_compressed_vocab_size"));
@@ -2811,4 +3159,75 @@ mod tests {
         assert_eq!(map.lookup.len(), 129_280);
         assert_eq!(map.pad_id, 2);
     }
+
+    /// Mistral 5's consolidated sidecar names must be classified as sidecars,
+    /// not as backbone layers: `mtp_*` is Multi-Token Prediction and the
+    /// Pixtral tower's four prefixes are Vision.
+    #[test]
+    fn test_mistral5_sidecar_tensors_are_not_backbone_layers() {
+        for (name, expected) in [
+            ("mtp_layers.0.attention.wq.weight", "Multi-Token Prediction"),
+            ("mtp_linear.weight", "Multi-Token Prediction"),
+            ("mtp_norm.weight", "Multi-Token Prediction"),
+            ("vision_encoder.patch_conv.weight", "Vision"),
+            ("vision_encoder.transformer.layers.0.attention.wq.weight", "Vision"),
+            ("vision_language_adapter.w_in.weight", "Vision"),
+            ("patch_merger.merging_layer.weight", "Vision"),
+            ("pre_mm_projector_norm.weight", "Vision"),
+        ] {
+            let (category, layer, expert) = parse_layer_and_expert(name);
+            assert_eq!(category, expected, "{name}");
+            assert_eq!(layer, None, "{name}");
+            assert_eq!(expert, None, "{name}");
+        }
+    }
+
+    /// `build_engram_token_map` refuses a tekken tokenizer by name: it has no
+    /// HF `id_to_token` table to normalize, and a map from the wrong id space
+    /// would rehash every n-gram silently.
+    #[test]
+    fn test_build_engram_token_map_refuses_tekken() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        fn base64(bytes: &[u8]) -> String {
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+                out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(ALPHABET[(((b[1] & 0x0F) << 2) | (b[2] >> 6)) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(ALPHABET[(b[2] & 0x3F) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+        let vocab: Vec<serde_json::Value> = (0..256u32)
+            .map(|b| serde_json::json!({"rank": b, "token_bytes": base64(&[b as u8])}))
+            .collect();
+        let value = serde_json::json!({
+            "config": {"pattern": "\\S+", "default_num_special_tokens": 3},
+            "vocab": vocab,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>"},
+                {"rank": 1, "token_str": "<s>"},
+                {"rank": 2, "token_str": "</s>"}
+            ]
+        });
+        let tekken = TekkenBackend::from_value(&value).expect("minimal tekken");
+        let engine = DynaMoeTokenizer {
+            backend: TokenizerBackend::Tekken(tekken),
+            ordinary_backend: None,
+        };
+        let error = engine.build_engram_token_map(0, 0).unwrap_err();
+        let message = format!("{error}");
+        assert!(message.contains("tekken"), "{message}");
+        assert!(message.contains("tokenizer.json"), "{message}");
+    }
 }
+

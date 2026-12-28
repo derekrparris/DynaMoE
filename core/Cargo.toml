@@ -15,6 +15,7 @@ tokenizers = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 libc = "0.2"
+fancy-regex = "0.22.0"
 
 [build-dependencies]
 uniffi = { version = "0.32", features = ["build"] }

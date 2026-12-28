@@ -47,8 +47,10 @@ final class TestServerPortTests: XCTestCase {
     /// would still be unique and still be wrong.
     func testEveryPortIsInTheAllocatedRange() {
         for port in TestServerPort.all {
-            XCTAssertGreaterThan(port, 8787, "\(port) is at or below the app default")
-            XCTAssertLessThan(port, 8830, "\(port) is outside the block the suites own")
+            XCTAssertTrue(
+                TestServerPort.allocatedRange.contains(port),
+                "\(port) is outside the block the suites own"
+            )
         }
     }
 
@@ -102,15 +104,14 @@ final class TestServerPortTests: XCTestCase {
     /// A port also appears where the `port:` spelling never does: inside a URL.
     /// `URL(string: "http://127.0.0.1:8795/health")` in a suite that binds is the
     /// same collision, spelled where the single `\bport\s*[:=]` arm above read
-    /// nothing at all. So a second arm matches a `host:port` inside a URL, and it
-    /// is scoped to files that BIND -- the ones that take a number from the table
-    /// (`TestServerPort.`) -- because that is the only place a URL literal can
-    /// reach somebody else's listener. A URL literal in a parsing test
-    /// (`https://api.subq.ai:8443`, a cloud profile addressed at `127.0.0.1:8787`)
-    /// is an address UNDER TEST and not a listener, and spelling it through the
-    /// table would only tie an assertion to a number it does not own. The `:\d`
-    /// the second arm looks for is also what an interpolation cannot satisfy:
-    /// `http://127.0.0.1:\(port)/health` stops at the backslash.
+    /// nothing at all. So a second arm matches a loopback `host:port` inside a
+    /// URL whose port is in `TestServerPort.allocatedRange`, in EVERY test file
+    /// -- not only the ones that already mention `TestServerPort.`, because a
+    /// new file binding a raw URL without referencing the table was exactly the
+    /// gap that scoping left open. A URL literal in a parsing test
+    /// (`https://api.subq.ai:8443`, a cloud profile addressed at
+    /// `127.0.0.1:8787`) is an address UNDER TEST and not a listener, so the
+    /// range filter keeps those out.
     func testNoTestFileSpellsAServerPortAsALiteral() throws {
         let directory = (#filePath as NSString).deletingLastPathComponent
         let files = try FileManager.default.contentsOfDirectory(atPath: directory)
@@ -118,35 +119,63 @@ final class TestServerPortTests: XCTestCase {
             // The table declares numbers and this file scans for them; neither is
             // a bind site.
             .filter { $0 != "TestServerPorts.swift" && $0 != "TestServerPortTests.swift" }
-        // Arm 1: an argument or assignment named `port`.
-        let namedPattern = try NSRegularExpression(pattern: "\\bport\\s*[:=]\\s*([0-9]{4,5})\\b")
-        // Arm 2: a port inside a URL, i.e. any `host:1234` in a scheme-qualified
-        // string. A four- or five-digit run after the colon is a port, not a
-        // clock time or a version.
-        let urlPattern = try NSRegularExpression(
-            pattern: "[A-Za-z][A-Za-z0-9+.-]*://[^\\s\"'\\\\]*?:([0-9]{4,5})\\b"
-        )
         var offenders: [String] = []
         for file in files {
             let text = try String(contentsOfFile: directory + "/" + file, encoding: .utf8)
-            let binds = text.contains("TestServerPort.")
-            for pattern in binds ? [namedPattern, urlPattern] : [namedPattern] {
-                let range = NSRange(text.startIndex..., in: text)
-                pattern.enumerateMatches(in: text, range: range) { match, _, _ in
-                    guard let match, let found = Range(match.range, in: text) else { return }
-                    // A commented-out bind site is not a bind site.
-                    let lineStart = text[text.startIndex..<found.lowerBound].lastIndex(of: "\n")
-                        .map { text.index(after: $0) } ?? text.startIndex
-                    let prefix = text[lineStart..<found.lowerBound]
-                        .trimmingCharacters(in: .whitespaces)
-                    if prefix.hasPrefix("//") { return }
-                    offenders.append("\(file): \(text[found])")
-                }
-            }
+            offenders += Self.portLiteralOffenders(in: text, fileName: file)
         }
         XCTAssertTrue(
             offenders.isEmpty,
             "spell these through TestServerPort so they cannot collide: \(offenders)"
         )
+        // The scanner catches a raw loopback URL in a file that never mentions
+        // the table (the gap the old `binds` scope left), and leaves the
+        // operator's own 8787 alone.
+        let raw = "let url = URL(string: \"http://127.0.0.1:8795/health\")!\n"
+        XCTAssertEqual(
+            Self.portLiteralOffenders(in: raw, fileName: "NewSuite.swift").count, 1,
+            "a raw loopback URL on an allocated port must be flagged"
+        )
+        let operatorDefault = "let url = URL(string: \"http://127.0.0.1:8787/health\")!\n"
+        XCTAssertTrue(
+            Self.portLiteralOffenders(in: operatorDefault, fileName: "NewSuite.swift").isEmpty,
+            "8787 is the operator's default, not a suite's port"
+        )
+    }
+
+    /// The literal-port scanner, as a pure function of a file's text so its own
+    /// coverage can be asserted without a fixture file.
+    static func portLiteralOffenders(in text: String, fileName: String) -> [String] {
+        // Arm 1: an argument or assignment named `port`.
+        guard let namedPattern = try? NSRegularExpression(
+            pattern: "\\bport\\s*[:=]\\s*([0-9]{4,5})\\b"
+        ), let urlPattern = try? NSRegularExpression(
+            pattern: "(?:127\\.0\\.0\\.1|localhost):([0-9]{4,5})\\b"
+        ) else { return [] }
+        var offenders: [String] = []
+        let range = NSRange(text.startIndex..., in: text)
+        func scan(
+            _ pattern: NSRegularExpression,
+            _ accepts: (NSTextCheckingResult, Range<String.Index>) -> Bool
+        ) {
+            pattern.enumerateMatches(in: text, range: range) { match, _, _ in
+                guard let match, let found = Range(match.range, in: text) else { return }
+                // A commented-out bind site is not a bind site.
+                let lineStart = text[text.startIndex..<found.lowerBound].lastIndex(of: "\n")
+                    .map { text.index(after: $0) } ?? text.startIndex
+                let prefix = text[lineStart..<found.lowerBound]
+                    .trimmingCharacters(in: .whitespaces)
+                if prefix.hasPrefix("//") { return }
+                guard accepts(match, found) else { return }
+                offenders.append("\(fileName): \(text[found])")
+            }
+        }
+        scan(namedPattern) { _, _ in true }
+        scan(urlPattern) { match, _ in
+            guard let portRange = Range(match.range(at: 1), in: text),
+                  let port = Int(text[portRange]) else { return false }
+            return TestServerPort.allocatedRange.contains(port)
+        }
+        return offenders
     }
 }

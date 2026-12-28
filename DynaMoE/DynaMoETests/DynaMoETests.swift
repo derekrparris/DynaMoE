@@ -6486,6 +6486,59 @@ final class DynaMoETests: XCTestCase {
             .contains("Gemma emits"))
     }
 
+    /// A marker inside a CODE SPAN or FENCED BLOCK is documentation, not call
+    /// machinery: the answer must keep its text.
+    ///
+    /// `cleanedMarkdown` truncated at the first tool-call opener, so an answer
+    /// that spelled `<tool_call>` in backticks lost everything from the
+    /// backtick on -- the bubble showed `... contained \`` and nothing else.
+    /// The mask is what tells the two apart: a real call is outside code, a
+    /// documented one is inside it.
+    func testAMarkerInsideACodeSpanIsNotTruncated() throws {
+        let span = "The expected value contained `<tool_call>` while the source said `<tool_call>`."
+        let cleaned = ChatMessageView.cleanedMarkdown(span, isGemmaDialect: false)
+        XCTAssertEqual(cleaned, span, "a marker in a code span is documentation")
+
+        // A fenced block is the same: the whole answer survives.
+        let fenced = "Here is the shape:\n\n```\n<tool_call><function=read>\n```\n\nThat is all."
+        let cleanedFenced = ChatMessageView.cleanedMarkdown(fenced, isGemmaDialect: false)
+        XCTAssertEqual(cleanedFenced, fenced, "a marker in a fence is documentation")
+
+        // A REAL call outside code is still truncated, and the prose before it
+        // still survives -- the fix must not disable the truncation.
+        let real = "Let me check. <tool_call><function=read>{\"path\": \"/tmp/a\"}</function></tool_call>"
+        XCTAssertEqual(
+            ChatMessageView.cleanedMarkdown(real, isGemmaDialect: false),
+            "Let me check."
+        )
+        // And a real call that is still streaming (no closer) is truncated too.
+        let streaming = "Let me check. <tool_call><function=read>{\"path\": \"/tmp"
+        XCTAssertEqual(
+            ChatMessageView.cleanedMarkdown(streaming, isGemmaDialect: false),
+            "Let me check."
+        )
+        // A code span BEFORE a real call keeps its text and the call is cut.
+        let mixed = "Use `<tool_call>` to call. <tool_call><function=read>{}"
+        XCTAssertEqual(
+            ChatMessageView.cleanedMarkdown(mixed, isGemmaDialect: false),
+            "Use `<tool_call>` to call."
+        )
+    }
+
+    /// A code span INSIDE a stripped call block must not shift the later spans.
+    ///
+    /// The restore is by identity, not by position: the block strips delete a
+    /// whole call, and a call can hold a code span (a `write` call whose
+    /// argument is a fenced block). A positional restore then handed every
+    /// later region to the wrong span -- `Use P then P` restored `x` and `y`
+    /// where the answer had `x` and `z`.
+    func testACodeSpanInsideAStrippedCallDoesNotShiftLaterSpans() throws {
+        let answer = "Use `x` then <tool_call><function=write>{\"content\": \"```y```\"}</function></tool_call> and `z`."
+        let cleaned = ChatMessageView.cleanedMarkdown(answer, isGemmaDialect: false)
+        XCTAssertEqual(cleaned, "Use `x` then  and `z`.", cleaned)
+        XCTAssertFalse(cleaned.contains("y"), cleaned)
+    }
+
     func testEveryToolCallMarkerIsBothAnOpenerAndTruncated() throws {
         // The pill predicate and the display truncation read the same table, so a
         // marker listed there must be recognised by BOTH. Pinning it per marker is
@@ -11441,7 +11494,7 @@ final class DynaMoETests: XCTestCase {
         let FN_OPEN = "<function="
         let FN_CLOSE = "</function>"
 
-        let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(
+        let parsed = AgentHarness.parseAllXMLFunctionCalls(
             FN_OPEN + "tools_discover query name=\"shell\" /" + ">optional body" + FN_CLOSE
         )
         XCTAssertEqual(parsed.count, 1)
@@ -11730,7 +11783,7 @@ final class DynaMoETests: XCTestCase {
         let malformed = TC_OPEN + "\n" + FN_OPEN + "web_fetch>\n"
             + P_OPEN + "url>\n" + P_OPEN + "url>\nhttps://example.com/article\n" + P_CLOSE + "\n"
             + FN_CLOSE + "\n" + TC_CLOSE
-        let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(malformed)
+        let parsed = AgentHarness.parseAllXMLFunctionCalls(malformed)
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed.first?.name, "web_fetch")
         XCTAssertEqual(parsed.first?.arguments["url"] as? String, "https://example.com/article")
@@ -11738,7 +11791,7 @@ final class DynaMoETests: XCTestCase {
         // A well-formed call is untouched by the tolerance.
         let wellFormed = TC_OPEN + "\n" + FN_OPEN + "web_fetch>\n"
             + P_OPEN + "url>\nhttps://example.com/other\n" + P_CLOSE + "\n" + FN_CLOSE + "\n" + TC_CLOSE
-        let parsedGood = AgentHarness.shared.parseAllXMLFunctionCalls(wellFormed)
+        let parsedGood = AgentHarness.parseAllXMLFunctionCalls(wellFormed)
         XCTAssertEqual(parsedGood.first?.arguments["url"] as? String, "https://example.com/other")
 
         // The LIVE agent loop parses with StreamingToolParser, not the AgentHarness
@@ -12075,7 +12128,7 @@ final class DynaMoETests: XCTestCase {
         let malformed = "<tool_call>\n<function=shell_run>\n<parameter=command>\ncommand>\npython3 << 'EOF'\nprint(1)\nEOF\n</parameter>\n</function>\n</tool_call>"
         let expected = "python3 << 'EOF'\nprint(1)\nEOF"
 
-        let direct = AgentHarness.shared.parseAllXMLFunctionCalls(malformed)
+        let direct = AgentHarness.parseAllXMLFunctionCalls(malformed)
         XCTAssertEqual(direct.count, 1)
         XCTAssertEqual(direct.first?.arguments["command"] as? String, expected)
 
@@ -12125,7 +12178,7 @@ final class DynaMoETests: XCTestCase {
         XCTAssertEqual(live.calls.first?.arguments["command"] as? String, expected,
                        "the first (real) value must win over the trailing echo")
 
-        let direct = AgentHarness.shared.parseAllXMLFunctionCalls(dup)
+        let direct = AgentHarness.parseAllXMLFunctionCalls(dup)
         XCTAssertEqual(direct.count, 1)
         XCTAssertEqual(direct.first?.arguments["command"] as? String, expected)
 

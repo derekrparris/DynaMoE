@@ -63,6 +63,38 @@ final class ServerHardeningLogicTests: XCTestCase {
         XCTAssertEqual(ServerController.resolvedMaxPromptTokens, Int.max)
     }
 
+    /// `/v1/models` advertises the SMALLER of the server's cap and the
+    /// checkpoint's own position ceiling, because both refuse a prompt.
+    /// NemoChonk's bridged config publishes 32,768 positions while the server
+    /// default cap is 262,144, so advertising the cap alone invited requests
+    /// the engine's preflight then refused.
+    func testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext() {
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 32_768),
+            32_768
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 1_048_576),
+            262_144
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 4_096, contextLength: 32_768),
+            4_096
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: nil),
+            262_144
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 0),
+            262_144
+        )
+        // A disabled cap stays nil (no cap), never a sentinel.
+        XCTAssertNil(
+            ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: 32_768)
+        )
+    }
+
     func testServerAPIErrorFactoryStatuses() {
         XCTAssertEqual(ServerAPIError.badRequest("m").status, .badRequest)
         XCTAssertEqual(ServerAPIError.badRequest("m").wireType, .invalidRequest)
@@ -170,6 +202,35 @@ final class ServerHardeningLogicTests: XCTestCase {
         )
         XCTAssertNil(
             ServerController.resolvedThinkingEffort(requested: .low, thinkingEnabled: true, levelCapable: false)
+        )
+    }
+
+    /// A malformed client tool declaration (or a marker in a tool name) is the
+    /// client's request error: it used to escape as an unwrapped
+    /// `NemoChonkPromptError` and reach the router as HTTP 500.
+    func testAMalformedToolDeclarationIsAClientErrorNotAServerError() {
+        for error in [
+            NemoChonkPromptError.emptyToolName,
+            NemoChonkPromptError.invalidArgumentsJSON("[]"),
+            NemoChonkPromptError.markerInToolName("x[IMG]"),
+        ] {
+            let mapped = ServerController.wireLaunchError(error)
+            XCTAssertEqual(mapped.status, .badRequest, "\(error)")
+            XCTAssertEqual(mapped.wireType, .invalidRequest, "\(error)")
+            XCTAssertTrue(mapped.message.contains("Invalid tool declaration"), mapped.message)
+        }
+        let planning = ServerController.mappingPlanningError(
+            NemoChonkPromptError.invalidArgumentsJSON("[]")
+        )
+        XCTAssertTrue(planning is ServerAPIError)
+        XCTAssertEqual((planning as? ServerAPIError)?.status, .badRequest)
+
+        let vision = ServerController.wireLaunchError(
+            NemoChonkVisionError.gridTooLarge(rows: 56, columns: 1)
+        )
+        XCTAssertEqual(vision.status, .badRequest)
+        XCTAssertTrue(
+            vision.message.contains("could not be placed in the prompt"), vision.message
         )
     }
 }

@@ -64,6 +64,12 @@ struct ChatDetailView: View {
     /// Whether the model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`). When false, the plain On/Off menu shows.
     var supportsThinkingLevels: Bool = false
+    /// The effort words THIS model publishes, when its family names its own
+    /// ladder rather than the engine's two-level one. NemoChonk's `tekken.json`
+    /// publishes `["low", "high", "max"]`, so the menu offers those words --
+    /// `max` included -- instead of the engine's High/Low pair. Empty for every
+    /// other family, which keeps the High/Low/Off menu.
+    var modelEffortLadder: [String] = []
     /// What this CLOUD model knows about reasoning: an accepted ladder, a
     /// definite "no control", or nothing discovered yet. Never hides the
     /// control -- a cloud conversation always gets the Reasoning menu, and the
@@ -91,6 +97,53 @@ struct ChatDetailView: View {
 
     private func setCloudReasoningEffort(_ effort: String?) {
         $session.wrappedValue?.cloudReasoningEffort = effort
+    }
+
+    /// The conversation's own word for a family that names its ladder, when the
+    /// ladder still offers it. nil renders the operator's default (or the
+    /// template's), and the SEND path applies the same rule through the same
+    /// `NemoChonkEffort.offered` helper, so the two cannot disagree about which
+    /// word reaches the prompt.
+    private var selectedModelEffort: String? {
+        NemoChonkEffort.offered(session?.nemoChonkEffort, ladder: modelEffortLadder)?.rawValue
+    }
+
+    private func setModelEffort(_ effort: String?) {
+        onSetModelEffort?(effort)
+    }
+
+    /// The operator's machine-wide override, held to the ladder the same way a
+    /// stored choice is: a word this checkpoint does not publish is not shown
+    /// and does not reach the prompt.
+    private var modelEffortOverride: String? {
+        NemoChonkEffort.offered(
+            NemoChonkEffort.overrideFromDefaults()?.rawValue, ladder: modelEffortLadder
+        )?.rawValue
+    }
+
+    /// The word the menu shows as selected: the conversation's choice, else the
+    /// operator's `dynamoe_nemochonk_effort` override, else the template's own
+    /// default. The send path resolves the same three in the same order.
+    private var effectiveModelEffort: String {
+        selectedModelEffort
+            ?? modelEffortOverride
+            ?? NemoChonkEffort.defaultValue.rawValue
+    }
+
+    /// Whether the "Default" row is the one in force: no choice on this
+    /// conversation AND no override, so the template's own default applies.
+    /// Without this the override's row and Default would both check.
+    private var isModelEffortDefault: Bool {
+        selectedModelEffort == nil && modelEffortOverride == nil
+    }
+
+    /// The Default row's tooltip: with an override set, "Default" means the
+    /// override's word rather than the template's, and the row must say so.
+    private var modelEffortDefaultHelp: String {
+        if let override = modelEffortOverride {
+            return "No choice for this conversation: the dynamoe_nemochonk_effort override (\(override)) applies"
+        }
+        return "The template's own default (\(NemoChonkEffort.defaultValue.rawValue))"
     }
 
     /// Opens Settings on the pane that owns the control, because the selected
@@ -311,6 +364,11 @@ struct ChatDetailView: View {
     /// Sets the conversation's thinking mode: enabled flag plus the graded
     /// effort (nil for plain on/off models or when disabling).
     var onSetThinking: ((Bool, ThinkingEffort?) -> Void)? = nil
+    /// Sets THIS conversation's family-named effort word (NemoChonk's
+    /// `low`/`high`/`max`), or nil to fall back to the operator's default.
+    /// Separate from `onSetThinking` because the word is not a `ThinkingEffort`:
+    /// the engine's enum has two levels and this family names three.
+    var onSetModelEffort: ((String?) -> Void)? = nil
     var onToggleAgentTools: ((Bool) -> Void)? = nil
     /// Sets THIS conversation's working directory. `nil` restores inheritance
     /// of the system default, `""` clears it (no directory), a path pins it.
@@ -1948,6 +2006,67 @@ struct ChatDetailView: View {
                                 .fixedSize()
                                 .help(cloudReasoningHelp)
                                 .transition(.opacity.combined(with: .scale))
+                            } else if supportsThinking && !isCloudConversation && !modelEffortLadder.isEmpty {
+                                // A family that names its own ladder (NemoChonk's
+                                // `low`/`high`/`max`) gets THAT ladder, not the
+                                // engine's two-level pair: `max` is a level the
+                                // checkpoint was trained to read, and a menu that
+                                // could not name it hid it.
+                                Menu {
+                                    ForEach(modelEffortLadder, id: \.self) { option in
+                                        Button(action: {
+                                            setModelEffort(option)
+                                        }) {
+                                            HStack {
+                                                if isThinkingEnabled && effectiveModelEffort == option {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                                Label(
+                                                    CloudReasoningVocabulary.displayName(for: option),
+                                                    systemImage: "brain"
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Divider()
+
+                                    Button(action: {
+                                        setModelEffort(nil)
+                                    }) {
+                                        HStack {
+                                            if isThinkingEnabled && isModelEffortDefault {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Default", systemImage: "gearshape")
+                                        }
+                                    }
+                                    .help(modelEffortDefaultHelp)
+
+                                    Button(action: {
+                                        onSetThinking?(false, nil)
+                                    }) {
+                                        HStack {
+                                            if !isThinkingEnabled {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
+                                        }
+                                    }
+                                } label: {
+                                    thinkingMenuLabel(
+                                        isThinkingEnabled
+                                            ? "Thinking \(CloudReasoningVocabulary.displayName(for: effectiveModelEffort))"
+                                            : "Thinking Off",
+                                        isOn: isThinkingEnabled
+                                    )
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help(isThinkingEnabled
+                                    ? "Graded thinking level: \(effectiveModelEffort)"
+                                    : "Direct response without thinking is enabled")
+                                .transition(.opacity.combined(with: .scale))
                             } else if supportsThinking && !isCloudConversation && supportsThinkingLevels {
                                 let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil
                                 Menu {
@@ -3161,7 +3280,20 @@ struct ChatDetailView: View {
 
             let count: Int
             if let tok = currentTokenizer {
-                count = (try? tok.encode(text: trimmed).count) ?? max(1, trimmed.count / 4)
+                // ORDINARY encoding: this is the operator's raw draft, not a
+                // rendered prompt. `encode` would special-tokenize a literal
+                // `[INST]` or `[TOOL_CALLS]` the operator typed (or pasted),
+                // counting one token where the prompt will spend many.
+                //
+                // Off the main actor: a pasted numeric or CJK document is one
+                // long piece and encoding it on the main actor froze the UI.
+                // The tokenizer bridge and the generated bindings are
+                // `nonisolated`, so the encode runs on a detached task and only
+                // the state write hops back.
+                count = await Task.detached(priority: .utility) {
+                    (try? tok.encodeOrdinary(text: trimmed).count)
+                        ?? max(1, trimmed.count / 4)
+                }.value
             } else {
                 count = max(1, trimmed.count / 4)
             }
@@ -4538,7 +4670,14 @@ struct ChatMessageView: View, Equatable {
     /// suffix after a call while a non-Gemma answer that merely documents
     /// `<|tool_call>` must keep the rest of its text.
     static func cleanedMarkdown(_ content: String, isGemmaDialect: Bool) -> String {
-        var clean = content
+        // Code is not call machinery. An answer that DOCUMENTS a marker -- a
+        // backtick span or a fenced block spelling `<tool_call>` -- was being
+        // truncated at the marker, so everything from the backtick on was lost:
+        // the bubble showed `... contained \`` and nothing else. Mask the code
+        // regions first, so neither the block strips below nor the opener
+        // truncation can see a marker that is inside one, then restore them.
+        let (masked, restore) = maskingCodeRegions(content)
+        var clean = masked
         // Complete blocks go first, so a closed call is removed without discarding an
         // answer that resumes after it. What is left of a block the regexes cannot
         // match (a dialect's own spelling, or a call still streaming) is caught by the
@@ -4553,7 +4692,73 @@ struct ChatMessageView: View, Equatable {
         if let opener = firstToolCallOpenerRange(in: clean, isGemmaDialect: isGemmaDialect) {
             clean = String(clean[..<opener.lowerBound])
         }
-        return clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        return restore(clean).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Masks the answer's code regions with a UNIQUE sentinel each, and returns
+    /// the restore closure that puts them back BY IDENTITY.
+    ///
+    /// `MarkdownCodeMask.restoring` is positional -- the nth placeholder takes
+    /// the nth region -- which is right for the normalizer's passes, because
+    /// they preserve placeholders one-for-one. It is NOT right here: the block
+    /// strips above DELETE a whole call block, and a call block can hold a code
+    /// span (a `write` call whose argument is a fenced block). The placeholder
+    /// inside it goes with the block, and a positional restore then hands every
+    /// later region to the wrong span -- `Use P then P` restored `x` and `y`
+    /// where the answer had `x` and `z`.
+    private static func maskingCodeRegions(
+        _ text: String
+    ) -> (masked: String, restore: (String) -> String) {
+        let mask = MarkdownCodeMask.masking(text)
+        guard !mask.regions.isEmpty else { return (text, { $0 }) }
+        // Two private-use characters the text does not contain, so a sentinel
+        // cannot collide with the answer's own bytes.
+        var value: UInt32 = 0xE000
+        func scalar(_ v: UInt32) -> Character { Character(UnicodeScalar(v)!) }
+        while text.contains(scalar(value)) || text.contains(scalar(value + 1)) {
+            value += 2
+        }
+        let open = scalar(value)
+        let close = scalar(value + 1)
+        var masked = ""
+        masked.reserveCapacity(mask.masked.count)
+        var index = 0
+        for character in mask.masked {
+            if character == mask.placeholder, index < mask.regions.count {
+                masked.append(open)
+                masked.append(contentsOf: String(index))
+                masked.append(close)
+                index += 1
+            } else {
+                masked.append(character)
+            }
+        }
+        let regions = mask.regions
+        return (masked, { text in
+            var out = ""
+            out.reserveCapacity(text.count)
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                guard text[cursor] == open else {
+                    out.append(text[cursor])
+                    cursor = text.index(after: cursor)
+                    continue
+                }
+                let afterOpen = text.index(after: cursor)
+                guard let closeIndex = text[afterOpen...].firstIndex(of: close),
+                      let number = Int(text[afterOpen..<closeIndex]),
+                      number < regions.count else {
+                    // A sentinel the truncation cut in half: keep the character
+                    // and move on rather than dropping the rest of the answer.
+                    out.append(text[cursor])
+                    cursor = afterOpen
+                    continue
+                }
+                out.append(regions[number])
+                cursor = text.index(after: closeIndex)
+            }
+            return out
+        })
     }
 
     var body: some View {

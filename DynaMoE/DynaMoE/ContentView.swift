@@ -987,6 +987,16 @@ struct ContentView: View {
         return defaultThinkingEnabled
     }
 
+    /// The effort words the active conversation's model publishes, when its
+    /// family names its own ladder (NemoChonk's `tekken.json` publishes
+    /// `low`/`high`/`max`). Empty for every other family, which keeps the
+    /// engine's High/Low menu.
+    var activeModelEffortLadder: [String] {
+        let session = activeSessionBinding.wrappedValue
+        let path = session?.selectedModelPath ?? activeLoadedModelPath
+        return ModelConfig.nemoChonkEffortLadder(modelPath: path) ?? []
+    }
+
     /// Whether the active model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`), for rendering the level menu.
     var activeModelSupportsThinkingLevels: Bool {
@@ -1205,6 +1215,78 @@ struct ContentView: View {
         return out
     }
 
+    /// One assistant turn of a NemoChonk history rebuild, as the v15 template
+    /// writes it: `[THINK]...[/THINK]` for the reasoning, the stored prose, then
+    /// the record's own `[TOOL_CALLS]` blocks.
+    ///
+    /// The canonical call block the reply reducer leaves in `content` is
+    /// REMOVED first: the record's own block is what the template receives, and
+    /// leaving the canonical one in place put the call in the prompt twice --
+    /// once as prose, once as the family's block -- so the rebuilt turn no
+    /// longer matched the generation the pin recorded. Extracted so the
+    /// composition is testable without a live session.
+    nonisolated static func nemoChonkRebuiltAssistantBody(
+        thinking: String?,
+        content: String,
+        calls: [ToolCallRecord],
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> String {
+        let think = (thinking ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = ""
+        if !think.isEmpty {
+            body += markers.beginThink + think + markers.endThink
+        }
+        let prose = calls.isEmpty
+            ? content
+            : NemoChonkReply.removingCanonicalBlocks(content)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prose.isEmpty { body += prose }
+        for call in calls {
+            if !call.rawArguments.isEmpty {
+                body += markers.toolCalls + call.name + markers.args + call.rawArguments
+            } else {
+                body += NemoChonkToolDialect.renderCall(
+                    name: call.name,
+                    arguments: call.arguments.mapValues { "\($0)" }
+                )
+            }
+        }
+        return body
+    }
+
+    /// One assistant turn of a NemoChonk history rebuild: the RAW generation
+    /// when the message stored one, else the best reconstruction from its
+    /// trimmed display parts.
+    ///
+    /// The raw bytes are the only exact answer. `content` and
+    /// `thinkingContent` have been split, trimmed and stripped of an empty
+    /// `[THINK][/THINK]` for the UI, so a turn rebuilt from them can never be
+    /// byte-identical to the generation the pin recorded: `[THINK]plan[/THINK]`
+    /// followed by `\nAnswer` rebuilt without its newline, `[THINK][/THINK]`
+    /// disappeared, and the prefix pin stopped at that turn, re-prefilling the
+    /// whole conversation from the next one onward. The verbatim replay lets
+    /// `NemoChonkPrompt` write the generation as-is and add only the turn
+    /// closer.
+    nonisolated static func nemoChonkRebuiltAssistantTurn(
+        rawGeneration: String?,
+        thinking: String?,
+        content: String,
+        calls: [ToolCallRecord],
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> ChatPromptFormatter.ConversationTurn {
+        if let raw = rawGeneration, !raw.isEmpty {
+            return ChatPromptFormatter.ConversationTurn(
+                role: .assistant, text: raw, verbatimAssistantRendering: true
+            )
+        }
+        return ChatPromptFormatter.ConversationTurn(
+            role: .assistant,
+            text: nemoChonkRebuiltAssistantBody(
+                thinking: thinking, content: content, calls: calls, markers: markers
+            )
+        )
+    }
+
     /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
     /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
     ///
@@ -1346,6 +1428,17 @@ struct ContentView: View {
     /// default. Only consumed when the model is level-capable and thinking is on.
     private func thinkingEffort(for session: ChatSession?) -> ThinkingEffort {
         session?.thinkingEffort ?? defaultThinkingEffortLevel
+    }
+
+    /// The family's own effort word for a conversation, when its model names a
+    /// ladder: the conversation's menu choice (only while the checkpoint's own
+    /// ladder still offers it), else the operator's `dynamoe_nemochonk_effort`
+    /// override. nil for every other family, and nil when nothing was chosen.
+    private func nemoChonkEffortLevel(for session: ChatSession?) -> NemoChonkEffort? {
+        let path = session?.selectedModelPath ?? activeLoadedModelPath
+        let ladder = ModelConfig.nemoChonkEffortLadder(modelPath: path) ?? []
+        let selection = NemoChonkEffort.offered(session?.nemoChonkEffort, ladder: ladder)
+        return NemoChonkEffort.chosen(selection: selection, ladder: ladder)
     }
 
     var activeSessionBinding: Binding<ChatSession?> {
@@ -1513,8 +1606,17 @@ struct ContentView: View {
     private func assignSelectedModel(_ model: DiscoveredModel, toSession sessionId: UUID?) {
         guard let sessionId,
               let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
-        sessions[idx].cloudReasoningEffort = Self.cloudReasoningEffortAfterModelChange(
+        sessions[idx].cloudReasoningEffort = Self.effortWordAfterModelChange(
             sessions[idx].cloudReasoningEffort,
+            from: sessions[idx].selectedModelId,
+            to: model.id
+        )
+        // The family's own word is a choice against THIS family's ladder, so a
+        // model change drops it for the same reason the cloud word is dropped:
+        // a word the next model happens to offer was still chosen for the
+        // previous one.
+        sessions[idx].nemoChonkEffort = Self.effortWordAfterModelChange(
+            sessions[idx].nemoChonkEffort,
             from: sessions[idx].selectedModelId,
             to: model.id
         )
@@ -1523,10 +1625,13 @@ struct ContentView: View {
         sessions[idx].selectedModelPath = model.snapshotPath
     }
 
-    /// The stored cloud effort after the conversation's model changes: kept
-    /// only when the model did not, and nil otherwise. Pure so the rule is
-    /// pinned without a view or a load.
-    nonisolated static func cloudReasoningEffortAfterModelChange(
+    /// A stored effort WORD after the conversation's model changes: kept only
+    /// when the model did not, and nil otherwise. Serves both the cloud
+    /// provider's word and NemoChonk's own ladder word -- each is a choice
+    /// against ONE model's ladder, and a word the next model happens to offer
+    /// was still chosen for the previous one. Pure so the rule is pinned
+    /// without a view or a load.
+    nonisolated static func effortWordAfterModelChange(
         _ current: String?,
         from previousModelId: String?,
         to newModelId: String
@@ -1578,7 +1683,7 @@ struct ContentView: View {
         let previousProfileKey = previousPath.flatMap {
             localModelManager.getModel(byId: $0)?.id ?? $0
         }
-        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?)? = {
+        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?, nemoChonkEffort: String?)? = {
             guard let sid = targetSessionId,
                   let idx = sessions.firstIndex(where: { $0.id == sid }) else { return nil }
             let session = sessions[idx]
@@ -1586,7 +1691,8 @@ struct ContentView: View {
                 session.selectedModelId,
                 session.selectedModelName,
                 session.selectedModelPath,
-                session.cloudReasoningEffort
+                session.cloudReasoningEffort,
+                session.nemoChonkEffort
             )
         }()
 
@@ -1613,6 +1719,7 @@ struct ContentView: View {
                 self.sessions[idx].selectedModelName = previousSessionModel.name
                 self.sessions[idx].selectedModelPath = previousSessionModel.path
                 self.sessions[idx].cloudReasoningEffort = previousSessionModel.cloudReasoningEffort
+                self.sessions[idx].nemoChonkEffort = previousSessionModel.nemoChonkEffort
             }
         }
         return loadTask
@@ -2794,6 +2901,25 @@ struct ContentView: View {
         PrefixCacheManager.shared.invalidate(sessionId: sessionId)
     }
 
+    /// Applies a family-named effort word (NemoChonk's `low`/`high`/`max`) to
+    /// the conversation.
+    ///
+    /// Choosing a level is a thinking-ON action: the menu's level buttons sit
+    /// beside "Thinking Off", and a level picked while thinking was off would
+    /// otherwise render the floor (`low`) and look like it did nothing. The
+    /// effort is part of the prompt, so a change drops the pin for this
+    /// conversation the way `setThinking` does.
+    private func setNemoChonkEffort(_ effort: String?) {
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        guard let targetSessionId,
+              let idx = sessions.firstIndex(where: { $0.id == targetSessionId }) else { return }
+        let changed = sessions[idx].nemoChonkEffort != effort
+            || (effort != nil && sessions[idx].isThinkingEnabled != true)
+        sessions[idx].nemoChonkEffort = effort
+        if effort != nil { sessions[idx].isThinkingEnabled = true }
+        if changed { PrefixCacheManager.shared.invalidate(sessionId: targetSessionId) }
+    }
+
     /// Applies the composer's Thinking choice to the conversation and to the
     /// app-wide defaults.
     private func setThinking(enabled: Bool, effort: ThinkingEffort?) {
@@ -2996,6 +3122,7 @@ struct ContentView: View {
                     isThinkingEnabled: isThinkingEnabledForActiveSession,
                     thinkingEffort: levelCapable ? thinkingEffortForActiveSession : nil,
                     supportsThinkingLevels: levelCapable,
+                    modelEffortLadder: activeModelEffortLadder,
                     cloudReasoningChoices: activeCloudReasoningChoices,
                     supportsVision: activeModelSupportsVision,
                     windowNotice: visibleStatusNotice,
@@ -3041,6 +3168,7 @@ struct ContentView: View {
                         openSettingsWindow()
                     },
                     onSetThinking: setThinking,
+                    onSetModelEffort: setNemoChonkEffort,
                     onToggleAgentTools: setAgentTools,
                     onSetWorkingDirectory: { value, sid in
                         setWorkingDirectory(value, sessionId: sid)
@@ -5891,7 +6019,13 @@ struct ContentView: View {
         // `effectiveSystem` verbatim, so appending here is the single injection
         // point for weights sessions.
         if let compactedContext = sessions[sessionIdx].compactionContextBlock {
-            effectiveSystem += "\n\n" + compactedContext
+            // The compaction digest is derived from conversation content; for
+            // Mistral 5 Nano it crosses the same marker neutralization as any
+            // other untrusted system text.
+            let safeCompacted = modelConfig?.isNemoChonkModel == true
+                ? NemoChonkPrompt().escaped(compactedContext, includingImagePlaceholder: true)
+                : compactedContext
+            effectiveSystem += "\n\n" + safeCompacted
         }
 
         let agentToolsEnabled = (sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled)
@@ -5918,6 +6052,7 @@ struct ContentView: View {
                     isGemma4Model: modelConfig?.isGemma4Model == true,
                     isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
                     isInkling2Model: modelConfig?.isInkling2Model == true,
+                    isNemoChonkModel: modelConfig?.isNemoChonkModel == true,
                     mode: sessionMode,
                     // THIS conversation's directory: the prompt names it, so the
                     // model can resolve relative paths without guessing.
@@ -5947,11 +6082,45 @@ struct ContentView: View {
                   ModelConfig.supportsVision(modelPath: activeLoadedModelPath) else { return nil }
             return DeepSeekV41VisionMarkers.familyDefault
         }()
+        // Mistral 5 Nano's own marker: one `[IMG]` per picture, which the engine
+        // expands to the picture's whole span. The pixels decode through the
+        // same ImageIO path DeepSeek V4.1 uses; the tower resizes them itself.
+        let nemoChonkVision = (modelConfig?.isNemoChonkModel == true
+            && ModelConfig.supportsVision(modelPath: activeLoadedModelPath))
         let inklingVision = (modelConfig?.isInkling2Model == true
             && ModelConfig.supportsVision(modelPath: activeLoadedModelPath))
         var turnImages: [TurnImage] = []
         func attachmentFragment(for message: ChatMessage) -> String {
             guard let refs = message.attachments, !refs.isEmpty else { return "" }
+            if nemoChonkVision {
+                var fragment = ""
+                var unreadable = 0
+                for ref in refs {
+                    guard let data = ImageAttachmentStore.shared.data(for: ref),
+                          let pixels = try? DeepSeekV41ImagePixels.decode(data) else {
+                        unreadable += 1
+                        continue
+                    }
+                    // No newline after the span: the reference's worked
+                    // example runs the text straight on from `[IMG_END]`.
+                    fragment += NemoChonkVisionMarkers.familyDefault.imagePlaceholder
+                    turnImages.append(
+                        TurnImage(
+                            rgb: pixels.rgb,
+                            width: pixels.width,
+                            height: pixels.height,
+                            sha256: ref.sha256
+                        )
+                    )
+                }
+                if fragment.isEmpty { return Self.localAttachmentNotice(for: message) }
+                if unreadable > 0 {
+                    return fragment + "\n" + CloudMessageAssembler.omittedImagesNotice(
+                        count: unreadable, reason: "could not be read"
+                    )
+                }
+                return fragment
+            }
             guard let visionMarkers else {
                 return Self.localAttachmentNotice(for: message)
             }
@@ -6428,6 +6597,89 @@ struct ContentView: View {
                 modelConfig: modelConfig,
                 thinkingEffort: thinkingEffortLevel,
                 inklingTools: inklingTools
+            )
+        } else if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template, rebuilt from the stored session
+            // the same way the live continuation renders it -- one
+            // `formatConversation` call, so a history replay and a live suffix
+            // cannot drift into two shapes.
+            let markers = NemoChonkPromptMarkers.familyDefault
+            var turns: [ChatPromptFormatter.ConversationTurn] = []
+            for msg in sessions[sessionIdx].messages.dropLast() {
+                let cleanMsg = msg.content
+                    .replacingOccurrences(of: "[im_start]", with: "")
+                    .replacingOccurrences(of: "[im_end]", with: "")
+                    .replacingOccurrences(of: "<|endoftext|>", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
+                let hasReasoning = !(msg.thinkingContent ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                // A user turn's pictures: the `[IMG]` marker (and the RGB
+                // buffers in prompt order) when this family can read pixels,
+                // the metadata notice otherwise. The engine expands the marker
+                // to the picture's whole span.
+                let attachmentNotice = msg.role == .user
+                    ? (nemoChonkVision ? attachmentFragment(for: msg)
+                        : Self.localAttachmentNotice(for: msg))
+                    : ""
+                let hasRawGeneration = msg.role == .assistant
+                    && !(msg.rawGeneration ?? "").isEmpty
+                guard !cleanMsg.isEmpty || hasReasoning || hasTools || hasRawGeneration
+                    || !attachmentNotice.isEmpty
+                else { continue }
+                if msg.role == .user {
+                    // A picture's marker goes FIRST inside the turn (the
+                    // reference's own order); a metadata notice goes after the
+                    // text, where it has always been.
+                    let body = nemoChonkVision
+                        ? attachmentNotice + cleanMsg
+                        : cleanMsg + attachmentNotice
+                    turns.append(.init(role: .user, text: body))
+                } else if msg.role == .assistant {
+                    turns.append(Self.nemoChonkRebuiltAssistantTurn(
+                        rawGeneration: msg.rawGeneration,
+                        thinking: msg.thinkingContent,
+                        content: cleanMsg,
+                        calls: msg.toolCalls ?? [],
+                        markers: markers
+                    ))
+                    for call in msg.toolCalls ?? [] {
+                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`):
+                        // decode its attachments back into `turnImages` and
+                        // write one `[IMG]` placeholder per image first, the
+                        // same order the live continuation uses.
+                        let refs = call.attachments ?? []
+                        let decoded = nemoChonkVision
+                            ? ToolResultImages.turnImages(for: refs, family: .nemoChonk)
+                            : []
+                        turnImages.append(contentsOf: decoded)
+                        turns.append(.init(
+                            role: .user, text: output, kind: .toolResult(name: call.name),
+                            imageCount: decoded.count
+                        ))
+                    }
+                }
+            }
+            let nemoChonkTools: [NemoChonkToolDeclaration] = agentToolsEnabled
+                ? AgentHarness.shared.availableToolDefinitions(
+                    mode: sessionMode,
+                    toolSet: self.sendToolSet(
+                        for: currentSessionId,
+                        mode: sessionMode,
+                        runsAgentLoop: sendRunsAgentLoop
+                    )
+                ).map { NemoChonkToolDeclaration($0) }
+                : []
+            promptString = ChatPromptFormatter.formatConversation(
+                turns: turns,
+                cleanSystem: effectiveSystem,
+                thinkingEnabled: thinkingEnabled,
+                modelSupportsThinking: modelSupportsThinking,
+                modelConfig: modelConfig,
+                thinkingEffort: thinkingEffortLevel,
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortLevel: nemoChonkEffortLevel(for: sessions[sessionIdx])
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
@@ -7037,7 +7289,10 @@ struct ContentView: View {
         sessionId: UUID?
     ) -> String {
         AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-            AgentHarness.shared.refreshingLoadedToolsSection(inPrompt: prompt, mode: mode)
+            AgentHarness.shared.refreshingLoadedToolsSection(
+                inPrompt: prompt, mode: mode,
+                isNemoChonkModel: modelConfig?.isNemoChonkModel == true
+            )
         }
     }
 
@@ -10239,7 +10494,8 @@ struct ContentView: View {
             modelSupportsThinking: modelSupportsThinking,
             modelConfig: modelConfig,
             thinkingEffort: thinkingEffortLevel,
-            promptDialect: CompletionEngine.shared.promptDialect
+            promptDialect: CompletionEngine.shared.promptDialect,
+            nemoChonkEffortLevel: nemoChonkEffortLevel(for: generationSession)
         )
 
         // Expose the exact prompt text to the harness: the path-repair hint uses it
@@ -10417,6 +10673,7 @@ struct ContentView: View {
         // mid-turn edit cannot move the directory under a running step — the
         // composer pill is disabled for the same reason.
         let turnWorkingDirectory = resolvedWorkingDirectoryURL(for: turnSessionId)
+        let isNemoChonkTurn = modelConfig?.isNemoChonkModel == true
 
         let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
@@ -10520,6 +10777,9 @@ struct ContentView: View {
 
                                 self.sessions[sIdx].messages[mIdx].thinkingContent = combinedThinking
                                 self.sessions[sIdx].messages[mIdx].content = combinedContent
+                                if isNemoChonkTurn, !frame.rawText.isEmpty {
+                                    self.sessions[sIdx].messages[mIdx].rawGeneration = frame.rawText
+                                }
                                 // Keep activity fresh while a turn streams: the
                                 // message timestamp is otherwise frozen at
                                 // placeholder creation, so a long response would
@@ -10819,6 +11079,10 @@ struct ContentView: View {
 
                         self.sessions[sIdx].messages[mIdx].thinkingContent = combinedFinalThinking
                         self.sessions[sIdx].messages[mIdx].content = combinedFinalContent
+                        if isNemoChonkTurn {
+                            self.sessions[sIdx].messages[mIdx].rawGeneration =
+                                finalDecoded.isEmpty ? nil : finalDecoded
+                        }
                         self.sessions[sIdx].messages[mIdx].timestamp = Date()
                         self.sessions[sIdx].messages[mIdx].isThinking = false
                         self.sessions[sIdx].messages[mIdx].tokenCount = tokensGenerated
@@ -10905,6 +11169,7 @@ struct ContentView: View {
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                         self.sessions[sIdx].messages[mIdx].thinkingContent = nil
                         self.sessions[sIdx].messages[mIdx].content = ""
+                        self.sessions[sIdx].messages[mIdx].rawGeneration = nil
                         self.sessions[sIdx].messages[mIdx].tokenCount = 0
                         self.sessions[sIdx].messages[mIdx].isThinking = thinkingEnabled
                     }
@@ -11325,7 +11590,8 @@ struct ContentView: View {
                     let toolImageFamily = ToolResultImageFamily.resolve(
                         isDeepSeekV41: modelConfig?.isDeepSeekV41Model == true,
                         isInkling2: modelConfig?.isInkling2Model == true,
-                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath),
+                        isNemoChonk: modelConfig?.isNemoChonkModel == true
                     )
                     // The RGB buffers for the images a step's results carry, in
                     // transcript order. A ref that cannot be decoded is dropped,
@@ -11373,6 +11639,19 @@ struct ContentView: View {
                                 imageCounts: counts,
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
+                            ), "")
+                        } else if modelConfig?.isNemoChonkModel == true {
+                            // The v15 template's own result block, with no role
+                            // marker and no assistant prefix: a result follows
+                            // the call turn's `</s>` directly and generation
+                            // begins right after the last `[/TOOL_RESULTS]`.
+                            // The ChatML fallback this family used to fall into
+                            // injected `[im_start]assistant\n<think>`, which made
+                            // the model write its reasoning with no `[THINK]`
+                            // opener -- and `NemoChonkReply.split` then read the
+                            // whole reasoning block as answer text.
+                            return (AgentHarness.shared.formatNemoChonkToolResponseTurn(
+                                responses: responses, imageCounts: counts
                             ), "")
                         } else if modelConfig?.isInkling2Model == true {
                             // The checkpoint's own tool message: the tool's name
@@ -11752,7 +12031,10 @@ struct ContentView: View {
                     }
                 } else if AgentStepBudget.allowsAnotherStep(step: agentStep, cap: self.agentStepCap)
                     && gestureSplit.skipNotices.isEmpty
-                    && AgentHarness.shared.hasToolCallMarkup(in: finalDecoded) {
+                    && AgentHarness.shared.hasToolCallMarkup(
+                        in: finalDecoded,
+                        isNemoChonkModel: modelConfig?.isNemoChonkModel == true
+                    ) {
                     // The model attempted a tool call that the parser could not turn into
                     // a usable call: a call abandoned mid-stream (opener without a closer),
                     // a wrong dialect, or a body with no usable parameter. The parser drops
@@ -12128,11 +12410,18 @@ struct ContentView: View {
                 let cfg = ModelConfig.load(from: dirUrl)
                 let arch = cfg?.resolveArchitectureType(summary: loadedSummary) ?? (loadedSummary.maxExpertId > 0 ? .hybridSsmMoe : .denseTransformer)
 
-                // Auto-load tokenizer.json from model directory if present
+                // Auto-load the model directory's tokenizer. Hugging Face
+                // checkpoints ship `tokenizer.json`; Mistral's consolidated
+                // snapshots ship `tekken.json` instead, which is a different
+                // format with its own id space and needs the tekken
+                // constructor rather than the Hugging Face one.
                 let tokUrl = dirUrl.appendingPathComponent("tokenizer.json")
+                let tekkenUrl = dirUrl.appendingPathComponent("tekken.json")
                 let tok: DynaMoeTokenizer?
                 if FileManager.default.fileExists(atPath: tokUrl.path) {
                     tok = try? DynaMoeTokenizer(tokenizerPath: tokUrl.path)
+                } else if FileManager.default.fileExists(atPath: tekkenUrl.path) {
+                    tok = try? DynaMoeTokenizer.newTekken(tekkenPath: tekkenUrl.path)
                 } else {
                     tok = nil
                 }

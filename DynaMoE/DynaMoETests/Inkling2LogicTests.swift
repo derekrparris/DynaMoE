@@ -5458,7 +5458,8 @@ final class Inkling2SubagentPromptTests: XCTestCase {
                         arguments: ["command": "ls"],
                         rawArguments: #"{"command":"ls"}"#
                     )
-                ]
+                ],
+                rawText: nil
             ),
             .toolResult(
                 callId: "1", name: "shell_run", content: "[shell_run] success", isError: false

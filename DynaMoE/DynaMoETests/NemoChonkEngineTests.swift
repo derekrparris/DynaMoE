@@ -1,0 +1,995 @@
+//
+//  NemoChonkEngineTests.swift
+//  DynaMoE
+//
+//  Phase 3: the engine branch that makes a Mistral 5 Nano turn reachable.
+//
+//  Two halves. The budget arithmetic is pure and runs with no model. The
+//  launch path is exercised through `CompletionEngine.launchTurn` with the
+//  shared engine configured the way the app configures it: the branch is
+//  reachable, it is ordered before the generic decode loop, and its refusals
+//  name the family instead of dying on "Embedding weight tensor not found".
+//  The cases that read the published snapshot skip when it is absent or
+//  incomplete; the real-turn case is opt-in (/tmp/dynamoe_nemochonk_turn).
+//
+
+import XCTest
+import HTTPTypes
+@testable import DynaMoE
+
+final class NemoChonkEngineTests: XCTestCase {
+
+    /// The engine configuration and operator defaults this case found, put
+    /// back by `unconfigure()`.
+    private var savedEngineConfiguration: CompletionEngine.ConfigurationSnapshot?
+    private var savedOperatorDefaults: (() -> Void)?
+
+    // MARK: - Fixtures
+
+    private func publishedSnapshot() throws -> URL {
+        let hub = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                ".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
+            )
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: hub, includingPropertiesForKeys: nil
+        ) else {
+            throw XCTSkip("the NemoChonk hub directory is missing")
+        }
+        guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first(where: {
+                nemoChonkSnapshotIsComplete($0)
+            }) else {
+            throw XCTSkip("the NemoChonk snapshot is not downloaded")
+        }
+        return snapshot
+    }
+
+    private func publishedConfig() throws -> NemoChonkConfig {
+        try NemoChonkConfig.decode(
+            contentsOf: try publishedSnapshot().appendingPathComponent("params.json")
+        )
+    }
+
+    /// The bridged `ModelConfig` the app sees for this family: no `config.json`
+    /// exists, so `ModelConfig.nemoChonkBridge` synthesizes one from
+    /// `params.json` (including the 32,768-position provisioning ceiling).
+    private func bridgedConfig() throws -> ModelConfig {
+        let snapshot = try publishedSnapshot()
+        return try XCTUnwrap(ModelConfig.nemoChonkBridge(snapshot))
+    }
+
+    private func request(
+        promptTokenIds: [UInt32] = [1, 36, 3745, 3, 21424, 4],
+        images: [TurnImage] = [],
+        maxTokens: Int = 4
+    ) -> CompletionTurnRequest {
+        CompletionTurnRequest(
+            promptTokenIds: promptTokenIds,
+            formattedPrompt: "<s>[INST]Hello[/INST]",
+            sessionId: nil,
+            sampling: TurnSampling(
+                temperature: 0, topP: 1, minP: 0, topK: 1,
+                repetitionPenalty: 1, maxTokens: maxTokens
+            ),
+            memory: TurnMemorySettings(
+                executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp32
+            ),
+            agentToolsEnabled: false,
+            thinkingEnabled: false,
+            images: images
+        )
+    }
+
+    private func message(_ error: Error) -> String {
+        (error as? CompletionLaunchError)?.errorDescription ?? "\(error)"
+    }
+
+    // MARK: - Budget arithmetic
+
+    func testTheHostForwardPricesItsOwnPerPositionBytes() throws {
+        let config = try publishedConfig()
+        // 8 sparse blocks x 2 (K and V) x 1 KV head x 256 x 4 bytes = 16,384,
+        // plus the indexer's own K row: 8 x 128 x 4 = 4,096. The BF16 figure
+        // `kvBytesPerPosition` is half the KV term and omits the indexer, so
+        // pricing from it would provision twice the rows the host allocates.
+        XCTAssertEqual(NemoChonkContextBudget.hostBytesPerPosition(config), 20_480)
+        XCTAssertEqual(config.kvBytesPerPosition, 8_192)
+        XCTAssertGreaterThan(
+            NemoChonkContextBudget.hostBytesPerPosition(config),
+            config.kvBytesPerPosition
+        )
+    }
+
+    func testTheFixedStateIsTheGDPRecurrentAndConvState() throws {
+        let config = try publishedConfig()
+        let expected = config.gdpBlockIndices.count
+            * (config.gdpStateBytesPerBlock + config.gdpConvStateBytesPerBlock)
+        XCTAssertEqual(NemoChonkContextBudget.fixedStateBytes(config), expected)
+        XCTAssertEqual(config.gdpBlockIndices.count, 32)
+        XCTAssertEqual(NemoChonkContextBudget.fixedStateBytes(config), 31_653_888)
+    }
+
+    /// The engine's affordable context is the PLAN's answer, not a second
+    /// hand-rolled division.
+    ///
+    /// There used to be two implementations: the plan's (a binary search over
+    /// `fixedBytes`, which charges the converted MXFP8 buffers) and a division
+    /// in `NemoChonkContextBudget` that subtracted only `fixedStateBytes`. The
+    /// engine called the second one, so on a tight budget it over-provisioned
+    /// by ~120k positions (2.3 GiB / 20,480 B) and the plan's own number was
+    /// production-dead code.
+    func testTheAffordableContextIsThePlansAnswer() throws {
+        let config = try publishedConfig()
+        let snapshot = try publishedSnapshot()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try engine.getSummary()
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        defer { withExtendedLifetime(engine) {} }
+        let ceiling = 32_768
+        let plan = NemoChonkMemoryPlan.make(
+            config: config, catalog: catalog, contextLength: ceiling
+        )
+
+        XCTAssertEqual(
+            NemoChonkContextBudget.affordableContextLength(
+                config: config, catalog: catalog, budgetGB: 1_000_000, ceiling: ceiling
+            ),
+            ceiling
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.affordableContextLength(
+                config: config, catalog: catalog, budgetGB: 0, ceiling: ceiling
+            ),
+            1
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.affordableContextLength(
+                config: config, catalog: catalog, budgetGB: .nan, ceiling: ceiling
+            ),
+            1
+        )
+        // A budget that lands strictly inside the range: the answer is the
+        // plan's, which charges the converted MXFP8 buffers as well as the
+        // fixed state.
+        let budgetGB = 2.6
+        let expected = plan.affordableContextLength(budgetGB: budgetGB)
+        XCTAssertGreaterThan(expected, 1)
+        XCTAssertLessThan(expected, ceiling)
+        XCTAssertEqual(
+            NemoChonkContextBudget.affordableContextLength(
+                config: config, catalog: catalog, budgetGB: budgetGB, ceiling: ceiling
+            ),
+            expected
+        )
+        // And the old division's answer is NOT this one: it ignored the
+        // converted buffers (2.30 GiB), so it would have provisioned more.
+        let old = Int(
+            (budgetGB * 1_073_741_824 - Double(NemoChonkContextBudget.fixedStateBytes(config)))
+                / Double(NemoChonkContextBudget.hostBytesPerPosition(config))
+        )
+        XCTAssertGreaterThan(old, expected, "the two implementations must not agree")
+    }
+
+    func testRoutedExpertsAreNotChargedAsDense() {
+        XCTAssertTrue(NemoChonkContextBudget.isRoutedExpert("layers.5.experts.0.w1.weight"))
+        XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.shared_experts.w1.weight"))
+        XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.attention.wq.weight"))
+    }
+
+    /// The bridge publishes the 32,768-position provisioning ceiling as the
+    /// bridged config's `max_position_embeddings`, and the launch path clamps
+    /// whatever config it gets to that same number. Without the bridge's value
+    /// a declared 1,048,576 would be clamped by `policyMaxRows` to 262,144 and
+    /// the plan would allocate 5.37 GB of sparse K/V rows eagerly for a
+    /// 10-token prompt.
+    func testTheBridgePublishesTheProvisionedCeiling() throws {
+        let snapshot = try publishedSnapshot()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkBridge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try Data(contentsOf: snapshot.appendingPathComponent("params.json"))
+            .write(to: directory.appendingPathComponent("params.json"))
+        let bridged = try XCTUnwrap(ModelConfig.nemoChonkBridge(directory))
+        XCTAssertEqual(
+            bridged.maxPositionEmbeddings,
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(bridged.maxPositionEmbeddings, 32_768)
+        XCTAssertEqual(
+            bridged.declaredMaxPositionEmbeddings,
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(
+            KVCacheProvisioning.policyMaxRows(config: bridged),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        // A config that did NOT come through the bridge and declares the
+        // checkpoint's 1M window is still clamped to the family's ceiling.
+        var declared = ModelConfig()
+        declared.maxPositionEmbeddings = 1_048_576
+        XCTAssertEqual(KVCacheProvisioning.policyMaxRows(config: declared), 262_144)
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: declared),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: nil),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+    }
+
+    // MARK: - Shard containment
+
+    /// A shard whose symlink resolves to a SIBLING directory that merely shares
+    /// the snapshot's path prefix is outside the snapshot. The old containment
+    /// test was a bare string prefix (`hasPrefix(snapshotResolved)`) plus
+    /// `contains("/blobs")`, so both of those passed.
+    func testAShardResolvingToASiblingPrefixDirectoryIsRefused() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let snapshot = hub.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let sibling = hub.appendingPathComponent("snapshots/rev-evil", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        // A real safetensors-shaped file in the sibling.
+        let payload = sibling.appendingPathComponent("model.safetensors")
+        try Self.writeMinimalSafetensors(to: payload)
+        // The index names a plain shard name; the snapshot's entry is a symlink
+        // into the sibling directory that shares the prefix.
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: payload)
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
+        XCTAssertTrue(
+            issues.contains(where: { $0.contains("resolves outside the snapshot directory") }),
+            "\(issues)"
+        )
+    }
+
+    /// A symlink into the hub's OWN `blobs` directory is the normal hub layout
+    /// and is accepted -- including the nested content-addressed store
+    /// (`<hub>/blobs/<two hex>/<sha256>`) the repo's blob entries link to.
+    func testAShardResolvingIntoTheHubsOwnBlobsDirectoryIsAccepted() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let snapshot = hub.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let blobs = hub.appendingPathComponent("blobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let blob = blobs.appendingPathComponent("abc123")
+        try Self.writeMinimalSafetensors(to: blob)
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: blob)
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
+        XCTAssertEqual(issues, [], "\(issues)")
+    }
+
+    /// The real hub layout: the snapshot symlink goes through the repo's
+    /// `blobs` entry to the hub-global content-addressed store at
+    /// `<hub>/blobs/<two hex>/<sha256>`. That target is still the hub's own
+    /// blob, so it must be accepted; a sibling of the snapshot is not.
+    func testAShardResolvingIntoTheHubsGlobalBlobStoreIsAccepted() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let repo = hub.appendingPathComponent(
+            "models--mistralai--NemoChonk-Nano-95B-A7B-Preview", isDirectory: true
+        )
+        let snapshot = repo.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let repoBlobs = repo.appendingPathComponent("blobs", isDirectory: true)
+        let globalBlobs = hub.appendingPathComponent("blobs/6e", isDirectory: true)
+        for dir in [snapshot, repoBlobs, globalBlobs] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let payload = globalBlobs.appendingPathComponent("6e3058")
+        try Self.writeMinimalSafetensors(to: payload)
+        let repoEntry = repoBlobs.appendingPathComponent("259048")
+        try FileManager.default.createSymbolicLink(
+            atPath: repoEntry.path, withDestinationPath: "../../blobs/6e/6e3058"
+        )
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(
+            atPath: link.path, withDestinationPath: "../../blobs/259048"
+        )
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
+        XCTAssertEqual(issues, [], "\(issues)")
+
+        // The control: a link to a sibling of the snapshot is still refused.
+        let sibling = repo.appendingPathComponent("snapshots/rev-evil", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let outside = sibling.appendingPathComponent("model.safetensors")
+        try Self.writeMinimalSafetensors(to: outside)
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let refused = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
+        XCTAssertTrue(
+            refused.contains(where: { $0.contains("resolves outside the snapshot directory") }),
+            "\(refused)"
+        )
+    }
+
+    /// The shard-completeness check runs on the NemoChonk branch itself, BEFORE
+    /// an executor is built. It was hoisted into the Inkling 2 branch by
+    /// mistake, so no NemoChonk turn ever reached it and a truncated shard
+    /// surfaced as a GPU read past the end of a mapped buffer instead of the
+    /// named refusal.
+    func testATruncatedShardIsRefusedOnTheNemoChonkBranch() throws {
+        let published = try publishedSnapshot()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkTruncated-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try Data(contentsOf: published.appendingPathComponent("params.json"))
+            .write(to: directory.appendingPathComponent("params.json"))
+        let index: [String: Any] = ["weight_map": ["w": "shard.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: directory.appendingPathComponent("consolidated.safetensors.index.json"))
+        let header = #"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#
+        var truncated = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { truncated.append(contentsOf: $0) }
+        truncated.append(contentsOf: header.utf8)
+        let shardURL = directory.appendingPathComponent("shard.safetensors")
+        try truncated.write(to: shardURL)
+
+        let bridged = try XCTUnwrap(ModelConfig.nemoChonkBridge(directory))
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: published.appendingPathComponent("tekken.json").path
+        )
+        let empty = ModelSummary(
+            sizeGb: 0, tensorCount: 0, layerCount: 0, maxExpertId: 0,
+            shards: [], tensors: [], layers: []
+        )
+        saveEngineConfiguration()
+        CompletionEngine.shared.configure(
+            summary: empty, modelConfig: bridged, tokenizer: tokenizer,
+            shardBuffers: [:], activeLoadedModelPath: directory.path
+        )
+        defer { unconfigure() }
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request())
+            XCTFail("a truncated shard must be refused")
+        } catch {
+            let text = message(error)
+            XCTAssertTrue(text.contains("checkpoint is incomplete"), text)
+            XCTAssertTrue(text.contains("shard.safetensors"), text)
+            XCTAssertTrue(text.contains("Re-download the model"), text)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+
+        // The control: a complete shard passes that check and reaches the
+        // catalog validation, which refuses the empty summary under its own
+        // name. The shard check is therefore not simply always firing.
+        truncated.append(Data(count: 4))
+        try truncated.write(to: shardURL)
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request())
+            XCTFail("an empty catalog cannot run a turn")
+        } catch {
+            let text = message(error)
+            XCTAssertFalse(text.contains("checkpoint is incomplete"), text)
+            XCTAssertTrue(text.contains("does not match this engine"), text)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    /// `visionTowerIsPresent` reads the SAME index the loader opens, in the
+    /// same order: `model.safetensors.index.json` first.
+    ///
+    /// It used to read only the consolidated spelling, so a snapshot with the
+    /// standard HF index name reported "no vision tower" while the loader
+    /// opened it fine -- the composer's attachment button was disabled for a
+    /// checkpoint that could see.
+    func testTheVisionTowerProbeReadsTheLoadersIndexName() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        // The vision tower's required names for ONE block, in the standard HF
+        // index name only.
+        var weightMap: [String: String] = [
+            "vision_encoder.patch_conv.weight": "model.safetensors",
+            "vision_encoder.ln_pre.weight": "model.safetensors",
+            "vision_language_adapter.w_in.weight": "model.safetensors",
+            "vision_language_adapter.w_out.weight": "model.safetensors",
+            "pre_mm_projector_norm.weight": "model.safetensors",
+            "patch_merger.merging_layer.weight": "model.safetensors",
+        ]
+        for leaf in [
+            "attention.wq.weight", "attention.wk.weight",
+            "attention.wv.weight", "attention.wo.weight",
+            "attention_norm.weight", "ffn_norm.weight",
+            "feed_forward.w1.weight", "feed_forward.w2.weight",
+            "feed_forward.w3.weight",
+        ] {
+            weightMap["vision_encoder.transformer.layers.0.\(leaf)"] = "model.safetensors"
+        }
+        let index: [String: Any] = ["weight_map": weightMap]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("model.safetensors.index.json"))
+        // The index names a shard that exists: a half-finished download has the
+        // index before the shard file, and the probe must stay closed then.
+        try Data().write(to: root.appendingPathComponent("model.safetensors"))
+        XCTAssertTrue(
+            NemoChonkPreflight.visionTowerIsPresent(snapshotDir: root, blockCount: 1),
+            "the standard HF index name must be read"
+        )
+        // And the consolidated spelling still works.
+        try FileManager.default.removeItem(
+            at: root.appendingPathComponent("model.safetensors.index.json")
+        )
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("consolidated.safetensors.index.json"))
+        XCTAssertTrue(
+            NemoChonkPreflight.visionTowerIsPresent(snapshotDir: root, blockCount: 1)
+        )
+        // An index whose shard file is missing is not a tower.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("model.safetensors"))
+        XCTAssertFalse(
+            NemoChonkPreflight.visionTowerIsPresent(snapshotDir: root, blockCount: 1),
+            "the index alone must not advertise a tower whose shard is missing"
+        )
+    }
+
+    /// A minimal valid safetensors file: an 8-byte header length, a JSON header
+    /// with one tensor, and its bytes.
+    static func writeMinimalSafetensors(to url: URL) throws {
+        let header = #"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#
+        var data = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+        data.append(contentsOf: header.utf8)
+        data.append(Data(count: 4))
+        try data.write(to: url)
+    }
+
+    // MARK: - The freeze predicate
+
+    func testACompleteCallFreezesAndATruncatedOneDoesNot() {
+        let markers = NemoChonkPromptMarkers.familyDefault
+        XCTAssertTrue(NemoChonkReply.shouldFreeze(
+            "[THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}", markers: markers
+        ))
+        XCTAssertFalse(NemoChonkReply.shouldFreeze(
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Par", markers: markers
+        ), "a half-written payload must not stop the turn")
+        XCTAssertFalse(NemoChonkReply.shouldFreeze(
+            "[THINK]plan[/THINK]no call here", markers: markers
+        ))
+        XCTAssertFalse(NemoChonkReply.shouldFreeze(
+            "[TOOL_CALLS][ARGS]{\"city\": \"Paris\"}", markers: markers
+        ), "an empty name is not a call")
+        XCTAssertTrue(NemoChonkReply.shouldFreeze(
+            "[TOOL_CALLS]a[ARGS]{\"x\": 1}[TOOL_CALLS]b[ARGS]{\"y\": 2}", markers: markers
+        ))
+    }
+
+    // MARK: - The review at 569ba23
+
+    /// A malformed safetensors tensor entry is reported by name instead of
+    /// being skipped as if the shard were complete; both ends of `data_offsets`
+    /// are checked, and a missing index is a reported issue rather than nil.
+    func testShardIssuesRefusesMalformedTensorEntries() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let header = """
+        {"no_offsets": {"dtype": "F32", "shape": [1]},
+         "short_offsets": {"dtype": "F32", "shape": [1], "data_offsets": [0]},
+         "non_numeric": {"dtype": "F32", "shape": [1], "data_offsets": [0, "4"]},
+         "negative_start": {"dtype": "F32", "shape": [1], "data_offsets": [-4, 4]},
+         "inverted": {"dtype": "F32", "shape": [1], "data_offsets": [4, 0]},
+         "good": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+        """
+        var data = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+        data.append(contentsOf: header.utf8)
+        data.append(Data(count: 4))
+        try data.write(to: root.appendingPathComponent("shard.safetensors"))
+        let index: [String: Any] = ["weight_map": ["good": "shard.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: root)
+        for name in ["no_offsets", "short_offsets", "non_numeric", "negative_start", "inverted"] {
+            XCTAssertTrue(issues.contains(where: { $0.contains(name) }), "\(name): \(issues)")
+        }
+        XCTAssertFalse(issues.contains(where: { $0.contains("good") }), "\(issues)")
+
+        let empty = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: empty) }
+        XCTAssertFalse(
+            NemoChonkPreflight.shardIssues(snapshotDir: empty).isEmpty,
+            "a missing index must be reported, not nil"
+        )
+    }
+
+    /// The preflight's floor is the last prompt position's own logits, not two
+    /// reserved positions: with prompt 99 of context 100 the runner can still
+    /// generate one token. A prompt that fills the cache cannot, and an
+    /// `Int.min` context is refused rather than trapping.
+    func testThePreflightLeavesTheLastPositionUsable() throws {
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 98, contextLength: 100, requestedReplyTokens: 1
+            ), 1
+        )
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 1
+            ), 1,
+            "the last prompt position's logits are the first draw"
+        )
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 100, contextLength: 100, requestedReplyTokens: 1
+        ))
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 5
+            ), 1
+        )
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 0
+            ), 0
+        )
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 5, contextLength: Int.min, requestedReplyTokens: 1
+        ))
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 0, contextLength: 100, requestedReplyTokens: 1
+        ))
+    }
+
+    /// The planned context length never undercharges a reused forward that was
+    /// provisioned at a larger size.
+    func testAPlannedContextNeverUnderchargesAReusedGraph() {
+        XCTAssertEqual(
+            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: nil), 1_000
+        )
+        XCTAssertEqual(
+            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: 512), 1_000
+        )
+        XCTAssertEqual(
+            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: 4_096), 4_096
+        )
+    }
+
+    /// The zero-image placeholder check resolves its marker from the config
+    /// when the checkpoint publishes a tower, and from the tokenizer's own
+    /// `[IMG]` special otherwise (a text-only checkpoint still tokenizes the
+    /// literal into that id). The marker cross-check names a tokenizer that
+    /// disagrees with `params.json`.
+    func testTheImageMarkerResolutionAndTokenizerCrossCheck() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try publishedConfig()
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: snapshot.appendingPathComponent("tekken.json").path
+        )
+        let vision = try XCTUnwrap(config.vision)
+        XCTAssertEqual(
+            CompletionEngine.nemoZeroImageMarker(vision: vision, tokenizer: tokenizer),
+            UInt32(vision.imageTokenID)
+        )
+        // Without a vision config the tokenizer's `[IMG]` special is the id.
+        XCTAssertEqual(
+            CompletionEngine.nemoZeroImageMarker(vision: nil, tokenizer: tokenizer),
+            tokenizer.specialTokenId(
+                name: NemoChonkVisionMarkers.familyDefault.imagePlaceholder
+            )
+        )
+        XCTAssertNil(CompletionEngine.nemoChonkMarkerMismatch(
+            tokenizer: tokenizer, vision: vision
+        ))
+        let wrongVision = NemoChonkVisionConfig(
+            imageTokenID: vision.imageTokenID + 1,
+            imageBreakTokenID: vision.imageBreakTokenID,
+            imageEndTokenID: vision.imageEndTokenID,
+            intermediateSize: vision.intermediateSize,
+            numHiddenLayers: vision.numHiddenLayers,
+            numAttentionHeads: vision.numAttentionHeads,
+            mmProjectorID: vision.mmProjectorID,
+            spatialMergeSize: vision.spatialMergeSize,
+            hiddenSize: vision.hiddenSize,
+            numChannels: vision.numChannels,
+            imageSize: vision.imageSize,
+            maxImageSize: vision.maxImageSize,
+            patchSize: vision.patchSize,
+            ropeTheta: vision.ropeTheta,
+            addPreMMProjectorLayerNorm: vision.addPreMMProjectorLayerNorm,
+            adapterBias: vision.adapterBias,
+            projectorGeluTanhApproximate: vision.projectorGeluTanhApproximate
+        )
+        let mismatch = try XCTUnwrap(CompletionEngine.nemoChonkMarkerMismatch(
+            tokenizer: tokenizer, vision: wrongVision
+        ))
+        XCTAssertTrue(mismatch.contains("params.json declares"), mismatch)
+    }
+
+    /// `dynamoe_nemochonk_device_off` wins over a cached device graph, and the
+    /// cache is only usable for the same snapshot at a sufficient context.
+    func testTheDeviceOptOutWinsOverACachedDeviceGraph() {
+        XCTAssertEqual(
+            CompletionEngine.nemoChonkDeviceOffKey, "dynamoe_nemochonk_device_off"
+        )
+        XCTAssertTrue(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/snap", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: true, cachedPath: "/snap", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ), "the opt-out must beat the cache")
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/snap", cachedContextLength: 1024,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/other", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: nil, cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+    }
+
+    /// A NemoChonk turn's reasoning may quote the system prompt's worked
+    /// `[TOOL_CALLS]` example; that is not a call attempt. A marker in the
+    /// answer still is, and an unterminated reasoning block hides everything
+    /// after it.
+    func testHasToolCallMarkupIgnoresNemoChonkThinking() {
+        let markers = NemoChonkPromptMarkers.familyDefault
+        let reasoning = markers.beginThink
+            + "The prompt shows " + markers.toolCalls + "example_function_name" + markers.args
+            + "{\"example_parameter_1\": \"value_1\"} but I do not need a tool."
+            + markers.endThink + "4"
+        XCTAssertFalse(
+            AgentHarness.shared.hasToolCallMarkup(in: reasoning, isNemoChonkModel: true),
+            "a [TOOL_CALLS] example inside reasoning is not a call attempt"
+        )
+        XCTAssertTrue(
+            AgentHarness.shared.hasToolCallMarkup(in: reasoning, isNemoChonkModel: false),
+            "the unscoped predicate still sees the raw marker"
+        )
+        XCTAssertTrue(AgentHarness.shared.hasToolCallMarkup(
+            in: markers.beginThink + "plan" + markers.endThink
+                + markers.toolCalls + "read_file" + markers.args + "{\"path\": \"/tmp/a\"}",
+            isNemoChonkModel: true
+        ))
+        XCTAssertFalse(AgentHarness.shared.hasToolCallMarkup(
+            in: markers.beginThink + "still thinking about " + markers.toolCalls + "x"
+                + markers.args + "{}",
+            isNemoChonkModel: true
+        ))
+    }
+}
+
+// MARK: - The launch branch
+
+extension NemoChonkEngineTests {
+
+    /// Configures the shared engine with the bridged config and an EMPTY
+    /// tensor list, so the branch is reached and its catalog validation is what
+    /// refuses. Returns the engine that owns the shard mappings.
+    private func configureEmptyCatalog(_ snapshot: URL, _ config: ModelConfig) throws -> DynaMoeEngine {
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let empty = ModelSummary(
+            sizeGb: 0, tensorCount: 0, layerCount: 0, maxExpertId: 0,
+            shards: [], tensors: [], layers: []
+        )
+        // The launch guard requires a tokenizer before any family branch runs,
+        // and this checkpoint's is `tekken.json`.
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: snapshot.appendingPathComponent("tekken.json").path
+        )
+        saveEngineConfiguration()
+        CompletionEngine.shared.configure(
+            summary: empty, modelConfig: config, tokenizer: tokenizer,
+            shardBuffers: [:], activeLoadedModelPath: snapshot.path
+        )
+        return engine
+    }
+
+    /// The engine configuration this case found, put back by `unconfigure()`
+    /// so a case cannot leave the shared engine unconfigured for whatever runs
+    /// next.
+    private func saveEngineConfiguration() {
+        savedEngineConfiguration = CompletionEngine.shared.configurationSnapshot()
+        savedOperatorDefaults = NemoChonkOperatorDefaults.neutralize()
+    }
+
+    private func unconfigure() {
+        savedOperatorDefaults?()
+        savedOperatorDefaults = nil
+        if let savedEngineConfiguration {
+            CompletionEngine.shared.restoreConfiguration(savedEngineConfiguration)
+            self.savedEngineConfiguration = nil
+        } else {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
+    }
+
+    /// The branch is reachable and ordered before the generic decode loop.
+    ///
+    /// Before Phase 3 a NemoChonk launch fell through to the generic branch and
+    /// died on "Embedding weight tensor not found" -- a fail-closed accident,
+    /// not a refusal by name. With the branch in place the refusal names the
+    /// family and the catalog, which is the first thing the branch does.
+    func testTheLaunchBranchIsReachedBeforeTheGenericLoop() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        XCTAssertTrue(config.isNemoChonkModel)
+        let engine = try configureEmptyCatalog(snapshot, config)
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request())
+            XCTFail("an empty catalog cannot run a turn")
+        } catch {
+            let text = message(error)
+            XCTAssertTrue(text.contains("Mistral 5 Nano"), text)
+            XCTAssertTrue(text.contains("does not match this engine"), text)
+            XCTAssertFalse(text.contains("Embedding weight tensor not found"), text)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    /// An attachment whose prompt has no `[IMG]` placeholder is refused by
+    /// NAME: the picture has nowhere to go. The refusal is a client error, not
+    /// a 503, and it happens BEFORE the tower runs.
+    ///
+    /// (The prompt here is a text-only one, so the placeholder count is 0
+    /// against 1 image. A prompt that DOES carry the placeholder is the vision
+    /// path's own gate, `NemoChonkVisionTests`.)
+    func testAnAttachmentWithoutAPlaceholderIsRefusedByName() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try configureEmptyCatalog(snapshot, config)
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        let image = TurnImage(rgb: [UInt8](repeating: 0, count: 12), width: 2, height: 2)
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request(images: [image]))
+            XCTFail("a picture with no placeholder cannot be placed")
+        } catch {
+            let launchError = try XCTUnwrap(error as? CompletionLaunchError)
+            guard case .invalidRequest(let text) = launchError else {
+                return XCTFail("expected .invalidRequest, got \(launchError)")
+            }
+            XCTAssertTrue(text.contains("image placeholder"), text)
+            XCTAssertTrue(launchError.isClientError)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    /// A ZERO-IMAGE prompt that spells a literal `[IMG]` is refused by name:
+    /// the token would otherwise run as an image position with no tower rows
+    /// behind it. `NemoChonkPrompt.escaped` leaves `[IMG]` alone in user text
+    /// (a user turn carries its attachments as those markers), so the count
+    /// check is what has to refuse it -- and the check used to live only in the
+    /// non-empty-image branch, which is exactly the branch this request does
+    /// not take.
+    func testAZeroImagePromptWithALiteralPlaceholderIsRefusedByName() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try configureEmptyCatalog(snapshot, config)
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        // The published checkpoint's `image_token_id` is 10.
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request(promptTokenIds: [1, 3, 10, 4]))
+            XCTFail("a literal [IMG] with no attachment cannot run as an image token")
+        } catch {
+            let launchError = try XCTUnwrap(error as? CompletionLaunchError)
+            guard case .invalidRequest(let text) = launchError else {
+                return XCTFail("expected .invalidRequest, got \(launchError)")
+            }
+            XCTAssertTrue(text.contains("image placeholder"), text)
+            XCTAssertTrue(text.contains("no image was attached"), text)
+            XCTAssertTrue(launchError.isClientError)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    /// `shardIssues` reports a `weight_map` entry whose shard is not a string
+    /// instead of silently dropping it (which made a malformed index read as
+    /// `issues: []`).
+    func testAShardIssuesReportsANonStringWeightMapEntry() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let index: [String: Any] = ["weight_map": ["w": "shard.safetensors", "w2": 123]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: root)
+        XCTAssertTrue(issues.contains { $0.contains("w2") }, "\(issues)")
+    }
+
+    /// A prompt past the provisioned cache is a CLIENT error, before the
+    /// forward is built. The length is the policy ceiling plus one, which no
+    /// budget can provision: `affordableContextLength` never answers past the
+    /// ceiling, so one position past it is past the provisioned cache whatever
+    /// this machine's RAM is.
+    func testAPromptPastTheProvisionedCacheIsRefusedAsAClientError() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try engine.getSummary()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: snapshot.appendingPathComponent("tekken.json").path
+        )
+        saveEngineConfiguration()
+        CompletionEngine.shared.configure(
+            summary: segmented, modelConfig: config, tokenizer: tokenizer,
+            shardBuffers: buffers, activeLoadedModelPath: snapshot.path
+        )
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        let ceiling = KVCacheProvisioning.policyMaxRows(config: config)
+        let tooLong = ceiling + 1
+        do {
+            _ = try CompletionEngine.shared.launchTurn(
+                request(promptTokenIds: [UInt32](repeating: 42, count: tooLong))
+            )
+            XCTFail("a \(tooLong)-position prompt cannot fit any provisioned cache")
+        } catch {
+            let launchError = try XCTUnwrap(error as? CompletionLaunchError)
+            guard case .promptTooLong(let text) = launchError else {
+                return XCTFail("expected .promptTooLong, got \(launchError)")
+            }
+            XCTAssertTrue(launchError.isClientError)
+            XCTAssertTrue(text.contains("positions for this prompt"), text)
+            XCTAssertTrue(text.contains("provisioned for"), text)
+            XCTAssertTrue(text.contains("reserved"), text)
+            XCTAssertTrue(text.contains("\(tooLong)"), text)
+            let wire = ServerController.wireLaunchError(error)
+            XCTAssertEqual(wire.status.code, 400)
+            XCTAssertEqual(wire.code, "context_length_exceeded")
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+}
+
+// MARK: - The real turn
+
+extension NemoChonkEngineTests {
+
+    /// A real chat turn through `CompletionEngine.launchTurn` on the published
+    /// checkpoint -- app order, not a test-only pipeline.
+    ///
+    /// OPT-IN: the host forward is scalar Swift and costs ~83 s for 16 tokens,
+    /// so a turn is minutes. Touch `/tmp/dynamoe_nemochonk_turn` to run it.
+    ///
+    /// What it asserts is structural, not wording: the turn starts, the first
+    /// token is `[THINK]` (id 34, the host-forward gate's own argmax on the
+    /// reference prompt), the stream delivers frames and a terminal result, and
+    /// the result's prompt ids are the ones the caller sent.
+    @MainActor
+    func testARealTurnRunsThroughTheEngine() async throws {
+        guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_turn") else {
+            throw XCTSkip("opt-in: touch /tmp/dynamoe_nemochonk_turn (the host forward is minutes)")
+        }
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let indexed = try engine.getSummary()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: snapshot.appendingPathComponent("tekken.json").path
+        )
+        saveEngineConfiguration()
+        CompletionEngine.shared.configure(
+            summary: segmented, modelConfig: config, tokenizer: tokenizer,
+            shardBuffers: buffers, activeLoadedModelPath: snapshot.path
+        )
+        defer {
+            unconfigure()
+            _ = engine
+        }
+
+        // The reference prompt: the 16-token v15 prefix the host-forward gate
+        // ran, whose argmax is 34 = `[THINK]`.
+        let promptIds: [UInt32] = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449,
+                                   1557, 1418, 34037, 23665, 37, 3, 21424, 4]
+        let prompt = try tokenizer.decode(ids: promptIds)
+        let request = CompletionTurnRequest(
+            promptTokenIds: promptIds,
+            formattedPrompt: prompt,
+            sessionId: UUID(),
+            sampling: TurnSampling(
+                temperature: 0, topP: 1, minP: 0, topK: 1,
+                repetitionPenalty: 1, maxTokens: 2
+            ),
+            memory: TurnMemorySettings(
+                executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp32
+            ),
+            agentToolsEnabled: false,
+            thinkingEnabled: true
+        )
+        let started = CFAbsoluteTimeGetCurrent()
+        let launch = try CompletionEngine.shared.launchTurn(request)
+        var frames = 0
+        var finished: TurnResult?
+        for await event in launch.stream {
+            switch event {
+            case .frame: frames += 1
+            case .finished(let result): finished = result
+            case .failedTurn(let failure):
+                XCTFail("the turn failed: \(failure.message)")
+            default: break
+            }
+        }
+        let result = try XCTUnwrap(finished, "the turn produced no result")
+        let seconds = CFAbsoluteTimeGetCurrent() - started
+        print("🔎 [nemochonk turn] \(seconds)s, \(result.tokensGenerated) token(s), "
+            + "first=\(result.generatedTokenIds.first ?? 0), frames=\(frames)")
+        XCTAssertEqual(result.promptTokenIds, promptIds)
+        XCTAssertGreaterThan(result.tokensGenerated, 0)
+        XCTAssertEqual(
+            result.generatedTokenIds.first, 34,
+            "the reference prompt's argmax is 34 = [THINK]"
+        )
+        XCTAssertGreaterThan(frames, 0)
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+}

@@ -1159,6 +1159,24 @@ final class ServerController: ObservableObject {
         return stored > 0 ? stored : Int.max
     }
 
+    /// What `/v1/models` advertises as `max_prompt_tokens` for a loaded
+    /// checkpoint: the smaller of the server's cap and the checkpoint's own
+    /// position ceiling, because BOTH refuse a prompt.
+    ///
+    /// Mistral 5 Nano is why this exists: its bridged config publishes the
+    /// 32,768-position provisioned ceiling as `max_position_embeddings`, while
+    /// the server's default cap is 262,144, so advertising the cap alone
+    /// invited requests the engine's own preflight then refused with
+    /// `context_length_exceeded`. A disabled cap (`Int.max`) still advertises
+    /// nil (no cap), and a nil unknown context advertises the cap as before.
+    nonisolated static func advertisedMaxPromptTokens(
+        promptCap: Int, contextLength: Int?
+    ) -> Int? {
+        guard promptCap != Int.max else { return nil }
+        guard let contextLength, contextLength > 0 else { return promptCap }
+        return min(promptCap, contextLength)
+    }
+
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
     /// canonical think tags instead of reporting it out-of-band as
     /// `reasoning_content`. Most OpenAI-compatible clients ignore that
@@ -1317,15 +1335,18 @@ final class ServerController: ObservableObject {
             // cap" sentinel) is reported as nil so neither is mistaken for the
             // other after a client's JSON float conversion.
             let promptCap = ServerController.resolvedMaxPromptTokens
+            let contextLength = CompletionEngine.shared.promptModelConfig?
+                .effectiveMaxPositionEmbeddings
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
                     OpenAIModelList(data: [
                         OpenAIModelList.entry(
                             for: info,
-                            contextLength: CompletionEngine.shared.promptModelConfig?
-                                .effectiveMaxPositionEmbeddings,
-                            maxPromptTokens: promptCap == Int.max ? nil : promptCap,
+                            contextLength: contextLength,
+                            maxPromptTokens: ServerController.advertisedMaxPromptTokens(
+                                promptCap: promptCap, contextLength: contextLength
+                            ),
                             created: Int(now.timeIntervalSince1970)
                         )
                     ]),
@@ -1372,15 +1393,18 @@ final class ServerController: ObservableObject {
                 throw ServerAPIError.modelNotFound(requested ?? "")
             }
             let promptCap = ServerController.resolvedMaxPromptTokens
+            let contextLength = CompletionEngine.shared.promptModelConfig?
+                .effectiveMaxPositionEmbeddings
             let now = Date()
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
                     OpenAIModelList.entry(
                         for: info,
-                        contextLength: CompletionEngine.shared.promptModelConfig?
-                            .effectiveMaxPositionEmbeddings,
-                        maxPromptTokens: promptCap == Int.max ? nil : promptCap,
+                        contextLength: contextLength,
+                        maxPromptTokens: ServerController.advertisedMaxPromptTokens(
+                            promptCap: promptCap, contextLength: contextLength
+                        ),
                         created: Int(now.timeIntervalSince1970)
                     ),
                     from: request,
@@ -1676,6 +1700,18 @@ final class ServerController: ObservableObject {
         return info
     }
 
+    /// Whether the family declares its tools inside its own template.
+    ///
+    /// Inkling 2's template renders its own declaration message and Mistral 5
+    /// Nano's v15 template renders `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`;
+    /// the generic tagged-form paragraph would teach both a call shape they
+    /// were not post-trained to emit, so it is withheld from their system
+    /// prompt. Every other family keeps it. ONE rule, so a test can drive the
+    /// decision the planner makes rather than only the renderer's output.
+    nonisolated static func declaresToolsInTemplate(_ config: ModelConfig?) -> Bool {
+        config?.isInkling2Model == true || config?.isNemoChonkModel == true
+    }
+
     /// Does this server answer to `modelID`?
     ///
     /// The served id is what `/v1/models` advertises and therefore the only name a
@@ -1690,11 +1726,47 @@ final class ServerController: ObservableObject {
         modelID == info.servedID || modelID == info.displayName
     }
 
+    /// Maps the family-level refusals a request can provoke while its prompt is
+    /// being built onto the protocol-correct 400. They are not
+    /// `HTTPResponseError`s, so left unwrapped the router answers 500 with
+    /// the generic localized description.
+    nonisolated static func mappingPlanningError(_ error: Error) -> Error {
+        if let promptError = error as? NemoChonkPromptError {
+            // The client-facing message may echo the schema text back to the
+            // client so it can debug its own wire usage, but the request log
+            // must not persist it when body capture is off.
+            let logSafe: String
+            switch promptError {
+            case .emptyToolName:
+                logSafe = "Invalid tool declaration: a NemoChonk tool call must name a tool"
+            case .invalidArgumentsJSON:
+                logSafe = "Invalid tool declaration: NemoChonk tool arguments are not valid JSON"
+            case .markerInToolName:
+                logSafe = "Invalid tool declaration: a NemoChonk tool name spells a prompt marker"
+            }
+            return ServerAPIError.badRequest(
+                "Invalid tool declaration: \(promptError)", logSafeMessage: logSafe
+            )
+        }
+        if let visionError = error as? NemoChonkVisionError {
+            return ServerAPIError.badRequest(
+                "The attached image could not be placed in the prompt: \(visionError)"
+            )
+        }
+        if let bindingError = error as? NemoChonkVisionBindingError {
+            return ServerAPIError.badRequest(
+                "The attached image could not be placed in the prompt: \(bindingError)"
+            )
+        }
+        return error
+    }
+
     /// Maps synchronous launch failures onto the protocol-correct error:
     /// request-shape problems (prompt too long for this machine's KV budget)
     /// are 4xx, engine state problems are 503.
     nonisolated static func wireLaunchError(_ error: Error) -> ServerAPIError {
         if let apiError = error as? ServerAPIError { return apiError }
+        if let mapped = mappingPlanningError(error) as? ServerAPIError { return mapped }
         if let launchError = error as? CompletionLaunchError {
             let message = launchError.errorDescription ?? error.localizedDescription
             // A KV-capacity rejection is a context-length error, not a generic
@@ -1741,6 +1813,10 @@ final class ServerController: ObservableObject {
         /// renders (Inkling 2's `tool_declare` message). Empty for every other
         /// family, whose declaration travels in the system prompt instead.
         var inklingTools: [Inkling2ToolDeclaration] = []
+        /// The same client tools in the shape Mistral 5 Nano's v15 template
+        /// renders (`[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`). Empty for every
+        /// other family.
+        var nemoChonkTools: [NemoChonkToolDeclaration] = []
         var maskSchemas: [GrammarToolSchema]
         var sessionId: UUID
         /// Images attached to specific turns, keyed by that turn's index in
@@ -1807,7 +1883,13 @@ final class ServerController: ObservableObject {
         ) else {
             throw noVisionTower(info)
         }
-        return try attachImageMarkers(turns: inputs.conversation, images: inputs.images, marker: marker)
+        // Mistral 5 Nano's span is followed directly by the text (the
+        // reference's worked example: `[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]
+        // Describe this.`); DeepSeek V4.1's marker carries its own newline.
+        let suffix = CompletionEngine.shared.promptModelConfig?.isNemoChonkModel == true ? "" : "\n"
+        return try attachImageMarkers(
+            turns: inputs.conversation, images: inputs.images, marker: marker, suffix: suffix
+        )
     }
 
     /// The bytes an image part carries, or the refusal that names why it has none.
@@ -1933,7 +2015,8 @@ final class ServerController: ObservableObject {
     nonisolated static func attachImageMarkers(
         turns: [ChatPromptFormatter.ConversationTurn],
         images: [Int: [ServerImagePart]],
-        marker: String
+        marker: String,
+        suffix: String = "\n"
     ) throws -> ResolvedTurnImages {
         var turns = turns
         var decoded: [TurnImage] = []
@@ -1956,7 +2039,7 @@ final class ServerController: ObservableObject {
                         "An attached image could not be decoded: \(error.localizedDescription)"
                     )
                 }
-                markerTexts.append(marker + "\n")
+                markerTexts.append(marker + suffix)
                 decoded.append(
                     TurnImage(
                         rgb: pixels.rgb,
@@ -2051,11 +2134,12 @@ final class ServerController: ObservableObject {
         // the generic tagged-form paragraph is withheld there: it teaches a call
         // shape this model was not post-trained to emit. Every other family
         // keeps it in the system prompt, where it has always lived.
-        let declaresToolsInTemplate = engine.promptModelConfig?.isInkling2Model == true
+        let declaresToolsInTemplate = Self.declaresToolsInTemplate(engine.promptModelConfig)
         if inputs.hasTools, !declaresToolsInTemplate, let declaration = inputs.toolDeclaration {
             cleanSystem = cleanSystem.isEmpty ? declaration : cleanSystem + "\n\n" + declaration
         }
-        let inklingTools = declaresToolsInTemplate ? inputs.inklingTools : []
+        let inklingTools = engine.promptModelConfig?.isInkling2Model == true ? inputs.inklingTools : []
+        let nemoChonkTools = engine.promptModelConfig?.isNemoChonkModel == true ? inputs.nemoChonkTools : []
 
         let thinkingEnabled = info.supportsThinking && inputs.thinkingRequested
         let thinkingEffort = Self.resolvedThinkingEffort(
@@ -2070,14 +2154,43 @@ final class ServerController: ObservableObject {
         // and for a template-declared family it also carries the tool
         // declarations and the effort line, which the template renders as
         // messages of their own rather than inside `cleanSystem`.
-        let memorySystem = try ChatPromptFormatter.renderedSystemBody(
-            cleanSystem: cleanSystem,
-            thinkingEnabled: thinkingEnabled,
-            thinkingEffort: thinkingEffort,
-            modelConfig: engine.promptModelConfig,
-            promptDialect: engine.promptDialect,
-            inklingTools: inklingTools
+        // The operator's effort override is read ONCE here and handed to every
+        // render below: the digest that validates a recorded turn and the
+        // prompt the turn is actually run against must be built from the same
+        // value, or a level change would leave a generation trusted under a
+        // prompt it was never produced with.
+        //
+        // The API has no per-conversation menu, so the override is its only
+        // route to the family's own words; it is held to the checkpoint's
+        // published ladder, so a stale word cannot reach the prompt.
+        //
+        // A client's EXPLICIT `reasoning_effort` wins over the override: the
+        // override is a default for a conversation that has not chosen, and a
+        // request that names a level has chosen. The protocol's vocabulary is
+        // the two levels, so a client can only name low/high; `max` remains the
+        // override's route.
+        let nemoChonkLadder = ModelConfig.nemoChonkEffortLadder(modelPath: info.path) ?? []
+        let clientSelection: NemoChonkEffort? = inputs.thinkingEffort.map {
+            $0 == .low ? .low : .high
+        }
+        let nemoChonkEffortLevel = NemoChonkEffort.chosen(
+            selection: clientSelection, ladder: nemoChonkLadder
         )
+        let memorySystem: String
+        do {
+            memorySystem = try ChatPromptFormatter.renderedSystemBody(
+                cleanSystem: cleanSystem,
+                thinkingEnabled: thinkingEnabled,
+                thinkingEffort: thinkingEffort,
+                modelConfig: engine.promptModelConfig,
+                promptDialect: engine.promptDialect,
+                inklingTools: inklingTools,
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortLevel: nemoChonkEffortLevel
+            )
+        } catch {
+            throw mappingPlanningError(error)
+        }
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
         // prompt it was rendered against, plus every turn's pictures. Computed
@@ -2116,30 +2229,38 @@ final class ServerController: ObservableObject {
         // path takes a string, so a turn carrying Inkling 2's typed content
         // blocks -- or a leftover picture sentinel -- has to go through the
         // conversation renderer, which is the only one that places them.
-        if conversation.count == 1, conversation[0].role == .user,
-           conversation[0].imageGrids.isEmpty,
-           !conversation[0].text.contains(ServerImageParts.imagePlaceholder) {
-            formattedPrompt = ChatPromptFormatter.formatPrompt(
-                prompt: conversation[0].text,
-                cleanSystem: cleanSystem,
-                thinkingEnabled: thinkingEnabled,
-                modelSupportsThinking: info.supportsThinking,
-                modelConfig: engine.promptModelConfig,
-                thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect,
-                inklingTools: inklingTools
-            )
-        } else {
-            formattedPrompt = ChatPromptFormatter.formatConversation(
-                turns: conversation,
-                cleanSystem: cleanSystem,
-                thinkingEnabled: thinkingEnabled,
-                modelSupportsThinking: info.supportsThinking,
-                modelConfig: engine.promptModelConfig,
-                thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect,
-                inklingTools: inklingTools
-            )
+        do {
+            if conversation.count == 1, conversation[0].role == .user,
+               conversation[0].imageGrids.isEmpty,
+               !conversation[0].text.contains(ServerImageParts.imagePlaceholder) {
+                formattedPrompt = ChatPromptFormatter.formatPrompt(
+                    prompt: conversation[0].text,
+                    cleanSystem: cleanSystem,
+                    thinkingEnabled: thinkingEnabled,
+                    modelSupportsThinking: info.supportsThinking,
+                    modelConfig: engine.promptModelConfig,
+                    thinkingEffort: thinkingEffort,
+                    promptDialect: engine.promptDialect,
+                    inklingTools: inklingTools,
+                    nemoChonkTools: nemoChonkTools,
+                    nemoChonkEffortLevel: nemoChonkEffortLevel
+                )
+            } else {
+                formattedPrompt = ChatPromptFormatter.formatConversation(
+                    turns: conversation,
+                    cleanSystem: cleanSystem,
+                    thinkingEnabled: thinkingEnabled,
+                    modelSupportsThinking: info.supportsThinking,
+                    modelConfig: engine.promptModelConfig,
+                    thinkingEffort: thinkingEffort,
+                    promptDialect: engine.promptDialect,
+                    inklingTools: inklingTools,
+                    nemoChonkTools: nemoChonkTools,
+                    nemoChonkEffortLevel: nemoChonkEffortLevel
+                )
+            }
+        } catch {
+            throw mappingPlanningError(error)
         }
 
         let promptTokenIds: [UInt32]
@@ -2164,7 +2285,36 @@ final class ServerController: ObservableObject {
         // marker is a 400 here instead of an engine error later.
         var promptTokenCount = promptTokenIds.count
         if !vision.images.isEmpty {
-            if engine.promptModelConfig?.isInkling2Model == true {
+            if engine.promptModelConfig?.isNemoChonkModel == true {
+                // One `[IMG]` per picture expands to `ht * (wt + 1)` tokens, and
+                // the grids are the pictures' own.
+                guard let path = info.path.map({ URL(fileURLWithPath: $0).appendingPathComponent("params.json") }),
+                      let config = try? NemoChonkConfig.decode(contentsOf: path),
+                      let visionSpec = config.vision else {
+                    throw noVisionTower(info)
+                }
+                let grids: [NemoChonkVisionGrid]
+                do {
+                    grids = try vision.images.map { image in
+                        try NemoChonkVisionPixels.grid(width: image.width, height: image.height)
+                    }
+                } catch {
+                    throw mappingPlanningError(error)
+                }
+                do {
+                    promptTokenCount = try NemoChonkVisionBinder.pricedPromptTokens(
+                        promptTokenIds: promptTokenIds, grids: grids,
+                        imageTokenID: visionSpec.imageTokenID
+                    )
+                } catch {
+                    // `NemoChonkVisionError` and `NemoChonkVisionBindingError`
+                    // are `CustomStringConvertible`, not `LocalizedError`, so
+                    // `localizedDescription` gave clients the generic NSError
+                    // text. `mappingPlanningError` renders the error's own
+                    // description.
+                    throw mappingPlanningError(error)
+                }
+            } else if engine.promptModelConfig?.isInkling2Model == true {
                 // One placeholder per picture expands to one marker per 40-pixel
                 // cell, and the grids on the turns are in the order the renderer
                 // wrote them.
@@ -2354,6 +2504,7 @@ final class ServerController: ObservableObject {
             hasTools: hasTools,
             toolDeclaration: hasTools ? OpenAIAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
             inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
+            nemoChonkTools: hasTools ? (apiRequest.tools ?? []).map { NemoChonkToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).filter { ($0.type ?? "function") == "function" }.map {
                 GrammarToolSchema(name: $0.function.name, schemaJSON: $0.function.parametersData)
             } : [],
@@ -2456,6 +2607,7 @@ final class ServerController: ObservableObject {
             hasTools: hasTools,
             toolDeclaration: hasTools ? AnthropicAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
             inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
+            nemoChonkTools: hasTools ? (apiRequest.tools ?? []).map { NemoChonkToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).map {
                 GrammarToolSchema(name: $0.name, schemaJSON: $0.inputSchemaData)
             } : [],

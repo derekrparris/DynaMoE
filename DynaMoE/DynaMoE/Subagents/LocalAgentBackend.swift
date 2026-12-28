@@ -324,6 +324,16 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         // one is only the backend's default. Ignoring it made a run that asked
         // for thinking off think anyway, and pay for it.
         let thinking = request.thinking && thinkingEnabled && info.supportsThinking
+        // Mistral 5 Nano's effort word: a subagent has no per-conversation menu,
+        // so the operator's `dynamoe_nemochonk_effort` override (held to the
+        // checkpoint's own ladder) is the only source -- the same choice the
+        // server makes for a client that named no `reasoning_effort`.
+        let nemoChonkEffortLevel: NemoChonkEffort? = config.isNemoChonkModel
+            ? NemoChonkEffort.chosen(
+                selection: nil,
+                ladder: ModelConfig.nemoChonkEffortLadder(modelPath: info.path) ?? []
+            )
+            : nil
         let prompt = renderPrompt(
             systemPrompt: request.systemPrompt,
             messages: request.messages,
@@ -336,7 +346,15 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             // the system prompt, which `workerSystemPrompt` already built).
             inklingTools: config.isInkling2Model
                 ? request.tools.map { Inkling2ToolDeclaration($0) }
-                : []
+                : [],
+            // Mistral 5 Nano is the other family whose template declares its
+            // tools: without this the run rendered NO `[AVAILABLE_TOOLS]` block
+            // (the main chat and the server both pass one), so a subagent ran a
+            // prompt shape the checkpoint was never trained on.
+            nemoChonkTools: config.isNemoChonkModel
+                ? request.tools.map { NemoChonkToolDeclaration($0) }
+                : [],
+            nemoChonkEffortLevel: nemoChonkEffortLevel
         )
         let promptTokenIds: [UInt32]
         do {
@@ -621,15 +639,21 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         modelSupportsThinking: Bool,
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         let isInkling2 = modelConfig?.isInkling2Model == true
-        let turns = conversationTurns(from: messages, isInkling2: isInkling2)
+        let isNemoChonk = modelConfig?.isNemoChonkModel == true
+        let turns = conversationTurns(
+            from: messages, isInkling2: isInkling2, isNemoChonk: isNemoChonk
+        )
         // The family DECLARES its tools in the template (`tool_declare`), so a
         // run without them is a prompt the checkpoint was not trained on. The
         // declaration is per-run rather than global: a subagent's tool set is
         // its own.
-        let tools = isInkling2 ? inklingTools : []
+        let inkling = isInkling2 ? inklingTools : []
+        let nemoChonk = isNemoChonk ? nemoChonkTools : []
         guard let first = turns.first, turns.count == 1, first.role == .user else {
             return ChatPromptFormatter.formatConversation(
                 turns: turns,
@@ -638,7 +662,9 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                 modelSupportsThinking: modelSupportsThinking,
                 modelConfig: modelConfig,
                 promptDialect: promptDialect,
-                inklingTools: tools
+                inklingTools: inkling,
+                nemoChonkTools: nemoChonk,
+                nemoChonkEffortLevel: nemoChonkEffortLevel
             )
         }
         return ChatPromptFormatter.formatPrompt(
@@ -648,7 +674,9 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             modelSupportsThinking: modelSupportsThinking,
             modelConfig: modelConfig,
             promptDialect: promptDialect,
-            inklingTools: tools
+            inklingTools: inkling,
+            nemoChonkTools: nemoChonk,
+            nemoChonkEffortLevel: nemoChonkEffortLevel
         )
     }
 
@@ -669,13 +697,14 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
     /// "Function result (…)" line.
     @MainActor
     static func conversationTurns(
-        from messages: [AgentBackendMessage], isInkling2: Bool = false
+        from messages: [AgentBackendMessage], isInkling2: Bool = false,
+        isNemoChonk: Bool = false
     ) -> [ChatPromptFormatter.ConversationTurn] {
         messages.map { message in
             switch message {
             case .user(let text):
                 return ChatPromptFormatter.ConversationTurn(role: .user, text: text)
-            case .assistant(let text, let thinking, let calls):
+            case .assistant(let text, let thinking, let calls, let rawText):
                 let reasoning = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
                 if isInkling2 {
                     // `text` is the turn's visible prose with its call markup
@@ -701,6 +730,45 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                     ))) ?? text
                     return ChatPromptFormatter.ConversationTurn(role: .assistant, text: body)
                 }
+                if isNemoChonk {
+                    // The RAW generation replays byte-for-byte when the backend
+                    // kept it: a turn rebuilt from the trimmed display parts
+                    // loses a leading newline and an empty `[THINK][/THINK]`,
+                    // and the pinned prefix stops at that turn.
+                    if let rawText, !rawText.isEmpty {
+                        return ChatPromptFormatter.ConversationTurn(
+                            role: .assistant, text: rawText, verbatimAssistantRendering: true
+                        )
+                    }
+                    // Mistral 5 Nano's v15 template writes a completed assistant
+                    // turn as `[THINK]...[/THINK]` + text + `[TOOL_CALLS]name[ARGS]{json}`
+                    // + `</s>`, and the history rebuild (`ChatPromptFormatter`'s
+                    // NemoChonk branch) reduces that shape back to its parts. So
+                    // the turn is rendered HERE in the family's own shape: the
+                    // generic `Function calls made:` JSON echo is not a prompt
+                    // this checkpoint was trained on, and a turn carrying it
+                    // would also lose the pinned prefix on the next step.
+                    let rendered = (try? NemoChonkPrompt().render(turn: .assistant(
+                        reasoning: reasoning.isEmpty ? nil : reasoning,
+                        content: text.isEmpty ? nil : text,
+                        calls: calls.map {
+                            NemoChonkToolCall(
+                                name: $0.name,
+                                argumentsJSON: $0.rawArguments.isEmpty
+                                    ? Self.argumentsJSON($0.arguments) : $0.rawArguments
+                            )
+                        }
+                    ))) ?? text
+                    // The turn is rendered HERE in the family's own shape, and
+                    // flagged as verbatim so `ChatPromptFormatter`'s NemoChonk
+                    // branch does NOT split and re-render it a second time:
+                    // that second pass could reorder a `[THINK]` written as
+                    // prose inside the answer, and it appended a second turn
+                    // closer when the rendering ended with one.
+                    return ChatPromptFormatter.ConversationTurn(
+                        role: .assistant, text: rendered, verbatimAssistantRendering: true
+                    )
+                }
                 var lines: [String] = []
                 if !reasoning.isEmpty {
                     lines.append(reasoning + TurnTextSplitter.canonicalReasoningCloseTag)
@@ -714,12 +782,14 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             case .toolResult(_, let name, let content, _):
                 // Already the rendered, sanitized payload: the run loop builds it
                 // with `AgentHarness.renderToolResultForModel`. Inkling 2's tool
-                // message is that payload and nothing else, so the generic
-                // "Function result (…)" line would be extra text the family's
-                // template never writes.
+                // message is that payload and nothing else, and Mistral 5 Nano's
+                // is `[TOOL_RESULTS]payload[/TOOL_RESULTS]` with no name, so the
+                // generic "Function result (…)" line would be extra text the
+                // family's template never writes.
                 return ChatPromptFormatter.ConversationTurn(
                     role: .user,
-                    text: isInkling2 ? content : "Function result (\(name)):\n\(content)",
+                    text: (isInkling2 || isNemoChonk)
+                        ? content : "Function result (\(name)):\n\(content)",
                     kind: .toolResult(name: name)
                 )
             }
@@ -871,6 +941,7 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             isGemma4Model: config?.isGemma4Model == true,
             isDeepSeekV41Model: config?.isDeepSeekV41Model == true,
             isInkling2Model: config?.isInkling2Model == true,
+            isNemoChonkModel: config?.isNemoChonkModel == true,
             budget: budget
         )
     }

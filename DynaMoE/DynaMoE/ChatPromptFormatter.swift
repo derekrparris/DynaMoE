@@ -28,7 +28,9 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         let thinkSuffix: String
         if thinkingEnabled {
@@ -41,7 +43,28 @@ public enum ChatPromptFormatter {
 
         let isLing = (modelConfig?.isLingModel == true)
         let formattedPrompt: String
-        if modelConfig?.isInkling2Model == true {
+        if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template. The prompt opens with BOS and
+            // always carries the [MODEL_SETTINGS] block; there is no assistant
+            // prefix, so generation begins after the last [/INST].
+            if isAlreadyNemoChonkTemplated(prompt) {
+                formattedPrompt = prompt
+            } else {
+                let turns: [NemoChonkTurn] = [
+                    cleanSystem.isEmpty ? nil : .system(cleanSystem),
+                    .user(prompt),
+                ].compactMap { $0 }
+                formattedPrompt = Self.nemoChonkRendered(
+                    turns: turns,
+                    effort: NemoChonkEffort.from(
+                        thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                        level: nemoChonkEffortLevel
+                    ),
+                    tools: nemoChonkTools,
+                    lastResort: [cleanSystem, prompt].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                )
+            }
+        } else if modelConfig?.isInkling2Model == true {
             // Inkling 2: role markers plus typed content blocks, and an effort
             // line as its own system message. The template has no assistant
             // prefix -- generation begins after the last message's end marker --
@@ -256,7 +279,9 @@ public enum ChatPromptFormatter {
         thinkingEffort: ThinkingEffort?,
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
@@ -283,6 +308,23 @@ public enum ChatPromptFormatter {
             )
             return header
         }
+        if modelConfig?.isNemoChonkModel == true {
+            // The v15 template renders the tool declarations and the effort
+            // line as their own blocks (before the settings block), so the
+            // digest that decides whether a recorded turn is still valid has to
+            // cover them: changing the tools or the effort changes the prompt.
+            var header = cleanSystem
+            if !nemoChonkTools.isEmpty {
+                header += try NemoChonkPrompt().toolDeclarationBlock(nemoChonkTools)
+            }
+            header += NemoChonkPrompt().settingsBlock(
+                NemoChonkEffort.from(
+                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                    level: nemoChonkEffortLevel
+                )
+            )
+            return header
+        }
         return cleanSystem
     }
 
@@ -302,8 +344,79 @@ public enum ChatPromptFormatter {
     /// faithful echo of a tool-call turn only ever arrives in this form (never
     /// as the raw tagged markup the model emitted), so the server's turn memory
     /// has to recognize it to reproduce the pinned generation.
-    public static let openAIToolCallEchoPrefix = "Function calls made:"
-    public static let anthropicToolCallEchoPrefix = "Tool calls made:"
+    /// The tool calls an adapter's echoed assistant turn describes, together
+    /// with the reasoning/content that precedes the echo, or nil when the turn
+    /// is not that echo.
+    ///
+    /// Both adapters render a client's `tool_calls` as
+    /// `<prefix>\n<one JSON object per line>` where the prefix is
+    /// `openAIToolCallEchoPrefix` or `anthropicToolCallEchoPrefix` and each line
+    /// is `{"arguments": "...", "id": "...", "name": "..."}`. The family's own
+    /// rendering is `[TOOL_CALLS]name[ARGS]{json}`, so the echo is reduced back
+    /// to the calls it names.
+    ///
+    /// The echo is the TRAILING block of the adapter's rendered assistant turn:
+    /// a turn that also carried reasoning or content is joined as
+    /// `reasoning + close tag`, `content`, then the prefix -- separated by
+    /// `\n\n` -- so the prefix is found at the start of a line, not only at
+    /// index 0. `leading` is everything before it, for the formatter to split
+    /// back into reasoning and content. (Requiring index 0 lost the calls for
+    /// every echoed turn that had reasoning or text, which is the normal
+    /// API-client flow.)
+    ///
+    /// A line that is not a JSON object with a `name` is skipped rather than
+    /// failing the whole turn: an echo is a client's own text, and a malformed
+    /// line must not turn a replayable conversation into a refusal.
+    nonisolated static func nemoChonkEchoedToolCalls(
+        _ text: String
+    ) -> (calls: [NemoChonkToolCall], leading: String)? {
+        let prefixes = [openAIToolCallEchoPrefix, anthropicToolCallEchoPrefix]
+        var found: (prefix: String, range: Range<String.Index>)?
+        for prefix in prefixes {
+            var search = text.startIndex
+            while let range = text.range(of: prefix, range: search..<text.endIndex) {
+                // The prefix must start its own line (possibly indented): the
+                // echo is a trailing block, and a mention inside a sentence is
+                // not the envelope.
+                let lineStart = text[text.startIndex..<range.lowerBound].lastIndex(of: "\n")
+                    .map { text.index(after: $0) } ?? text.startIndex
+                let indentation = text[lineStart..<range.lowerBound]
+                let atLineStart = indentation.allSatisfy { $0.isWhitespace }
+                if atLineStart { found = (prefix, range) }
+                search = range.upperBound
+            }
+        }
+        guard let found else { return nil }
+        let leading = String(text[text.startIndex..<found.range.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = text[found.range.upperBound...]
+        var calls: [NemoChonkToolCall] = []
+        for line in body.split(separator: "\n") {
+            let candidate = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty,
+                  let data = candidate.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = object["name"] as? String, !name.isEmpty else { continue }
+            let arguments: String
+            if let raw = object["arguments"] as? String {
+                arguments = raw.isEmpty ? "{}" : raw
+            } else if let value = object["arguments"],
+                      value is [String: Any] || value is [Any] {
+                // The template's own spelling (`", "` / `": "`, sorted keys),
+                // not `JSONSerialization`'s compact one: an object echo has to
+                // rebuild byte-identical to the `[TOOL_CALLS]...` the model
+                // wrote, or the pinned prefix is lost at this turn.
+                arguments = NemoChonkPrompt.pythonJSON(MCPJSONValue(any: value))
+            } else {
+                arguments = "{}"
+            }
+            calls.append(NemoChonkToolCall(name: name, argumentsJSON: arguments))
+        }
+        return calls.isEmpty ? nil : (calls, leading)
+    }
+
+    nonisolated public static let openAIToolCallEchoPrefix = "Function calls made:"
+    nonisolated public static let anthropicToolCallEchoPrefix = "Tool calls made:"
 
     /// The reasoning suffix a family's assistant prefix carries when its
     /// reasoning block is open, and when it is empty (opened and immediately
@@ -323,6 +436,33 @@ public enum ChatPromptFormatter {
         case .low: return Inkling2Effort.value(for: "low") ?? 0.2
         case .high: return Inkling2Effort.value(for: "high") ?? 0.9
         }
+    }
+
+    /// Renders a NemoChonk turn sequence, and says so when it cannot.
+    ///
+    /// `NemoChonkPrompt.render` refuses rather than papering over: an empty
+    /// tool name is the one refusal. The prompt still has to exist for the turn
+    /// to report anything, so a refusal is logged BY NAME and the caller's own
+    /// text is used as the last resort.
+    nonisolated static func nemoChonkRendered(
+        turns: [NemoChonkTurn],
+        effort: NemoChonkEffort,
+        tools: [NemoChonkToolDeclaration],
+        lastResort: String
+    ) -> String {
+        do {
+            return try NemoChonkPrompt().render(turns: turns, effort: effort, tools: tools)
+        } catch {
+            DiagLog.error("prompt", "NemoChonk prompt render failed: \(String(describing: error))")
+        }
+        if let retried = try? NemoChonkPrompt().render(turns: turns, effort: effort, tools: []) {
+            return retried
+        }
+        DiagLog.error(
+            "prompt",
+            "NemoChonk prompt render failed again without tools; using the caller's text"
+        )
+        return lastResort
     }
 
     /// Renders an Inkling 2 turn sequence, and says so when it cannot.
@@ -510,19 +650,27 @@ public enum ChatPromptFormatter {
         /// Inkling 2 does not read this: its pictures are `imageGrids`, which
         /// the template renders as typed content blocks.
         public var imageCount: Int
+        /// True when `text` is an assistant turn's RAW generation, to be
+        /// replayed byte-for-byte (the family's renderer appends its own turn
+        /// closer) instead of being re-split and re-rendered from display
+        /// parts. Mistral 5 Nano uses this so a rebuilt history reproduces
+        /// the recorded prompt+generation and the prefix pin extends.
+        public var verbatimAssistantRendering: Bool
 
         public init(
             role: Role,
             text: String,
             kind: Kind = .text,
             imageGrids: [Inkling2ImageGrid] = [],
-            imageCount: Int = 0
+            imageCount: Int = 0,
+            verbatimAssistantRendering: Bool = false
         ) {
             self.role = role
             self.text = text
             self.kind = kind
             self.imageGrids = imageGrids
             self.imageCount = imageCount
+            self.verbatimAssistantRendering = verbatimAssistantRendering
         }
     }
 
@@ -548,9 +696,132 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         guard !turns.isEmpty else { return "" }
+
+        if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template. A completed assistant turn is
+            // rendered from its own content: `[THINK]...[/THINK]` for its
+            // reasoning, then its text, then any `[TOOL_CALLS]` blocks, then
+            // `</s>`. A tool result is `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+            var rendered: [NemoChonkTurn] = []
+            if !cleanSystem.isEmpty { rendered.append(.system(cleanSystem)) }
+            for turn in turns {
+                if case .toolResult(let name) = turn.kind {
+                    // The payload crosses the same sanitizer the live loop
+                    // applies, so a rebuild is byte-identical to the prompt the
+                    // pin recorded. A result that carries pictures passes the
+                    // COUNT rather than pre-rendered placeholders: the renderer
+                    // writes them after escaping the payload, so the live
+                    // continuation's structural `[IMG]` markers survive.
+                    rendered.append(.toolResult(
+                        AgentHarness.sanitizeToolPayload(turn.text, toolName: name),
+                        imageCount: turn.imageCount
+                    ))
+                    continue
+                }
+                guard turn.role == .assistant else {
+                    rendered.append(.user(turn.text))
+                    continue
+                }
+                if turn.verbatimAssistantRendering {
+                    // The exact bytes the model generated, replayed as-is: the
+                    // renderer adds the turn closer. Splitting and re-rendering
+                    // from display parts would trim a leading newline and drop
+                    // an empty `[THINK][/THINK]`, breaking the pin.
+                    rendered.append(.assistantRaw(turn.text))
+                    continue
+                }
+                let text = turn.text
+                if let echoed = Self.nemoChonkEchoedToolCalls(text) {
+                    // A client's ECHO of an earlier tool-call turn: both
+                    // adapters fold a client's `tool_calls` back in as
+                    // `Function calls made:\n{...}` / `Tool calls made:\n{...}`
+                    // (one JSON object per line, `name` + `arguments`). This
+                    // family's own rendering is
+                    // `[TOOL_CALLS]name[ARGS]{json}`; without this branch the
+                    // echo rendered as literal text, so from the third tool
+                    // step onward (or any turn after a tool round) the prompt
+                    // diverged at that turn, the pin was lost from there, and
+                    // non-v15 syntax was fed to the model. `substitutingRecordedTurn`
+                    // only replaces the LAST assistant turn, so the earlier
+                    // ones have to be recognised here.
+                    //
+                    // Checked BEFORE `NemoChonkReply.split`: an echoed
+                    // `arguments` JSON can spell `[TOOL_CALLS]` inside a
+                    // string, and the splitter would recognize the text and
+                    // turn that nested marker into a live call. Reasoning and
+                    // content the adapter folded ahead of the echo are split
+                    // the same way the non-echo branches below split them.
+                    var reasoning: String?
+                    var content: String?
+                    if !echoed.leading.isEmpty {
+                        if TurnTextSplitter.containsReasoningClose(echoed.leading) {
+                            let split = TurnTextSplitter.splitThinkingAndResponse(
+                                raw: echoed.leading, promptRequestsThinking: true
+                            )
+                            reasoning = split.think.isEmpty ? nil : split.think
+                            content = split.resp.isEmpty ? nil : split.resp
+                        } else {
+                            content = echoed.leading
+                        }
+                    }
+                    rendered.append(.assistant(
+                        reasoning: reasoning, content: content, calls: echoed.calls
+                    ))
+                } else {
+                    let parts = NemoChonkReply.split(text)
+                    if parts.recognized {
+                        // Already a rendering of this family's assistant turn.
+                        var calls: [NemoChonkToolCall] = []
+                        for block in NemoChonkReply.canonicalCalls(in: parts.content) {
+                            calls.append(block)
+                        }
+                        let content = NemoChonkReply.removingCanonicalBlocks(parts.content)
+                        rendered.append(.assistant(
+                            reasoning: parts.reasoning.isEmpty ? nil : parts.reasoning,
+                            content: content.isEmpty ? nil : content,
+                            calls: calls
+                        ))
+                    } else if TurnTextSplitter.containsReasoningClose(text) {
+                        // A client's ECHO of the turn: both adapters fold echoed
+                        // reasoning back in as `reasoning + close tag + "\n\n" +
+                        // answer` (and the inline-reasoning mode emits the same
+                        // shape). This family writes `[THINK]...[/THINK]`, so
+                        // without this branch the echo renders as plain content:
+                        // the prompt diverges at the FIRST assistant turn, and
+                        // because `ServerTurnMemory` keeps only the LATEST record,
+                        // a three-turn conversation loses its prefix there and
+                        // `cached_tokens` is nil on turn three. Splitting the echo
+                        // back into its parts makes the renderer reproduce the
+                        // pinned bytes.
+                        let split = TurnTextSplitter.splitThinkingAndResponse(
+                            raw: text, promptRequestsThinking: true
+                        )
+                        rendered.append(.assistant(
+                            reasoning: split.think.isEmpty ? nil : split.think,
+                            content: split.resp.isEmpty ? nil : split.resp
+                        ))
+                    } else {
+                        rendered.append(.assistant(reasoning: nil, content: text))
+                    }
+                }
+            }
+            return Self.nemoChonkRendered(
+                turns: rendered,
+                effort: NemoChonkEffort.from(
+                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                    level: nemoChonkEffortLevel
+                ),
+                tools: nemoChonkTools,
+                lastResort: ([cleanSystem] + turns.map(\.text))
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+            )
+        }
 
         if modelConfig?.isInkling2Model == true {
             // The checkpoint's template renders roles and typed blocks and has
@@ -829,6 +1100,49 @@ public enum ChatPromptFormatter {
             .contains { trimmed.hasPrefix($0) }
     }
 
+    /// Whether a prompt is already a rendering of Mistral 5 Nano's v15
+    /// template.
+    ///
+    /// Every `NemoChonkPrompt.render` begins with `<s>` (`beginOfText`), so this
+    /// is a PREFIX test on that marker -- the same shape
+    /// `isAlreadyInklingTemplated` and `isAlreadyDeepSeekTemplated` were
+    /// hardened to. It used to be `prompt.contains("[INST]")`, which made any
+    /// user text that QUOTES a turn marker (a pasted transcript, a question
+    /// about the template, or the marker-injection case `PromptMarkers` exists
+    /// for) look like a rendered prompt and get injected verbatim -- dropping
+    /// `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]` and `[MODEL_SETTINGS]`.
+    ///
+    /// `<s>` alone is not evidence either: it is also the HTML strikethrough
+    /// tag, so a plain user prompt that starts with `<s>` used to bypass
+    /// `NemoChonkPrompt.render` the same way. Every rendering writes one of
+    /// three blocks immediately after the BOS -- `[SYSTEM_PROMPT]` when there
+    /// is a system turn, else `[AVAILABLE_TOOLS]` when there are tools, else
+    /// `[MODEL_SETTINGS]` -- so the probe requires one of those as a PREFIX of
+    /// the remainder, and the block must be COMPLETE (its closing marker
+    /// present). A `contains` here is not enough: a user prompt that starts
+    /// with `<s>` and later QUOTES `[INST]` (a pasted transcript) would still
+    /// be taken for a rendered prompt, and a message that merely starts with
+    /// the opening marker text (`<s>[MODEL_SETTINGS]`) must still be escaped
+    /// and framed rather than pass through verbatim.
+    static func isAlreadyNemoChonkTemplated(
+        _ prompt: String,
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> Bool {
+        let trimmed = prompt.drop { $0.isWhitespace }
+        guard trimmed.hasPrefix(markers.beginOfText) else { return false }
+        let rest = trimmed.dropFirst(markers.beginOfText.count)
+        for (open, close) in [
+            (markers.beginSystem, markers.endSystem),
+            (markers.beginTools, markers.endTools),
+            (markers.beginModelSettings, markers.endModelSettings),
+        ] where !open.isEmpty && !close.isEmpty {
+            guard rest.hasPrefix(open) else { continue }
+            let body = rest.dropFirst(open.count)
+            return body.range(of: close) != nil
+        }
+        return false
+    }
+
     /// Whether a prompt is already a rendering of this family's template.
     ///
     /// Every rendering begins with a ROLE marker: the tool declarations and the
@@ -876,6 +1190,12 @@ public enum ChatPromptFormatter {
         // family whose closer is misspelled leaves the marker in the text.
         if modelConfig?.isInkling2Model == true {
             return Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        }
+        // Mistral 5 Nano's v15 template closes a completed assistant turn with
+        // `</s>` (EOS id 2), with no space before it. `[im_end]` is not one of
+        // this checkpoint's added tokens at all.
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkPromptMarkers.familyDefault.endOfText
         }
         if modelConfig?.isDeepSeekV41Model == true { return promptDialect.markers.endOfSentence }
         if modelConfig?.isLingModel == true { return lingRoleEnd }
@@ -997,6 +1317,14 @@ public enum ChatPromptFormatter {
             // last message's end marker, so this system turn IS the whole suffix.
             let markers = Inkling2PromptMarkers.familyDefault
             return markers.system + markers.contentText + text + markers.endMessage
+        }
+        if modelConfig?.isNemoChonkModel == true {
+            // The v15 template has one turn frame -- `[INST]...[/INST]` -- and
+            // NO assistant prefix: generation starts after the last `[/INST]`.
+            // Both positions therefore write the same user turn, with no
+            // separator: the template writes no whitespace between messages.
+            let markers = NemoChonkPromptMarkers.familyDefault
+            return markers.beginInst + text + markers.endInst
         }
         switch position {
         case .afterSealedTurn:

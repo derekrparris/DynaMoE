@@ -27,7 +27,7 @@ public enum ToolCallFormat: String, CaseIterable, Codable {
     }
 }
 
-public final class StreamingToolParser {
+public nonisolated final class StreamingToolParser {
     public static let shared = StreamingToolParser()
 
     // Structural Delimiters.
@@ -379,33 +379,37 @@ public final class StreamingToolParser {
     public static func normalizeArgKeyDialect(_ raw: String) -> String {
         var out = normalizeBareNameToolCalls(raw)
         guard out.contains("arg_key") || out.contains("arg_value") else { return out }
-        // Collapse each <arg_key>k</arg_key> ... <arg_value>v</arg_value> pair into one block.
-        // Pair might span newlines and contain inner whitespace/comments; match loosely.
-        let pairPattern = "<arg_key>\\s*([^<]+?)\\s*</arg_key>\\s*<arg_value>\\s*([\\s\\S]*?)\\s*</arg_value>"
-        if let re = try? NSRegularExpression(pattern: pairPattern, options: []) {
-            let ns = out as NSString
-            let all = re.matches(in: out, options: [], range: NSRange(location: 0, length: ns.length))
-            for m in all.reversed() {
-                guard m.numberOfRanges >= 3 else { continue }
-                let key = ns.substring(with: m.range(at: 1))
-                let val = ns.substring(with: m.range(at: 2))
-                out = (out as NSString).replacingCharacters(in: m.range(at: 0),
-                    with: "<parameter=\(key)>\(val)</parameter>")
+        out = protectingJSONPayloads(out) { text in
+            var out = text
+            // Collapse each <arg_key>k</arg_key> ... <arg_value>v</arg_value> pair into one block.
+            // Pair might span newlines and contain inner whitespace/comments; match loosely.
+            let pairPattern = "<arg_key>\\s*([^<]+?)\\s*</arg_key>\\s*<arg_value>\\s*([\\s\\S]*?)\\s*</arg_value>"
+            if let re = try? NSRegularExpression(pattern: pairPattern, options: []) {
+                let ns = out as NSString
+                let all = re.matches(in: out, options: [], range: NSRange(location: 0, length: ns.length))
+                for m in all.reversed() {
+                    guard m.numberOfRanges >= 3 else { continue }
+                    let key = ns.substring(with: m.range(at: 1))
+                    let val = ns.substring(with: m.range(at: 2))
+                    out = (out as NSString).replacingCharacters(in: m.range(at: 0),
+                        with: "<parameter=\(key)>\(val)</parameter>")
+                }
             }
-        }
-        // Any <arg_value>v</arg_value> that lost its key (very deep stream buffering) folds
-        // into a position-independent parameter named by its value only — the tolerant parser
-        // will still match <function=name>… with at least one usable parameter.
-        let orphanPattern = "<arg_value>\\s*([\\s\\S]*?)\\s*</arg_value>"
-        if let re2 = try? NSRegularExpression(pattern: orphanPattern, options: []) {
-            let ns = out as NSString
-            let orphan = re2.matches(in: out, options: [], range: NSRange(location: 0, length: ns.length))
-            for m in orphan.reversed() {
-                guard m.numberOfRanges >= 2 else { continue }
-                let val = ns.substring(with: m.range(at: 1))
-                out = (out as NSString).replacingCharacters(in: m.range(at: 0),
-                    with: "<parameter=value>\(val)</parameter>")
+            // Any <arg_value>v</arg_value> that lost its key (very deep stream buffering) folds
+            // into a position-independent parameter named by its value only — the tolerant parser
+            // will still match <function=name>… with at least one usable parameter.
+            let orphanPattern = "<arg_value>\\s*([\\s\\S]*?)\\s*</arg_value>"
+            if let re2 = try? NSRegularExpression(pattern: orphanPattern, options: []) {
+                let ns = out as NSString
+                let orphan = re2.matches(in: out, options: [], range: NSRange(location: 0, length: ns.length))
+                for m in orphan.reversed() {
+                    guard m.numberOfRanges >= 2 else { continue }
+                    let val = ns.substring(with: m.range(at: 1))
+                    out = (out as NSString).replacingCharacters(in: m.range(at: 0),
+                        with: "<parameter=value>\(val)</parameter>")
+                }
             }
+            return out
         }
         return out
     }
@@ -429,36 +433,165 @@ public final class StreamingToolParser {
     /// present, and nothing else is touched.
     public static func repairMalformedParameterOpeners(_ text: String) -> String {
         guard text.contains("<parameter|") else { return text }
-        var result = text
-        // Attribute-quoted form: <parameter|key="value" — the model opens a quote
-        // after the `=` and (usually) closes it early, then keeps writing the rest
-        // of the command outside it. Pair and drop both quotes so the value reads
-        // as one command instead of leaving an unbalanced `"`.
-        if let pairRe = try? NSRegularExpression(
-            pattern: "<parameter\\|([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*\"([^\"]*)\"",
-            options: []
-        ) {
+        return protectingJSONPayloads(text) { text in
+            var result = text
+            // Attribute-quoted form: <parameter|key="value" — the model opens a quote
+            // after the `=` and (usually) closes it early, then keeps writing the rest
+            // of the command outside it. Pair and drop both quotes so the value reads
+            // as one command instead of leaving an unbalanced `"`.
+            if let pairRe = try? NSRegularExpression(
+                pattern: "<parameter\\|([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*\"([^\"]*)\"",
+                options: []
+            ) {
+                let ns = result as NSString
+                result = pairRe.stringByReplacingMatches(
+                    in: result,
+                    options: [],
+                    range: NSRange(location: 0, length: ns.length),
+                    withTemplate: "<parameter=$1>$2"
+                )
+            }
+            // Bare forms: <parameter|key>, <parameter|key=value, <parameter|key="value
+            // with no closing quote. Consume the separator (and any opening quote) only.
+            guard let re = try? NSRegularExpression(
+                pattern: "<parameter\\|([A-Za-z_][A-Za-z0-9_]*)\\s*(?:=\\s*\"?|>)",
+                options: []
+            ) else { return result }
             let ns = result as NSString
-            result = pairRe.stringByReplacingMatches(
+            return re.stringByReplacingMatches(
                 in: result,
                 options: [],
                 range: NSRange(location: 0, length: ns.length),
-                withTemplate: "<parameter=$1>$2"
+                withTemplate: "<parameter=$1>"
             )
         }
-        // Bare forms: <parameter|key>, <parameter|key=value, <parameter|key="value
-        // with no closing quote. Consume the separator (and any opening quote) only.
-        guard let re = try? NSRegularExpression(
-            pattern: "<parameter\\|([A-Za-z_][A-Za-z0-9_]*)\\s*(?:=\\s*\"?|>)",
-            options: []
-        ) else { return result }
-        let ns = result as NSString
-        return re.stringByReplacingMatches(
-            in: result,
-            options: [],
-            range: NSRange(location: 0, length: ns.length),
-            withTemplate: "<parameter=$1>"
-        )
+    }
+
+    /// Runs `transform` over `text` with every JSON payload in a tool call body
+    /// masked out, then restores those payloads verbatim.
+    ///
+    /// The parameter-repair passes are for the model's XML markup
+    /// (`<parameter|k="v"`, `</parameter= >`). A JSON argument may contain
+    /// those strings as DATA -- Mistral 5 Nano's canonical block is
+    /// `<tool_call><function=name>{"content": "<parameter|command=\"x\">"}</function></tool_call>`
+    /// -- and rewriting inside them corrupts the tool's arguments before
+    /// `JSONSerialization` reads them.
+    static func protectingJSONPayloads(
+        _ text: String, _ transform: (String) -> String
+    ) -> String {
+        let ranges = jsonPayloadRanges(in: text)
+        guard !ranges.isEmpty else { return transform(text) }
+        // The sentinel must not already occur in the text: if it did,
+        // `replacingOccurrences(of: sentinel, with: original)` would also
+        // rewrite the model's own copy, duplicating the payload. Grow the
+        // prefix until it is absent.
+        var prefix = "\u{E000}NEMO_JSON_"
+        while text.contains(prefix) { prefix += "_" }
+        var masked = ""
+        var originals: [(String, String)] = []
+        var cursor = text.startIndex
+        for (index, range) in ranges.enumerated() {
+            masked += text[cursor..<range.lowerBound]
+            let sentinel = "\(prefix)\(index)\u{E001}"
+            originals.append((sentinel, String(text[range])))
+            masked += sentinel
+            cursor = range.upperBound
+        }
+        masked += text[cursor...]
+        var output = transform(masked)
+        for (sentinel, original) in originals {
+            output = output.replacingOccurrences(of: sentinel, with: original)
+        }
+        return output
+    }
+
+    /// The ranges of JSON object/array bodies that follow a `<function=...>`,
+    /// `[ARGS]` or `<tool_call>` marker. An unterminated payload runs to the end
+    /// of the text.
+    static func jsonPayloadRanges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var search = text.startIndex
+        while search < text.endIndex {
+            var best: (lower: String.Index, afterMarker: String.Index)?
+            for (marker, needsClose) in [
+                ("<function=", true), ("[ARGS]", false), ("<tool_call>", false),
+            ] {
+                guard let found = text.range(of: marker, range: search..<text.endIndex) else {
+                    continue
+                }
+                if let current = best, current.lower <= found.lowerBound { continue }
+                var after = found.upperBound
+                if needsClose {
+                    guard let close = text.range(of: ">", range: after..<text.endIndex) else {
+                        continue
+                    }
+                    after = close.upperBound
+                }
+                best = (found.lowerBound, after)
+            }
+            guard let best else { break }
+            var start = best.afterMarker
+            while start < text.endIndex, text[start].isWhitespace {
+                start = text.index(after: start)
+            }
+            guard start < text.endIndex, text[start] == "{" || text[start] == "[" else {
+                search = best.afterMarker > search ? best.afterMarker : text.index(after: search)
+                continue
+            }
+            let end = jsonValueEnd(in: text, from: start) ?? text.endIndex
+            if let last = ranges.last, start < last.upperBound {
+                if end > last.upperBound {
+                    ranges[ranges.count - 1] = last.lowerBound..<end
+                }
+            } else {
+                ranges.append(start..<end)
+            }
+            search = end
+        }
+        return ranges
+    }
+
+    /// The index just past a balanced JSON object/array that starts at `start`,
+    /// or nil when it never closes. String- and escape-aware, so a brace or
+    /// bracket inside a JSON string is not structure.
+    static func jsonValueEnd(in text: String, from start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "{" || text[start] == "[" else {
+            return nil
+        }
+        // UTF-8 byte scan: a Character is a grapheme cluster, and a string
+        // value beginning with a combining mark merges its opening quote into
+        // one cluster, so a Character walk misses the quote and reports the
+        // object unterminated. ASCII bytes never appear inside a multi-byte
+        // UTF-8 sequence, so byte comparison is exact.
+        let utf8 = text.utf8
+        var expected: [UInt8] = []
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let byte = utf8[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C {
+                    escaped = true
+                } else if byte == 0x22 {
+                    inString = false
+                }
+            } else {
+                switch byte {
+                case 0x22: inString = true
+                case 0x7B: expected.append(0x7D)   // {
+                case 0x5B: expected.append(0x5D)   // [
+                case 0x7D, 0x5D:                   // } ]
+                    guard let want = expected.popLast(), want == byte else { return nil }
+                    if expected.isEmpty { return utf8.index(after: index) }
+                default: break
+                }
+            }
+            index = utf8.index(after: index)
+        }
+        return nil
     }
 
     /// A parameter opener the model duplicated inside its own value:
@@ -477,20 +610,22 @@ public final class StreamingToolParser {
             pattern: "(<parameter=([A-Za-z_][A-Za-z0-9_]*)>)[ \\t\\r\\n]*(<parameter=\\2>)",
             options: []
         ) else { return text }
-        var current = text
-        // Left-to-right replacement is non-overlapping, so a triple needs a repeat pass.
-        for _ in 0..<4 {
-            let ns = current as NSString
-            let replaced = re.stringByReplacingMatches(
-                in: current,
-                options: [],
-                range: NSRange(location: 0, length: ns.length),
-                withTemplate: "$1"
-            )
-            if replaced == current { break }
-            current = replaced
+        return protectingJSONPayloads(text) { text in
+            var current = text
+            // Left-to-right replacement is non-overlapping, so a triple needs a repeat pass.
+            for _ in 0..<4 {
+                let ns = current as NSString
+                let replaced = re.stringByReplacingMatches(
+                    in: current,
+                    options: [],
+                    range: NSRange(location: 0, length: ns.length),
+                    withTemplate: "$1"
+                )
+                if replaced == current { break }
+                current = replaced
+            }
+            return current
         }
-        return current
     }
 
     /// The model occasionally splits the parameter close tag across lines —
@@ -512,13 +647,15 @@ public final class StreamingToolParser {
         let repaired = collapseRedundantNestedParameterOpeners(repairMalformedParameterOpeners(text))
         guard repaired.contains("</parameter") else { return repaired }
         guard let re = try? NSRegularExpression(pattern: "</parameter\\s*=?\\s*>", options: []) else { return repaired }
-        let ns = repaired as NSString
-        return re.stringByReplacingMatches(
-            in: repaired,
-            options: [],
-            range: NSRange(location: 0, length: ns.length),
-            withTemplate: parameterClose
-        )
+        return protectingJSONPayloads(repaired) { text in
+            let ns = text as NSString
+            return re.stringByReplacingMatches(
+                in: text,
+                options: [],
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: parameterClose
+            )
+        }
     }
 
     /// Trims a shell heredoc the model over-ran. Observed live: after the intended
@@ -812,7 +949,7 @@ public final class StreamingToolParser {
         //    of the internal <parameter=k>v</parameter> form. Rewrite those into canonical
         //    <parameter=...> blocks so the tolerant parser actually executes the call instead
         //    of silently dropping it (which previously left only prose in the reply).
-        var text = Self.repairSplitParameterClosers(Self.normalizeArgKeyDialect(text))
+        let text = Self.repairSplitParameterClosers(Self.normalizeArgKeyDialect(text))
 
         // 1. Check for Qwen XML with JSON arguments body: <function=name>{"arg": "val"}</function>
         let fnRegex = try? NSRegularExpression(pattern: "<function=([^>]+)>([\\s\\S]*?)</function>", options: [])
@@ -897,8 +1034,15 @@ public final class StreamingToolParser {
             }
         }
 
-        // 2. First try standard AgentHarness XML parser
-        let agentCalls = AgentHarness.shared.parseToolCalls(from: text)
+        // 2. First try standard AgentHarness XML parser. The pure static body
+        // is used rather than `AgentHarness.shared.parseToolCalls`, because
+        // this parser is `nonisolated` and runs in detached turn tasks: reading
+        // the MainActor-isolated harness (and its `tools` dictionary) from here
+        // is a data race. The known tool names come from the registry's
+        // lock-protected mirror.
+        let agentCalls = AgentHarness.parseToolCalls(
+            from: text, knownToolNames: RegisteredToolNames.shared.snapshot
+        )
         if !agentCalls.calls.isEmpty {
             return agentCalls
         }
@@ -1072,7 +1216,7 @@ public final class StreamingToolParser {
 /// object using `<|"|>` string delimiters (plain quotes also tolerated), nested
 /// `{}`/`[]`, and bare numbers/booleans/null. Values are returned as JSON-compatible
 /// Foundation types so downstream argument coercion behaves like the other formats.
-private struct GemmaArgumentParser {
+private nonisolated struct GemmaArgumentParser {
     private let chars: [Character]
     private var idx = 0
     /// False once any quote or container reached the end of input without closing.

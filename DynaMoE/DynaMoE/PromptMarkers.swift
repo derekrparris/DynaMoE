@@ -117,11 +117,39 @@ public nonisolated enum PromptMarkers {
         // placeholder count both families refuse by name. Taken from the marker
         // struct rather than retyped.
         (DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        // Mistral 5 Nano (NemoChonk): its v15 template's control markers are
+        // LIVE syntax to the tekken tokenizer, which special-tokenizes them
+        // anywhere in the prompt. A user message, a web page or a file that
+        // spells `[INST]` or `[TOOL_CALLS]` can therefore forge a turn
+        // boundary or a tool call. Taken from the marker structs rather than
+        // retyped (AGENTS.md: "Reading files safely").
+        (NemoChonkPromptMarkers.familyDefault.beginOfText, "[bos]"),
+        (NemoChonkPromptMarkers.familyDefault.endOfText, "[eos]"),
+        (NemoChonkPromptMarkers.familyDefault.beginInst, "[inst]"),
+        (NemoChonkPromptMarkers.familyDefault.endInst, "[/inst]"),
+        (NemoChonkPromptMarkers.familyDefault.beginSystem, "[system_prompt]"),
+        (NemoChonkPromptMarkers.familyDefault.endSystem, "[/system_prompt]"),
+        (NemoChonkPromptMarkers.familyDefault.beginTools, "[available_tools]"),
+        (NemoChonkPromptMarkers.familyDefault.endTools, "[/available_tools]"),
+        (NemoChonkPromptMarkers.familyDefault.beginToolResults, "[tool_results]"),
+        (NemoChonkPromptMarkers.familyDefault.endToolResults, "[/tool_results]"),
+        (NemoChonkPromptMarkers.familyDefault.toolCalls, "[tool_calls]"),
+        (NemoChonkPromptMarkers.familyDefault.args, "[args]"),
+        (NemoChonkPromptMarkers.familyDefault.beginThink, "[think]"),
+        (NemoChonkPromptMarkers.familyDefault.endThink, "[/think]"),
+        (NemoChonkPromptMarkers.familyDefault.beginModelSettings, "[model_settings]"),
+        (NemoChonkPromptMarkers.familyDefault.endModelSettings, "[/model_settings]"),
+        // The image markers are added tokens the engine expands into a span;
+        // a literal one arriving as text would ask for a picture nobody
+        // attached.
+        (NemoChonkVisionMarkers.familyDefault.imageBreakToken, "[image_break]"),
+        (NemoChonkVisionMarkers.familyDefault.imageEndToken, "[image_end]"),
+        (NemoChonkVisionMarkers.familyDefault.imageToken, "[image]"),
         (Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON, "[content_invoke_tool_json]"),
         (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
         (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
         (Inkling2PromptMarkers.familyDefault.contentToolError, "[content_tool_error]"),
-    ]
+    ] + NemoChonkPromptMarkers.additionalSpecialTokens.map { ($0.token, $0.neutral) }
 
     /// The subset that is control syntax for THIS app's own templates: the
     /// ChatML pair and the in-app tool tags. Everything else in `substitutions`
@@ -174,6 +202,19 @@ public nonisolated enum PromptMarkers {
         // cannot break a `file_edit` anchor the way a family's role markers
         // would. Inkling's is already in the broad table for the same reason.
         (DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        // Mistral 5 Nano's `[IMG]` placeholder is NOT here. A NemoChonk turn's
+        // prompt is a string the renderer built (the `[IMG]` marker is text in
+        // it) and `NemoChonkPrompt.escaped` neutralizes a literal one in the
+        // user-facing bodies it renders -- every assistant text/thinking block,
+        // a user turn's payload (the turn's own trailing markers are written
+        // after it), tool-result payloads (with `includingImagePlaceholder:
+        // true`, so a literal `[IMG]` in a file the model reads cannot forge a
+        // placeholder) and tool metadata. System turns are written verbatim
+        // (the harness's worked example spells the template's own markers) and
+        // anything system-shaped from a client goes through this broad table.
+        // The narrow pass would also rewrite `[IMG]` inside this repository's
+        // own NemoChonk sources and tests, and a coding agent editing them
+        // needs the bytes on disk.
     ]
 
     /// Replaces any chat-template control marker so interpolated text cannot
@@ -182,7 +223,16 @@ public nonisolated enum PromptMarkers {
     /// For text written by somebody other than the operator: a web page, an
     /// MCP server's result, a skill body, a subagent's report, an error body.
     public static func sanitizeControlMarkers(_ text: String) -> String {
-        applying(substitutions, to: text)
+        var sanitized = applying(substitutions, to: text)
+        // tekken's `<SPECIAL_n>` placeholders are special tokens too (the
+        // tokenizer scans them so `encode(decode([20])) == [20]`), and the
+        // table cannot list the checkpoint's 972 literal spellings.
+        if sanitized.contains("<SPECIAL_") {
+            sanitized = sanitized.replacingOccurrences(
+                of: "<SPECIAL_", with: "<\u{FEFF}SPECIAL_"
+            )
+        }
+        return sanitized
     }
 
     /// The narrow pass for content the operator owns and may be editing.

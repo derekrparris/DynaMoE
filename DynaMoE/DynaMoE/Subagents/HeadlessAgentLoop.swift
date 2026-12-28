@@ -450,7 +450,10 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 break
             }
 
-            messages.append(.assistant(text: turn.text, thinking: turn.thinking, calls: turn.calls))
+            messages.append(.assistant(
+                text: turn.text, thinking: turn.thinking, calls: turn.calls,
+                rawText: turn.rawText
+            ))
 
             var finishedRun = false
             func rejectCall(
@@ -928,14 +931,17 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             case .user:
                 // A steering note; already bounded at render time.
                 folded.append(message)
-            case .assistant(let text, _, let calls):
+            case .assistant(let text, _, let calls, _):
                 // Aged thinking is dropped, not folded: it is the model's
                 // scratch space for a turn that ended, and keeping it costs
-                // context without informing any later decision.
+                // context without informing any later decision. The aged text
+                // was folded, so the raw generation no longer matches it and
+                // is dropped with it (a verbatim replay would defeat the fold).
                 folded.append(.assistant(
                     text: Self.folded(text, to: agedAssistantTextLimit),
                     thinking: "",
-                    calls: calls
+                    calls: calls,
+                    rawText: nil
                 ))
             case .toolResult(let callId, let name, let content, let isError):
                 folded.append(.toolResult(
@@ -1020,7 +1026,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 let shortText = Self.folded(text, to: hardTrimTextLimit)
                 total -= text.count - shortText.count
                 trimmed.append(.user(shortText))
-            case .assistant(let text, let thinking, let calls):
+            case .assistant(let text, let thinking, let calls, _):
                 let shortText = Self.folded(text, to: hardTrimTextLimit)
                 let shortThinking = Self.folded(thinking, to: hardTrimTextLimit)
                 // Tool-call ARGUMENTS are counted against the budget
@@ -1033,7 +1039,8 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 let replacement = AgentBackendMessage.assistant(
                     text: shortText,
                     thinking: shortThinking,
-                    calls: shortCalls
+                    calls: shortCalls,
+                    rawText: nil
                 )
                 total -= Self.contextCharacterCount(of: message)
                     - Self.contextCharacterCount(of: replacement)
@@ -1199,7 +1206,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     private static func contextCharacterCount(of message: AgentBackendMessage) -> Int {
         switch message {
         case .user(let text): return text.count
-        case .assistant(let text, let thinking, let calls):
+        case .assistant(let text, let thinking, let calls, _):
             // Tool-call ARGUMENTS are part of the prompt, and a `file_write`
             // body can be the largest single thing a turn carries. Counting
             // only text and thinking let a run cross the budget on arguments

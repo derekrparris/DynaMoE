@@ -7076,7 +7076,7 @@ The stored rows stay private and `keys`/`values` return the dequantized FP32 row
 - **A decoded copy on the side is no memory saved, and the first cut had one.** The INT8 rows were stored AND their FP32 dequantization was kept beside them, which would have made the setting cost more than FP32, not less. The accessors now dequantize on demand (`stored * scale`, per head) and `residentBytes` bills the true representation, pinned by `testInt8HoldsLessThanFloat32` (64 rows of 128 values: FP32 is 65,536 B, INT8 is 18,432 B -- under a third). The device staging copy is the one place a whole window is dequantized once, because that block is transient while the cache's copy would live for every retained position.
 - **The head width is a contract, not a division:** the device kernel takes a `simd_max` over one head's `headDim`, so the host scale must cover exactly `kvWidth / kvHeads`, and `headWidth` says so.
 - **`Fatal access conflict detected` is what an overlapping `inout` access looks like**, not a wrong number: reading `storedKeys` from inside the closure that held `&storedKeys` trapped six of the ten cases. The width is now taken before the closure.
-- **The budget prices the storage now.** `KVCacheProvisioning.turnFit` takes `kvStorage` (default FP32, so every existing caller is unchanged) and prices an INT8 turn at one byte per element plus `2 x kvHeads x 2 B` of FP16 scales per row -- so a turn that FP32 clamps by budget is not clamped in INT8. The scale bytes are why it is not a clean 4x, pinned by `testInt8StorageAffordsMoreContextOnTheSameBudget` (a fixture that asserts it actually clamps first, otherwise it would prove nothing).
+- **The budget prices the storage now.** `KVCacheProvisioning.turnFit` takes `kvStorage` (default FP32, so every existing caller is unchanged) and prices an INT8 turn at one byte per element plus `2 x kvHeads x 2 B` of FP16 scales per row -- so a turn that FP32 clamps by budget is not clamped in INT8. The scale bytes are why it is not a clean 4x, pinned by the INT8 turn-fit test since removed with the INT8 KV storage option (it asserted the fixture actually clamped first, otherwise it would prove nothing).
 - **INT8 is deliberately not a `KVCachePrecision` case**: that enum is the generic runtime's FP8 (E4M3), a different store rule with different bytes, and folding one into the other would price a cache the kernels do not write.
 - **Not done in this slice:** the device store kernel for the Inkling path (the generic `store_kv_cache_fp8` is the contract's reference, not yet dispatched by Inkling's attention), and the INT8-vs-BF16 logit bound. The storage contract and its pricing are the pieces everything else reads.
 
@@ -8107,7 +8107,7 @@ environment, and it pins the stored widths as the packing rule applied to the ch
 mixed half that must THROW.
 
 **The low-mediums, each at the layer that owns it.** `Tools/plan_lint.py` had three false negatives in the shapes
-this document actually uses: a path written `` `X.swift:290, 295` `` or `` `X.swift:12 (the loop)` `` was not
+this document actually uses: a path written `` `Inkling2Config.swift:290, 295` `` or `` `Inkling2Config.swift:12 (the loop)` `` was not
 counted at all (only `:digits` was accepted), a `Tools/` script nested in a subdirectory was unmatched by the flat tool pattern, and a
 record spelled `**Progress: Phase 7, slice 3**` did not match the record pattern at all -- so it escaped both the
 misfiling check and the phase's own 1..N check. All three patterns are widened and a probe proves each fires

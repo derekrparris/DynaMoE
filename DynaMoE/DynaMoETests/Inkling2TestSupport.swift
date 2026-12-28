@@ -410,7 +410,11 @@ func inkling2StartServerFixture(
     ]
     let saved = (baseKeys + settings.keys.filter { !baseKeys.contains($0) })
         .map { (key: $0, value: defaults.object(forKey: $0)) }
-    defaults.set(true, forKey: ServerController.enabledKey)
+    // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
+    // app-hosted test host shares this defaults domain with the operator's
+    // installed app -- writing it wakes that app's Settings window, whose
+    // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
+    // suite's port from the shared `dynamoe_server_port`.
     defaults.set(port, forKey: ServerController.portKey)
     defaults.removeObject(forKey: ServerController.apiKeyKey)
     for (key, value) in settings { defaults.set(value, forKey: key) }
@@ -422,24 +426,25 @@ func inkling2StartServerFixture(
     )
 
     if ServerController.shared.isRunning { await ServerController.shared.stop() }
-    ServerController.shared.start()
-
-    let deadline = Date().addingTimeInterval(20)
-    while Date() < deadline {
-        if let (_, response) = try? await URLSession.shared.data(
-            from: URL(string: "http://127.0.0.1:\(port)/health")!
-        ), (response as? HTTPURLResponse)?.statusCode == 200 {
-            return fixture
-        }
-        try await Task.sleep(nanoseconds: 100_000_000)
+    // The app-hosted test host shares `UserDefaults.standard` with the
+    // operator's installed app, so a run that left `dynamoe_server_port` set to
+    // this suite's port makes the app bind it. A bare `/health` poll then gets a
+    // 200 from the OTHER process and the suite asserts against a different
+    // model. Name that instead of timing out.
+    if await testServerPortIsListening(port) {
+        await fixture.restore()
+        throw LocalServerPortHeldByAnotherProcess(
+            port: port, reportedModel: await testServerHealthModel(port)
+        )
     }
-    await fixture.restore()
-    // Not a skip. This helper OWNS the port it bound, so a server that never
-    // answers is a bind error or a crash -- and skipping is how that deletes
-    // every wire-level case in the suites that use it while the run reads green
-    // (the same rule `Inkling2DeviceKernelTests` states for its own server, and
-    // the error is shared with the DeepSeek suites for the same reason).
-    throw LocalServerNeverAnswered(port: port)
+    ServerController.shared.start()
+    do {
+        try await testServerWaitUntilListening(port: port)
+        return fixture
+    } catch {
+        await fixture.restore()
+        throw error
+    }
 }
 
 /// The store appends on a background queue, so a row assertion polls.

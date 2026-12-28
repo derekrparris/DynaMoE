@@ -9,6 +9,24 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// No FMA contraction, file-wide.
+//
+// The block GEMV (`nemo_bf16_gemv_rows8`) and the per-position GEMV
+// (`bf16_gemv_rows`) are the same arithmetic in the same lane order, but the
+// compiler contracts the eight-position loop's multiply-adds and not the
+// one-position loop's, so a block's slots 1..7 differed from the per-position
+// path by 1 ULP. That difference is enough to move a resumed turn 0.57 from a
+// fresh run through 40 blocks of BF16-rounded wide-residual writes and top-10
+// routing (`NemoChonkDeviceResumeTests`), which is over the calibrated 0.5 bar.
+//
+// Turning contraction off for the whole file makes the two kernels
+// bit-identical on every shape the model uses (verified on 3072x3072,
+// 3072x12288, 262144x3072 and the rest), so the block path is a scheduling
+// change and not a numeric one. It also changes `bf16_gemv_rows`'s own output
+// by 1 ULP on some rows; the calibrated parity gate re-measures that, and the
+// host reference is BLAS `sgemv`, whose summation order is neither form's.
+#pragma clang fp contract(off)
+
 /// Unpacks an FP8 (E4M3) byte into an unscaled FP32 float
 inline float unpack_e4m3(uchar u) {
     uint sign = (u >> 7) & 0x01;
@@ -17870,4 +17888,2485 @@ kernel void inkling_quantize_e4m3_block32(
         }
         dst[at] = code;
     }
+}
+
+// ============================================================================
+// NemoChonk (Mistral 5 Nano) — the device graph's kernels.
+//
+// Every rounding point here is transcribed from `NemoChonkForward.swift`, not
+// "cleaned up": the wide-residual read rounds its factor and its mix to BF16
+// before the RMSNorm, the write rounds the result, the RMSNorm rounds its
+// output, and the clamped-ReLU² rounds at the OUTPUT. Those are the difference
+// between "matches the host" and "matches to 1e-2".
+// ============================================================================
+
+/// Round a float to BF16 (round-to-nearest-even) and back, bit for bit the
+/// host's `NemoChonkElement.roundToBF16`.
+inline float nemo_round_bf16(float value) {
+    uint bits = as_type<uint>(value);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return as_type<float>(((bits >> 16) | 0x0040u) << 16);
+    }
+    uint rounding = 0x7FFFu + ((bits >> 16) & 1u);
+    uint rounded = (bits + rounding) >> 16;
+    return as_type<float>(rounded << 16);
+}
+
+/// Round a float to the nearest E4M3 value (round-to-nearest-even, saturating
+/// at ±448), the host's `NemoChonkElement.roundToE4M3`.
+inline float nemo_round_e4m3(float value) {
+    uint bits = as_type<uint>(value);
+    uint sign = bits & 0x80000000u;
+    uint magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude > 0x7F800000u) return value;
+    if (magnitude >= 0x43E00000u) return as_type<float>(sign | 0x43E00000u);
+    if (magnitude < 0x3C800000u) {
+        float m = rint(fabs(value) * 512.0f);
+        if (m == 0.0f) return as_type<float>(sign);
+        if (m >= 8.0f) return as_type<float>(sign | 0x3C800000u);
+        float mag = m * 0.001953125f;
+        return sign != 0u ? -mag : mag;
+    }
+    int e = (int)((magnitude >> 23) & 0xFFu) - 127;
+    uint mantissa = magnitude & 0x7FFFFFu;
+    uint top3 = mantissa >> 20;
+    uint rest = mantissa & 0xFFFFFu;
+    uint m = top3;
+    if (rest > 0x80000u || (rest == 0x80000u && (top3 & 1u) == 1u)) m += 1u;
+    if (m == 8u) { m = 0u; e += 1; }
+    if (e > 8 || (e == 8 && m > 6u)) return as_type<float>(sign | 0x43E00000u);
+    return as_type<float>(sign | ((uint)(e + 127) << 23) | (m << 20));
+}
+
+/// The reference's load-time MXFP8 conversion, one element:
+/// `e4m3(clamp(w / scale)) * scale`, written back as BF16.
+///
+/// The dequantized value is BF16-exact (E4M3 has 3 mantissa bits and the scale
+/// is a power of two), which is why the device can hold the converted weight in
+/// the same 2 bytes the stored BF16 took.
+kernel void nemo_mxfp8_dequantize(
+    device const uchar* weight [[buffer(0)]],
+    constant uint64_t& weightOffset [[buffer(1)]],
+    device const uchar* scale [[buffer(2)]],
+    constant uint64_t& scaleOffset [[buffer(3)]],
+    device ushort* output [[buffer(4)]],
+    constant uint32_t& columns [[buffer(5)]],
+    constant uint32_t& total [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    uint col = gid % columns;
+    uint row = gid / columns;
+    uint blocks = columns / 32u;
+    // Byte-addressed, unaligned: safetensors offsets are not guaranteed to be
+    // 4-byte aligned, and the host reads the same F32 values unaligned.
+    float s = read_f32_unaligned(
+        scale + scaleOffset + ((uint64_t)row * blocks + (col / 32u)) * 4u
+    );
+    float w = read_bf16_unaligned(weight + weightOffset + (uint64_t)gid * 2u);
+    float q = s > 0.0f ? nemo_round_e4m3(w / s) * s : 0.0f;
+    output[gid] = (ushort)(as_type<uint>(nemo_round_bf16(q)) >> 16);
+}
+
+/// Seed the three residual streams from one embedding row.
+kernel void nemo_embedding_seed(
+    device const ushort* embeddings [[buffer(0)]],
+    constant uint64_t& weightOffset [[buffer(1)]],
+    constant uint32_t& token [[buffer(2)]],
+    constant uint32_t& dim [[buffer(3)]],
+    constant uint32_t& numResiduals [[buffer(4)]],
+    device float* streams [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= dim) return;
+    float value = bf16_to_fp32(embeddings[(weightOffset / 2u) + (uint64_t)token * dim + gid]);
+    for (uint s = 0; s < numResiduals; s++) {
+        streams[(uint64_t)s * dim + gid] = value;
+    }
+}
+
+/// The wide-residual READ: `mix = sum_s bf16(sigmoid(read_logit_s)) * x_s`,
+/// round the mix to BF16, then RMSNorm with the BF16 gain, rounded to BF16.
+///
+/// ONE THREADGROUP PER POSITION of the block. The per-position form dispatched
+/// this kernel once per slot with a single threadgroup -- 25,856 dispatches
+/// over a 256-position prefill, the largest single consumer of the graph's
+/// 196,025 launches, and each one left 39 of a 40-core GPU's cores idle.
+/// `slots` threadgroups in one dispatch is the same arithmetic (each
+/// threadgroup still owns its own reduction and its own `shared` array) and
+/// measured 7.83x on the isolated shape.
+///
+/// The streams and the output are slot-major, so position `slot` is a byte
+/// offset: `streams + slot * numResiduals * dim` and `output + slot * dim`.
+/// A decode position is `slots = 1` and one threadgroup, exactly as before.
+kernel void nemo_wide_residual_read(
+    device const float* streams [[buffer(0)]],
+    device const uchar* readLogit [[buffer(1)]],
+    constant uint64_t& readLogitOffset [[buffer(2)]],
+    device const uchar* normWeight [[buffer(3)]],
+    constant uint64_t& normWeightOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& dim [[buffer(6)]],
+    constant uint32_t& numResiduals [[buffer(7)]],
+    constant float& eps [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* slotStreams = streams + (uint64_t)slot * numResiduals * dim;
+    device float* slotOutput = output + (uint64_t)slot * dim;
+    float factor[8];
+    for (uint s = 0; s < numResiduals; s++) {
+        float logit = read_bf16_unaligned(readLogit + readLogitOffset + (uint64_t)s * 2u);
+        factor[s] = nemo_round_bf16(1.0f / (1.0f + exp(-logit)));
+    }
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) {
+        float mix = 0.0f;
+        for (uint s = 0; s < numResiduals; s++) {
+            mix += factor[s] * slotStreams[(uint64_t)s * dim + i];
+        }
+        mix = nemo_round_bf16(mix);
+        slotOutput[i] = mix;
+        sum += mix * mix;
+    }
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    // `1.0f / sqrt(...)`, not `rsqrt(...)`: the host's `rmsNorm` computes
+    // `1 / sqrtf(sum / count + eps)`, and `rsqrt` is a different instruction
+    // with a different last bit. The device/host parity gate holds this kernel
+    // to the host's own numbers, so the two spellings have to be the same one.
+    float inv = 1.0f / sqrt(total / (float)dim + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)i * 2u);
+        slotOutput[i] = nemo_round_bf16(slotOutput[i] * inv * gain);
+    }
+}
+
+/// The wide-residual WRITE: `x_s = bf16(update * 2*sigmoid(write_logit_s) +
+/// x_s * (1 - max_forget * sigmoid(-retention_logit_s)))`, for a whole block
+/// in ONE dispatch of `slots * numResiduals * dim` threads.
+///
+/// The per-position form was one dispatch of `numResiduals * dim` threads per
+/// slot -- 18,432 launches over a 256-position prefill, the second largest
+/// consumer of the graph's dispatches. `slot` is the high part of the flat
+/// index and the slot-major buffers make it a byte offset, so the arithmetic
+/// is unchanged. A decode position is `slots = 1`.
+kernel void nemo_wide_residual_write(
+    device float* streams [[buffer(0)]],
+    device const float* update [[buffer(1)]],
+    device const uchar* writeLogit [[buffer(2)]],
+    constant uint64_t& writeLogitOffset [[buffer(3)]],
+    device const uchar* retentionLogit [[buffer(4)]],
+    constant uint64_t& retentionLogitOffset [[buffer(5)]],
+    constant uint32_t& dim [[buffer(6)]],
+    constant uint32_t& numResiduals [[buffer(7)]],
+    constant float& maxForget [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint perSlot = numResiduals * dim;
+    uint slot = gid / perSlot;
+    if (slot >= slots) return;
+    uint within = gid % perSlot;
+    uint s = within / dim;
+    uint i = within % dim;
+    device float* slotStreams = streams + (uint64_t)slot * perSlot;
+    device const float* slotUpdate = update + (uint64_t)slot * dim;
+    float write = 2.0f * (1.0f / (1.0f + exp(-read_bf16_unaligned(writeLogit + writeLogitOffset + (uint64_t)s * 2u))));
+    float retention = 1.0f - maxForget * (1.0f / (1.0f + exp(read_bf16_unaligned(retentionLogit + retentionLogitOffset + (uint64_t)s * 2u))));
+    float x = slotUpdate[i] * write + slotStreams[(uint64_t)s * dim + i] * retention;
+    slotStreams[(uint64_t)s * dim + i] = nemo_round_bf16(x);
+}
+
+
+/// One segment of the GDP width-4 causal convolution, then SiLU.
+///
+/// The host concatenates `[q|k|v]` and convolves each segment with its own
+/// filter; `stateOffset` is the segment's channel offset in the block's conv
+/// state and `outputOffset` its offset in the concatenated output.
+kernel void nemo_gdp_conv_silu(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* state [[buffer(3)]],
+    constant uint32_t& stateOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& outputOffset [[buffer(6)]],
+    constant uint32_t& channels [[buffer(7)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= channels) return;
+    uint64_t wBase = weightOffset + (uint64_t)c * 8u;
+    float w0 = read_bf16_unaligned(weight + wBase + 0u);
+    float w1 = read_bf16_unaligned(weight + wBase + 2u);
+    float w2 = read_bf16_unaligned(weight + wBase + 4u);
+    float w3 = read_bf16_unaligned(weight + wBase + 6u);
+    uint sBase = (stateOffset + c) * 3u;
+    float acc = state[sBase + 0u] * w0 + state[sBase + 1u] * w1
+        + state[sBase + 2u] * w2 + input[c] * w3;
+    state[sBase + 0u] = state[sBase + 1u];
+    state[sBase + 1u] = state[sBase + 2u];
+    state[sBase + 2u] = input[c];
+    // `acc * (1 / (1 + exp(-acc)))`, the host's `x * sigmoid(x)` spelling:
+    // `acc / (1 + exp(-acc))` is a different rounding of the same value.
+    output[outputOffset + c] = acc * (1.0f / (1.0f + exp(-acc)));
+}
+
+/// The GDP width-4 causal convolution over a whole BLOCK of positions, ONE
+/// THREAD PER CHANNEL walking the block's slots in order.
+///
+/// The per-position form dispatched this once per slot -- 24,576 launches over
+/// a 256-position prefill, the largest single consumer of the graph's
+/// dispatches. The recurrence is per CHANNEL along the sequence: channel c's
+/// state after position p is position p-1's output for that channel, and the
+/// channels are independent. So one thread per channel can walk the block's
+/// slots in slot order and do exactly the arithmetic the per-position kernel
+/// did, in exactly the same order -- the state is a single buffer per block
+/// and the input and output are slot-major, so the slot is a byte offset.
+///
+/// A decode position is `slots = 1` and one iteration.
+kernel void nemo_gdp_conv_silu_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* state [[buffer(3)]],
+    constant uint32_t& stateOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& outputOffset [[buffer(6)]],
+    constant uint32_t& channels [[buffer(7)]],
+    constant uint32_t& inputSlotStride [[buffer(8)]],
+    constant uint32_t& outputSlotStride [[buffer(9)]],
+    constant uint32_t& slots [[buffer(10)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= channels) return;
+    uint64_t wBase = weightOffset + (uint64_t)c * 8u;
+    float w0 = read_bf16_unaligned(weight + wBase + 0u);
+    float w1 = read_bf16_unaligned(weight + wBase + 2u);
+    float w2 = read_bf16_unaligned(weight + wBase + 4u);
+    float w3 = read_bf16_unaligned(weight + wBase + 6u);
+    uint sBase = (stateOffset + c) * 3u;
+    float s0 = state[sBase + 0u];
+    float s1 = state[sBase + 1u];
+    float s2 = state[sBase + 2u];
+    for (uint slot = 0; slot < slots; slot++) {
+        float x = input[(uint64_t)slot * inputSlotStride + c];
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        output[(uint64_t)slot * outputSlotStride + outputOffset + c] =
+            acc * (1.0f / (1.0f + exp(-acc)));
+    }
+    state[sBase + 0u] = s0;
+    state[sBase + 1u] = s1;
+    state[sBase + 2u] = s2;
+}
+
+/// `log1p(t)` for a non-negative `t`: the series below 1e-3 (where `log(1+t)`
+/// loses the low bits), `log(1+t)` above. Metal has no `log1p`.
+inline float nemo_log1p(float t) {
+    if (t < 1e-3f) return t - 0.5f * t * t + (1.0f / 3.0f) * t * t * t;
+    return log(1.0f + t);
+}
+
+/// The GDP gates: `alpha = exp(-exp(A_log) * softplus(decay + dt_bias))`,
+/// `beta = sigmoid(beta_logits)`, for a whole block in ONE dispatch.
+///
+/// The per-position form was one dispatch of `max(vHeads, totalBeta)` = 72
+/// threads per slot -- 8,192 launches over a 256-position prefill, each one
+/// two warps on a 40-core GPU. `slots * max(vHeads, totalBeta)` threads with
+/// the slot as the high part of the index is the same arithmetic: the decay,
+/// beta-logit, alpha and beta buffers are slot-major, so the slot is a byte
+/// offset. A decode position is `slots = 1`.
+kernel void nemo_gdp_gates(
+    device const float* decay [[buffer(0)]],
+    device const float* betaLogits [[buffer(1)]],
+    device const uchar* aLog [[buffer(2)]],
+    constant uint64_t& aLogOffset [[buffer(3)]],
+    device const uchar* dtBias [[buffer(4)]],
+    constant uint64_t& dtBiasOffset [[buffer(5)]],
+    device float* alpha [[buffer(6)]],
+    device float* beta [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& totalBeta [[buffer(9)]],
+    constant uint32_t& slots [[buffer(10)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint perSlot = max(vHeads, totalBeta);
+    uint slot = gid / perSlot;
+    if (slot >= slots) return;
+    uint local = gid % perSlot;
+    device const float* slotDecay = decay + (uint64_t)slot * vHeads;
+    device const float* slotBetaLogits = betaLogits + (uint64_t)slot * totalBeta;
+    device float* slotAlpha = alpha + (uint64_t)slot * vHeads;
+    device float* slotBeta = beta + (uint64_t)slot * totalBeta;
+    if (local < vHeads) {
+        float x = slotDecay[local]
+            + read_bf16_unaligned(dtBias + dtBiasOffset + (uint64_t)local * 2u);
+        float a = read_bf16_unaligned(aLog + aLogOffset + (uint64_t)local * 2u);
+        float sp = x <= 20.0f ? nemo_log1p(exp(x)) : x;
+        slotAlpha[local] = exp(-exp(a) * sp);
+    }
+    if (local < totalBeta) {
+        slotBeta[local] = 1.0f / (1.0f + exp(-slotBetaLogits[local]));
+    }
+}
+
+/// L2-normalize `slots * vectorsPerSlot` vectors of `width` floats:
+/// `v / sqrt(|v|^2 + eps)`, ONE THREADGROUP PER VECTOR in a single dispatch.
+///
+/// The per-position form dispatched this once per slot with `vectors` (24 or
+/// 72) threadgroups -- 16,384 launches over a 256-position prefill. The input
+/// and output are slot-major, so a vector's slot is `v / vectorsPerSlot` and
+/// its base is a slot stride plus the slot's own offset within the buffer.
+/// A decode position is `slots = 1` and the strides are unused.
+kernel void nemo_l2_normalize(
+    device const float* input [[buffer(0)]],
+    constant uint32_t& inputOffset [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint32_t& width [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    constant uint32_t& vectorsPerSlot [[buffer(5)]],
+    constant uint32_t& inputSlotStride [[buffer(6)]],
+    constant uint32_t& outputSlotStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint v [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint slot = v / vectorsPerSlot;
+    if (slot >= slots) return;
+    uint local = v % vectorsPerSlot;
+    device const float* in = input + inputOffset + (uint64_t)slot * inputSlotStride
+        + (uint64_t)local * width;
+    device float* out = output + (uint64_t)slot * outputSlotStride
+        + (uint64_t)local * width;
+    float sum = 0.0f;
+    for (uint i = tid; i < width; i += tgSize) sum += in[i] * in[i];
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total + eps);
+    for (uint i = tid; i < width; i += tgSize) out[i] = in[i] * inv;
+}
+
+/// The GDP Householder delta rule, one thread per (head, row) of the state.
+/// The GDP Householder delta rule over a whole BLOCK of positions, ONE THREAD
+/// PER (head, row) walking the block's slots in order.
+///
+/// The per-position form dispatched this once per slot -- 8,192 launches over
+/// a 256-position prefill, and `testTheGDPHouseholdersShare` measured the
+/// kernel at 588 ms of a 2.40 s wall (24.5%). The recurrence is per (head,
+/// row): a row's state at position p is that row's state at position p-1, and
+/// the rows are independent. So one thread per (head, row) can walk the
+/// block's slots in slot order and do exactly the arithmetic the per-position
+/// kernel did, in exactly the same order -- the same `c = 0..qkDim`
+/// accumulation for `u`, the same order for the row update, the same order for
+/// the final dot -- so the two are bit-identical.
+///
+/// The state is a single buffer per block (it is the recurrence), so it is not
+/// slot-major; the six per-position inputs and the output are. A decode
+/// position is `slots = 1` and one iteration.
+kernel void nemo_gdp_householder_slots(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant uint32_t& alphaSlotStride [[buffer(13)]],
+    constant uint32_t& betaSlotStride [[buffer(14)]],
+    constant uint32_t& kqSlotStride [[buffer(15)]],
+    constant uint32_t& convSlotStride [[buffer(16)]],
+    constant uint32_t& qhSlotStride [[buffer(17)]],
+    constant uint32_t& outputSlotStride [[buffer(18)]],
+    constant uint32_t& slots [[buffer(19)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float* row = state + ((uint64_t)h * vDim + r) * qkDim;
+    for (uint slot = 0; slot < slots; slot++) {
+        device const float* slotAlpha = alpha + (uint64_t)slot * alphaSlotStride;
+        device const float* slotBeta = beta + (uint64_t)slot * betaSlotStride;
+        device const float* slotKq = kq + (uint64_t)slot * kqSlotStride;
+        device const float* slotConv = conv + (uint64_t)slot * convSlotStride;
+        device const float* slotQh = qh + (uint64_t)slot * qhSlotStride;
+        device float* slotOut = output + (uint64_t)slot * outputSlotStride;
+        float a = slotAlpha[h];
+        for (uint c = 0; c < qkDim; c++) row[c] *= a;
+        for (uint j = 0; j < householder; j++) {
+            device const float* kj = slotKq + (uint64_t)(h * householder + j) * qkDim;
+            float u = 0.0f;
+            for (uint c = 0; c < qkDim; c++) u += row[c] * kj[c];
+            float delta = slotBeta[h * householder + j]
+                * (slotConv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+            for (uint c = 0; c < qkDim; c++) row[c] += delta * kj[c];
+        }
+        device const float* q = slotQh + (uint64_t)h * qkDim;
+        float dot = 0.0f;
+        for (uint c = 0; c < qkDim; c++) dot += row[c] * q[c];
+        slotOut[gid] = dot * scale;
+    }
+}
+
+/// The GDP Householder delta rule over a block, with the row state read and
+/// written as `float4` -- the same arithmetic in the same summation order as
+/// `nemo_gdp_householder_slots` (bit-identical: 0 output and 0 state
+/// differences over the published geometry), and 2.82x faster isolated
+/// (0.131 ms against 0.370 ms for a block of eight at 32 threads per
+/// threadgroup). The `float4` loads let the 128-wide row walk issue four
+/// values per instruction instead of one.
+kernel void nemo_gdp_householder_slots_vec4(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant uint32_t& alphaSlotStride [[buffer(13)]],
+    constant uint32_t& betaSlotStride [[buffer(14)]],
+    constant uint32_t& kqSlotStride [[buffer(15)]],
+    constant uint32_t& convSlotStride [[buffer(16)]],
+    constant uint32_t& qhSlotStride [[buffer(17)]],
+    constant uint32_t& outputSlotStride [[buffer(18)]],
+    constant uint32_t& slots [[buffer(19)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float* row = state + ((uint64_t)h * vDim + r) * qkDim;
+    uint q4 = qkDim / 4u;
+    for (uint slot = 0; slot < slots; slot++) {
+        device const float* slotAlpha = alpha + (uint64_t)slot * alphaSlotStride;
+        device const float* slotBeta = beta + (uint64_t)slot * betaSlotStride;
+        device const float* slotKq = kq + (uint64_t)slot * kqSlotStride;
+        device const float* slotConv = conv + (uint64_t)slot * convSlotStride;
+        device const float* slotQh = qh + (uint64_t)slot * qhSlotStride;
+        device float* slotOut = output + (uint64_t)slot * outputSlotStride;
+        float a = slotAlpha[h];
+        device float4* row4 = (device float4*)row;
+        for (uint c = 0; c < q4; c++) {
+            float4 v = row4[c];
+            row4[c] = v * a;
+        }
+        for (uint j = 0; j < householder; j++) {
+            device const float4* kj4 = (device const float4*)(
+                slotKq + (uint64_t)(h * householder + j) * qkDim);
+            float u = 0.0f;
+            for (uint c = 0; c < q4; c++) {
+                float4 rv = row4[c];
+                float4 kv = kj4[c];
+                u += rv.x * kv.x;
+                u += rv.y * kv.y;
+                u += rv.z * kv.z;
+                u += rv.w * kv.w;
+            }
+            float delta = slotBeta[h * householder + j]
+                * (slotConv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+            for (uint c = 0; c < q4; c++) {
+                float4 rv = row4[c];
+                float4 kv = kj4[c];
+                rv.x += delta * kv.x;
+                rv.y += delta * kv.y;
+                rv.z += delta * kv.z;
+                rv.w += delta * kv.w;
+                row4[c] = rv;
+            }
+        }
+        device const float4* q4p = (device const float4*)(slotQh + (uint64_t)h * qkDim);
+        float dot = 0.0f;
+        for (uint c = 0; c < q4; c++) {
+            float4 rv = row4[c];
+            float4 qv = q4p[c];
+            dot += rv.x * qv.x;
+            dot += rv.y * qv.y;
+            dot += rv.z * qv.z;
+            dot += rv.w * qv.w;
+        }
+        slotOut[gid] = dot * scale;
+    }
+}
+
+/// The GDP Householder delta rule over a block, with the 128-wide row state held
+/// in registers across every slot: loaded once and stored once per dispatch.
+///
+/// The float4 kernel re-reads and re-writes the row from device memory for each
+/// slot (eight times per block of eight); this one keeps the 32 `float4`s in
+/// registers. Bit-identical to `nemo_gdp_householder_slots_vec4` (0 output and
+/// 0 state bit differences) and 1.248x faster isolated (0.105 ms against 0.131
+/// ms for a block of eight at 32 threads per threadgroup).
+///
+/// The dispatch is guarded on the host: `qkDim` must be 128 (the published
+/// geometry), otherwise the kernel returns without writing and the host uses
+/// the general `nemo_gdp_householder_slots_vec4`.
+kernel void nemo_gdp_householder_slots_vec4_registers(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant uint32_t& alphaSlotStride [[buffer(13)]],
+    constant uint32_t& betaSlotStride [[buffer(14)]],
+    constant uint32_t& kqSlotStride [[buffer(15)]],
+    constant uint32_t& convSlotStride [[buffer(16)]],
+    constant uint32_t& qhSlotStride [[buffer(17)]],
+    constant uint32_t& outputSlotStride [[buffer(18)]],
+    constant uint32_t& slots [[buffer(19)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    if (qkDim != 128u) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float4* row4 = (device float4*)(state + ((uint64_t)h * vDim + r) * 128u);
+    float4 row[32];
+    for (uint c = 0; c < 32u; c++) row[c] = row4[c];
+    for (uint slot = 0; slot < slots; slot++) {
+        device const float* slotAlpha = alpha + (uint64_t)slot * alphaSlotStride;
+        device const float* slotBeta = beta + (uint64_t)slot * betaSlotStride;
+        device const float* slotKq = kq + (uint64_t)slot * kqSlotStride;
+        device const float* slotConv = conv + (uint64_t)slot * convSlotStride;
+        device const float* slotQh = qh + (uint64_t)slot * qhSlotStride;
+        device float* slotOut = output + (uint64_t)slot * outputSlotStride;
+        float a = slotAlpha[h];
+        for (uint c = 0; c < 32u; c++) row[c] = row[c] * a;
+        for (uint j = 0; j < householder; j++) {
+            device const float4* kj4 = (device const float4*)(
+                slotKq + (uint64_t)(h * householder + j) * 128u);
+            float u = 0.0f;
+            for (uint c = 0; c < 32u; c++) {
+                float4 rv = row[c];
+                float4 kv = kj4[c];
+                u += rv.x * kv.x;
+                u += rv.y * kv.y;
+                u += rv.z * kv.z;
+                u += rv.w * kv.w;
+            }
+            float delta = slotBeta[h * householder + j]
+                * (slotConv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+            for (uint c = 0; c < 32u; c++) {
+                float4 rv = row[c];
+                float4 kv = kj4[c];
+                rv.x += delta * kv.x;
+                rv.y += delta * kv.y;
+                rv.z += delta * kv.z;
+                rv.w += delta * kv.w;
+                row[c] = rv;
+            }
+        }
+        device const float4* q4p = (device const float4*)(slotQh + (uint64_t)h * 128u);
+        float dot = 0.0f;
+        for (uint c = 0; c < 32u; c++) {
+            float4 rv = row[c];
+            float4 qv = q4p[c];
+            dot += rv.x * qv.x;
+            dot += rv.y * qv.y;
+            dot += rv.z * qv.z;
+            dot += rv.w * qv.w;
+        }
+        slotOut[gid] = dot * scale;
+    }
+    for (uint c = 0; c < 32u; c++) row4[c] = row[c];
+}
+
+kernel void nemo_gdp_householder(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float* row = state + ((uint64_t)h * vDim + r) * qkDim;
+    float a = alpha[h];
+    for (uint c = 0; c < qkDim; c++) row[c] *= a;
+    for (uint j = 0; j < householder; j++) {
+        device const float* kj = kq + (uint64_t)(h * householder + j) * qkDim;
+        float u = 0.0f;
+        for (uint c = 0; c < qkDim; c++) u += row[c] * kj[c];
+        float delta = beta[h * householder + j]
+            * (conv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+        for (uint c = 0; c < qkDim; c++) row[c] += delta * kj[c];
+    }
+    device const float* q = qh + (uint64_t)h * qkDim;
+    float dot = 0.0f;
+    for (uint c = 0; c < qkDim; c++) dot += row[c] * q[c];
+    output[gid] = dot * scale;
+}
+
+/// The GDP's gated RMSNorm: `gated = out * silu(gate)`, RMS over the head's
+/// `vDim` values, `bf16(gated * inv * o_norm)`. One threadgroup per head.
+kernel void nemo_gdp_gated_norm(
+    device const float* output [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const uchar* normWeight [[buffer(2)]],
+    constant uint64_t& normWeightOffset [[buffer(3)]],
+    device float* normed [[buffer(4)]],
+    constant uint32_t& vDim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint base = h * vDim;
+    float sum = 0.0f;
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float g = output[base + i] * (gate[base + i] * (1.0f / (1.0f + exp(-gate[base + i]))));
+        normed[base + i] = g;
+        sum += g * g;
+    }
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)vDim + eps);
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)(base + i) * 2u);
+        normed[base + i] = nemo_round_bf16(normed[base + i] * inv * gain);
+    }
+}
+
+/// The GDP's gated RMSNorm over `slots` positions, ONE THREADGROUP PER
+/// (position, head) in a single dispatch.
+///
+/// The per-position form was one dispatch of `vHeads` threadgroups per slot --
+/// 8,192 launches over a 256-position prefill. It reads only the Householder's
+/// output and the gate, so it is independent per position and can sit outside
+/// the recurrent loop; the three buffers are slot-major, so the slot is the
+/// high part of the threadgroup index. A decode position is `slots = 1`.
+kernel void nemo_gdp_gated_norm_slots(
+    device const float* output [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const uchar* normWeight [[buffer(2)]],
+    constant uint64_t& normWeightOffset [[buffer(3)]],
+    device float* normed [[buffer(4)]],
+    constant uint32_t& vDim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    constant uint32_t& headsPerSlot [[buffer(7)]],
+    constant uint32_t& slotStride [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint slot = gid / headsPerSlot;
+    if (slot >= slots) return;
+    uint h = gid % headsPerSlot;
+    uint base = slot * slotStride + h * vDim;
+    float sum = 0.0f;
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float g = output[base + i] * (gate[base + i] * (1.0f / (1.0f + exp(-gate[base + i]))));
+        normed[base + i] = g;
+        sum += g * g;
+    }
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)vDim + eps);
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)(h * vDim + i) * 2u);
+        normed[base + i] = nemo_round_bf16(normed[base + i] * inv * gain);
+    }
+}
+
+/// LayerNorm with bias (the indexer's two norms).
+kernel void nemo_layer_norm(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device const uchar* bias [[buffer(3)]],
+    constant uint64_t& biasOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += input[i];
+    float mean = threadgroup_reduce_sum(sum, shared, tid, tgSize) / (float)dim;
+    float variance = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) {
+        float d = input[i] - mean;
+        variance += d * d;
+    }
+    float var = threadgroup_reduce_sum(variance, shared, tid, tgSize) / (float)dim;
+    float inv = 1.0f / sqrt(var + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float w = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        float b = read_bf16_unaligned(bias + biasOffset + (uint64_t)i * 2u);
+        output[i] = (input[i] - mean) * inv * w + b;
+    }
+}
+
+/// LayerNorm with bias over `slots` positions, ONE THREADGROUP PER SLOT.
+///
+/// The per-position form dispatched this once per slot -- 4,096 launches over
+/// a 256-position prefill (the indexer's two norms, 8 sparse blocks x 2 x
+/// `slots`). Both buffers are slot-major, so the slot is a byte offset and
+/// every threadgroup still owns its own reduction and its own `shared` array.
+/// A decode position is `slots = 1`.
+kernel void nemo_layer_norm_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device const uchar* bias [[buffer(3)]],
+    constant uint64_t& biasOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    constant uint32_t& stride [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* in = input + (uint64_t)slot * stride;
+    device float* out = output + (uint64_t)slot * stride;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += in[i];
+    float mean = threadgroup_reduce_sum(sum, shared, tid, tgSize) / (float)dim;
+    float variance = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) {
+        float d = in[i] - mean;
+        variance += d * d;
+    }
+    float var = threadgroup_reduce_sum(variance, shared, tid, tgSize) / (float)dim;
+    float inv = 1.0f / sqrt(var + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float w = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        float b = read_bf16_unaligned(bias + biasOffset + (uint64_t)i * 2u);
+        out[i] = (in[i] - mean) * inv * w + b;
+    }
+}
+
+/// RMSNorm with a BF16 gain, output rounded to BF16 (the routed-expert norm).
+kernel void nemo_rms_norm(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint32_t& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += input[i] * input[i];
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)dim + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float gain = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        output[i] = nemo_round_bf16(input[i] * inv * gain);
+    }
+}
+
+/// The RMSNorm over `slots` vectors of `dim` floats, ONE THREADGROUP PER
+/// POSITION in a single dispatch.
+///
+/// The routed norm ran once per position -- 7,168 dispatches over a
+/// 256-position prefill, each one threadgroup of 256 on a 40-core GPU. Both
+/// buffers are slot-major, so the slot is a byte offset and every threadgroup
+/// still owns its own reduction and its own `shared` array. A decode position
+/// is `slots = 1`.
+kernel void nemo_rms_norm_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint32_t& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant uint32_t& stride [[buffer(6)]],
+    constant uint32_t& slots [[buffer(7)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* in = input + (uint64_t)slot * stride;
+    device float* out = output + (uint64_t)slot * stride;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += in[i] * in[i];
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)dim + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float gain = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        out[i] = nemo_round_bf16(in[i] * inv * gain);
+    }
+}
+
+/// The clamped squared ReLU, in place: `bf16(relu(clampScale * tanh(x /
+/// clampScale))^2)`. The rounding is at the OUTPUT, which is what the
+/// reference's `_clamped_relu2_kernel` does.
+kernel void nemo_clamped_relu2(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    constant float& clampScale [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float clamped = clampScale * tanh(values[gid] / clampScale);
+    float relu = max(0.0f, clamped);
+    values[gid] = nemo_round_bf16(relu * relu);
+}
+
+/// The clamped squared ReLU over `slots` vectors of `count` floats, in place,
+/// in ONE dispatch.
+///
+/// The shared expert and the dense FFN each apply this once per position --
+/// 8,192 dispatches over a 256-position prefill. The vectors are independent
+/// and the buffer is slot-major, so the slot is the high part of the flat
+/// index. A decode position is `slots = 1`.
+kernel void nemo_clamped_relu2_slots(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    constant float& clampScale [[buffer(2)]],
+    constant uint32_t& stride [[buffer(3)]],
+    constant uint32_t& slots [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    uint64_t index = (uint64_t)slot * stride + i;
+    float clamped = clampScale * tanh(values[index] / clampScale);
+    float relu = max(0.0f, clamped);
+    values[index] = nemo_round_bf16(relu * relu);
+}
+
+/// The indexer's causal scores: `sum_h ReLU(q_h . k_p) * (w_h * weightsScale)`.
+kernel void nemo_indexer_scores(
+    device const float* indexerQ [[buffer(0)]],
+    device const float* indexerK [[buffer(1)]],
+    device const float* indexerW [[buffer(2)]],
+    constant uint32_t& nHeads [[buffer(3)]],
+    constant uint32_t& headDim [[buffer(4)]],
+    constant uint32_t& count [[buffer(5)]],
+    constant float& weightsScale [[buffer(6)]],
+    device float* scores [[buffer(7)]],
+    uint p [[thread_position_in_grid]]
+) {
+    if (p >= count) return;
+    device const float* k = indexerK + (uint64_t)p * headDim;
+    float total = 0.0f;
+    for (uint h = 0; h < nHeads; h++) {
+        device const float* q = indexerQ + (uint64_t)h * headDim;
+        float dot = 0.0f;
+        for (uint d = 0; d < headDim; d++) dot += q[d] * k[d];
+        total += max(0.0f, dot) * (indexerW[h] * weightsScale);
+    }
+    scores[p] = total;
+}
+
+/// The sparse attention's logits over the selected rows, one thread per
+/// (head, selected row).
+kernel void nemo_sparse_attention_scores(
+    device const float* q [[buffer(0)]],
+    device const float* kCache [[buffer(1)]],
+    device const int* selected [[buffer(2)]],
+    constant uint32_t& nHeads [[buffer(3)]],
+    constant uint32_t& headDim [[buffer(4)]],
+    constant uint32_t& selectedCount [[buffer(5)]],
+    constant float& scale [[buffer(6)]],
+    device float* logits [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    // `selectedCount` is a runtime constant: dividing by zero is undefined in
+    // MSL (the guard on `h` came AFTER the division), so an empty selection
+    // returned garbage or trapped. Nothing to score when it is zero.
+    if (selectedCount == 0u) return;
+    uint h = gid / selectedCount;
+    uint i = gid % selectedCount;
+    if (h >= nHeads) return;
+    uint p = (uint)selected[i];
+    device const float* qh = q + (uint64_t)h * headDim;
+    device const float* kp = kCache + (uint64_t)p * headDim;
+    float dot = 0.0f;
+    for (uint d = 0; d < headDim; d++) dot += qh[d] * kp[d];
+    logits[(uint64_t)h * selectedCount + i] = dot * scale;
+}
+
+/// Row-wise softmax, one threadgroup per row.
+kernel void nemo_softmax_rows(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    device float* rowValues = values + (uint64_t)row * count;
+    float localMax = -INFINITY;
+    for (uint i = tid; i < count; i += tgSize) localMax = max(localMax, rowValues[i]);
+    float maxValue = threadgroup_reduce_max(localMax, shared, tid, tgSize);
+    float localSum = 0.0f;
+    for (uint i = tid; i < count; i += tgSize) {
+        float e = exp(rowValues[i] - maxValue);
+        rowValues[i] = e;
+        localSum += e;
+    }
+    float total = threadgroup_reduce_sum(localSum, shared, tid, tgSize);
+    float inv = 1.0f / total;
+    for (uint i = tid; i < count; i += tgSize) rowValues[i] *= inv;
+}
+
+/// The sparse attention's weighted sum of the selected V rows, one thread per
+/// (head, dim).
+kernel void nemo_sparse_attention_values(
+    device const float* weights [[buffer(0)]],
+    device const float* vCache [[buffer(1)]],
+    device const int* selected [[buffer(2)]],
+    constant uint32_t& nHeads [[buffer(3)]],
+    constant uint32_t& headDim [[buffer(4)]],
+    constant uint32_t& selectedCount [[buffer(5)]],
+    device float* attention [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint h = gid / headDim;
+    uint d = gid % headDim;
+    if (h >= nHeads) return;
+    device const float* w = weights + (uint64_t)h * selectedCount;
+    float total = 0.0f;
+    for (uint i = 0; i < selectedCount; i++) {
+        uint p = (uint)selected[i];
+        total += w[i] * vCache[(uint64_t)p * headDim + d];
+    }
+    attention[(uint64_t)h * headDim + d] = total;
+}
+
+/// The sparse attention's weighted sum of the selected V rows, one threadgroup
+/// per (head, dim) with the lanes striding the selected rows.
+///
+/// `nemo_sparse_attention_values` gives one thread a whole (head, dim) output:
+/// 16 heads x 256 dims = 4,096 threads, each looping over every selected row
+/// (2,048 at the published top-k) with a dependent load per iteration, and a
+/// warp's lanes are then a full row apart. Measured isolated at 186 GB/s on a
+/// GPU that does 550 GB/s on a coalesced GEMV.
+///
+/// Here a threadgroup owns one (head, dim) and lane l takes rows l, l + lanes,
+/// ... so a warp reads 32 adjacent selected rows' same column -- one sector per
+/// lane instead of 32 sectors per 32 bytes requested -- and the partials reduce
+/// with one `simd_sum` plus a lane-0 pass. Buffer indices match the one-thread
+/// form.
+///
+/// Grid: (nHeads * headDim, 1, 1), one threadgroup per output element.
+/// `[[threadgroup(0)]]` needs one float per 32 lanes.
+kernel void nemo_sparse_attention_values_rows(
+    device const float* weights [[buffer(0)]],
+    device const float* vCache [[buffer(1)]],
+    device const int* selected [[buffer(2)]],
+    constant uint32_t& nHeads [[buffer(3)]],
+    constant uint32_t& headDim [[buffer(4)]],
+    constant uint32_t& selectedCount [[buffer(5)]],
+    device float* attention [[buffer(6)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = gid / headDim;
+    uint d = gid % headDim;
+    if (h >= nHeads) return;
+    device const float* w = weights + (uint64_t)h * selectedCount;
+    float total = 0.0f;
+    for (uint i = lane; i < selectedCount; i += laneCount) {
+        uint p = (uint)selected[i];
+        total += w[i] * vCache[(uint64_t)p * headDim + d];
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        attention[(uint64_t)h * headDim + d] = sum;
+    }
+}
+
+/// Copies `count` floats from `source` to `destination + destinationOffset`.
+kernel void nemo_store_row(
+    device const float* source [[buffer(0)]],
+    device float* destination [[buffer(1)]],
+    constant uint32_t& destinationOffset [[buffer(2)]],
+    constant uint32_t& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    destination[destinationOffset + gid] = source[gid];
+}
+
+/// `slots` rows of `count` floats copied in ONE dispatch: row `slot` goes from
+/// `source + slot * sourceSlotStride` to
+/// `destination + destinationOffset + slot * destinationSlotStride`.
+///
+/// The sparse block writes three cache rows per position (K, V and the
+/// indexer's K) -- 13,312 dispatches over a 256-position prefill, one per row
+/// per position. The rows are independent (each position's destination is its
+/// own cache row), so the slot is the high part of the flat index and the
+/// arithmetic is a copy either way. A decode position is `slots = 1`.
+kernel void nemo_store_rows(
+    device const float* source [[buffer(0)]],
+    device float* destination [[buffer(1)]],
+    constant uint32_t& destinationOffset [[buffer(2)]],
+    constant uint32_t& count [[buffer(3)]],
+    constant uint32_t& sourceSlotStride [[buffer(4)]],
+    constant uint32_t& destinationSlotStride [[buffer(5)]],
+    constant uint32_t& slots [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    destination[destinationOffset + (uint64_t)slot * destinationSlotStride + i] =
+        source[(uint64_t)slot * sourceSlotStride + i];
+}
+
+/// The MoE router: `scores = sigmoid(logits)`, `keys = scores + bias`, take the
+/// top `k` by (key desc, index asc), renormalize the SELECTED scores and scale
+/// by `routedScale`.
+///
+/// The selection is a PARALLEL argmax over the threadgroup, one round per rank.
+/// The one-thread form this replaces ran `topK * numExperts` comparisons on a
+/// single lane against threadgroup memory -- 5,120 dependent loads for the
+/// published 512 experts and top-10 -- and measured 0.208 ms per call, i.e.
+/// 5.8 ms of a decode position across the 28 MoE blocks. Each round now scans
+/// the experts strided across the lanes, reduces with `simd_max` on the key and
+/// `simd_min` on the index among the lanes that hold it, and strikes the winner
+/// out of `keys` before the next round.
+///
+/// The tie-break is the host's total order exactly: a tie picks the LOWER
+/// expert index, which `simd_min` over `key == bestKey` gives without needing
+/// the lower lane to win.
+///
+/// `[[threadgroup(0)]]` needs `2 * numExperts` floats for the scores and keys,
+/// plus 32 floats and 32 uints for the cross-warp reduction.
+kernel void nemo_moe_router(
+    device const float* logits [[buffer(0)]],
+    device const float* biases [[buffer(1)]],
+    constant uint64_t& biasOffset [[buffer(2)]],
+    device int* selected [[buffer(3)]],
+    device float* weights [[buffer(4)]],
+    constant uint32_t& numExperts [[buffer(5)]],
+    constant uint32_t& topK [[buffer(6)]],
+    constant float& routedScale [[buffer(7)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float* scores = shared;
+    threadgroup float* keys = shared + numExperts;
+    threadgroup float* warpKey = keys + numExperts;
+    threadgroup uint* warpIndex = (threadgroup uint*)(warpKey + 32);
+    device const uchar* biasBytes = (device const uchar*)biases + biasOffset;
+    for (uint e = tid; e < numExperts; e += tgSize) {
+        float s = 1.0f / (1.0f + exp(-logits[e]));
+        scores[e] = s;
+        // Byte-addressed, unaligned: the router bias is an F32 tensor at a
+        // safetensors offset that need not be 4-byte aligned.
+        keys[e] = s + read_f32_unaligned(biasBytes + (uint64_t)e * 4u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t simdCount = (tgSize + 31u) / 32u;
+    uint32_t count = min(topK, numExperts);
+    float weightSum = 0.0f;
+    for (uint i = 0; i < count; i++) {
+        // Each lane's best over its strided slice, with the same comparison the
+        // one-thread scan used so a NaN never wins and a tie takes the lower id.
+        float bestKey = -INFINITY;
+        uint bestIndex = 0xFFFFFFFFu;
+        for (uint e = tid; e < numExperts; e += tgSize) {
+            float key = keys[e];
+            if (key > bestKey || (key == bestKey && e < bestIndex)) {
+                bestKey = key;
+                bestIndex = e;
+            }
+        }
+        float laneKey = simd_max(bestKey);
+        uint laneIndex = simd_min(bestKey == laneKey ? bestIndex : 0xFFFFFFFFu);
+        if (laneInSimd == 0u) {
+            warpKey[simdIdx] = laneKey;
+            warpIndex[simdIdx] = laneIndex;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float topKey = -INFINITY;
+            uint topIndex = 0xFFFFFFFFu;
+            for (uint w = 0; w < simdCount; w++) {
+                float key = warpKey[w];
+                uint index = warpIndex[w];
+                if (key > topKey || (key == topKey && index < topIndex)) {
+                    topKey = key;
+                    topIndex = index;
+                }
+            }
+            // Every remaining candidate was unusable (no finite key at all), so
+            // the sentinel is all the reduction could return. It must not reach
+            // the caller as an expert index: expert 0 is in range and
+            // deterministic, and the weights stay 0 below.
+            if (topIndex == 0xFFFFFFFFu) topIndex = 0u;
+            selected[i] = (int)topIndex;
+            weightSum += scores[topIndex];
+            keys[topIndex] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        for (uint i = 0; i < count; i++) {
+            weights[i] = scores[selected[i]] / weightSum * routedScale;
+        }
+    }
+}
+
+/// The MoE router over a whole BLOCK of positions: ONE THREADGROUP PER SLOT.
+///
+/// The per-position form dispatched this once per slot with a single
+/// threadgroup -- 7,168 launches over a 256-position prefill, each one two
+/// warps on a 40-core GPU. The selection is independent per position (the
+/// logits are slot-major and the bias is shared), so `slots` threadgroups in
+/// one dispatch is the same arithmetic: every threadgroup still owns its own
+/// `scores`/`keys` staging and its own reduction, and the slot is a byte
+/// offset into the three slot-major buffers.
+///
+/// `[[threadgroup(0)]]` is per threadgroup, so the staging length is the same
+/// 2 * numExperts floats plus the 32 + 32 cross-warp reduction as before.
+kernel void nemo_moe_router_slots(
+    device const float* logits [[buffer(0)]],
+    device const float* biases [[buffer(1)]],
+    constant uint64_t& biasOffset [[buffer(2)]],
+    device int* selected [[buffer(3)]],
+    device float* weights [[buffer(4)]],
+    constant uint32_t& numExperts [[buffer(5)]],
+    constant uint32_t& topK [[buffer(6)]],
+    constant float& routedScale [[buffer(7)]],
+    constant uint32_t& logitsSlotStride [[buffer(8)]],
+    constant uint32_t& selectedSlotStride [[buffer(9)]],
+    constant uint32_t& weightsSlotStride [[buffer(10)]],
+    constant uint32_t& slots [[buffer(11)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* slotLogits = logits + (uint64_t)slot * logitsSlotStride;
+    device int* slotSelected = selected + (uint64_t)slot * selectedSlotStride;
+    device float* slotWeights = weights + (uint64_t)slot * weightsSlotStride;
+    threadgroup float* scores = shared;
+    threadgroup float* keys = shared + numExperts;
+    threadgroup float* warpKey = keys + numExperts;
+    threadgroup uint* warpIndex = (threadgroup uint*)(warpKey + 32);
+    device const uchar* biasBytes = (device const uchar*)biases + biasOffset;
+    for (uint e = tid; e < numExperts; e += tgSize) {
+        float s = 1.0f / (1.0f + exp(-slotLogits[e]));
+        scores[e] = s;
+        // Byte-addressed, unaligned (see nemo_moe_router).
+        keys[e] = s + read_f32_unaligned(biasBytes + (uint64_t)e * 4u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t simdCount = (tgSize + 31u) / 32u;
+    uint32_t count = min(topK, numExperts);
+    float weightSum = 0.0f;
+    for (uint i = 0; i < count; i++) {
+        float bestKey = -INFINITY;
+        uint bestIndex = 0xFFFFFFFFu;
+        for (uint e = tid; e < numExperts; e += tgSize) {
+            float key = keys[e];
+            if (key > bestKey || (key == bestKey && e < bestIndex)) {
+                bestKey = key;
+                bestIndex = e;
+            }
+        }
+        float laneKey = simd_max(bestKey);
+        uint laneIndex = simd_min(bestKey == laneKey ? bestIndex : 0xFFFFFFFFu);
+        if (laneInSimd == 0u) {
+            warpKey[simdIdx] = laneKey;
+            warpIndex[simdIdx] = laneIndex;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float topKey = -INFINITY;
+            uint topIndex = 0xFFFFFFFFu;
+            for (uint w = 0; w < simdCount; w++) {
+                float key = warpKey[w];
+                uint index = warpIndex[w];
+                if (key > topKey || (key == topKey && index < topIndex)) {
+                    topKey = key;
+                    topIndex = index;
+                }
+            }
+            if (topIndex == 0xFFFFFFFFu) topIndex = 0u;
+            slotSelected[i] = (int)topIndex;
+            weightSum += scores[topIndex];
+            keys[topIndex] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        for (uint i = 0; i < count; i++) {
+            slotWeights[i] = scores[slotSelected[i]] / weightSum * routedScale;
+        }
+    }
+}
+
+/// MXFP4 GEMV: `y[row] = dot(W[row], x)`, W packed two nibbles per byte with
+/// one e8m0 scale per 32 logical columns.
+kernel void nemo_mxfp4_gemv(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    uint row [[thread_position_in_grid]]
+) {
+    if (row >= outDim) return;
+    // The block rule is 32 logical columns: a width that is not a multiple of
+    // 32 has no e8m0 scale for its tail, and `inDim / 32` silently dropped it.
+    // The config refuses such a width; this is the kernel's own guard.
+    if (inDim % 32u != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = 0; b < blocks; b++) {
+        float blockScale = decode_e8m0_scale(s[b]);
+        uint baseByte = b * 16u;
+        uint baseValue = b * 32u;
+        float blockDot = 0.0f;
+        for (uint i = 0; i < 16u; i++) {
+            uchar packed = w[baseByte + i];
+            blockDot += dsv41_unpack_e2m1(packed & 0x0F) * input[baseValue + i * 2u];
+            blockDot += dsv41_unpack_e2m1((packed >> 4) & 0x0F) * input[baseValue + i * 2u + 1u];
+        }
+        total += blockDot * blockScale;
+    }
+    output[row] = total;
+}
+
+/// MXFP4 down projection accumulate: `y[row] += routingWeight * dot(W[row], x)`.
+kernel void nemo_mxfp4_down_accumulate(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    constant float& routingWeight [[buffer(8)]],
+    uint row [[thread_position_in_grid]]
+) {
+    if (row >= outDim) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = 0; b < blocks; b++) {
+        float blockScale = decode_e8m0_scale(s[b]);
+        uint baseByte = b * 16u;
+        uint baseValue = b * 32u;
+        float blockDot = 0.0f;
+        for (uint i = 0; i < 16u; i++) {
+            uchar packed = w[baseByte + i];
+            blockDot += dsv41_unpack_e2m1(packed & 0x0F) * input[baseValue + i * 2u];
+            blockDot += dsv41_unpack_e2m1((packed >> 4) & 0x0F) * input[baseValue + i * 2u + 1u];
+        }
+        total += blockDot * blockScale;
+    }
+    output[row] += routingWeight * total;
+}
+
+
+/// Reads four consecutive bytes without assuming alignment.
+///
+/// The checkpoint's tensor offsets are only 2-byte aligned (the safetensors
+/// header puts `layers.12.experts.0.w1.weight` at 4371083914, i.e. 10 mod 16),
+/// so a direct `uchar4*` load from a row base would be misaligned and read
+/// garbage on Apple GPUs -- the same trap `load_ushort4_unaligned` documents.
+inline uchar4 nemo_load_uchar4_unaligned(device const uchar* p) {
+    return uchar4(p[0], p[1], p[2], p[3]);
+}
+
+/// One MXFP4 block's dot product: 16 packed bytes (32 values, low nibble =
+/// even index) against 32 input floats, scaled by the block's e8m0 byte.
+///
+/// Two accumulator pairs, because the 32 products of a block are a dependent
+/// chain in one register otherwise -- the defect the attention dot paid for
+/// (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #17").
+inline float nemo_mxfp4_block_dot(
+    device const uchar* w, device const float* x, uchar scaleByte
+) {
+    uchar4 b0 = nemo_load_uchar4_unaligned(w + 0);
+    uchar4 b1 = nemo_load_uchar4_unaligned(w + 4);
+    uchar4 b2 = nemo_load_uchar4_unaligned(w + 8);
+    uchar4 b3 = nemo_load_uchar4_unaligned(w + 12);
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    a0 += dsv41_unpack_e2m1(b0.x & 0x0F) * x[0];
+    a1 += dsv41_unpack_e2m1((b0.x >> 4) & 0x0F) * x[1];
+    a0 += dsv41_unpack_e2m1(b0.y & 0x0F) * x[2];
+    a1 += dsv41_unpack_e2m1((b0.y >> 4) & 0x0F) * x[3];
+    a0 += dsv41_unpack_e2m1(b0.z & 0x0F) * x[4];
+    a1 += dsv41_unpack_e2m1((b0.z >> 4) & 0x0F) * x[5];
+    a0 += dsv41_unpack_e2m1(b0.w & 0x0F) * x[6];
+    a1 += dsv41_unpack_e2m1((b0.w >> 4) & 0x0F) * x[7];
+    a0 += dsv41_unpack_e2m1(b1.x & 0x0F) * x[8];
+    a1 += dsv41_unpack_e2m1((b1.x >> 4) & 0x0F) * x[9];
+    a0 += dsv41_unpack_e2m1(b1.y & 0x0F) * x[10];
+    a1 += dsv41_unpack_e2m1((b1.y >> 4) & 0x0F) * x[11];
+    a0 += dsv41_unpack_e2m1(b1.z & 0x0F) * x[12];
+    a1 += dsv41_unpack_e2m1((b1.z >> 4) & 0x0F) * x[13];
+    a0 += dsv41_unpack_e2m1(b1.w & 0x0F) * x[14];
+    a1 += dsv41_unpack_e2m1((b1.w >> 4) & 0x0F) * x[15];
+    a0 += dsv41_unpack_e2m1(b2.x & 0x0F) * x[16];
+    a1 += dsv41_unpack_e2m1((b2.x >> 4) & 0x0F) * x[17];
+    a0 += dsv41_unpack_e2m1(b2.y & 0x0F) * x[18];
+    a1 += dsv41_unpack_e2m1((b2.y >> 4) & 0x0F) * x[19];
+    a0 += dsv41_unpack_e2m1(b2.z & 0x0F) * x[20];
+    a1 += dsv41_unpack_e2m1((b2.z >> 4) & 0x0F) * x[21];
+    a0 += dsv41_unpack_e2m1(b2.w & 0x0F) * x[22];
+    a1 += dsv41_unpack_e2m1((b2.w >> 4) & 0x0F) * x[23];
+    a0 += dsv41_unpack_e2m1(b3.x & 0x0F) * x[24];
+    a1 += dsv41_unpack_e2m1((b3.x >> 4) & 0x0F) * x[25];
+    a0 += dsv41_unpack_e2m1(b3.y & 0x0F) * x[26];
+    a1 += dsv41_unpack_e2m1((b3.y >> 4) & 0x0F) * x[27];
+    a0 += dsv41_unpack_e2m1(b3.z & 0x0F) * x[28];
+    a1 += dsv41_unpack_e2m1((b3.z >> 4) & 0x0F) * x[29];
+    a0 += dsv41_unpack_e2m1(b3.w & 0x0F) * x[30];
+    a1 += dsv41_unpack_e2m1((b3.w >> 4) & 0x0F) * x[31];
+    return (a0 + a1) * decode_e8m0_scale(scaleByte);
+}
+
+/// MXFP4 GEMV, one threadgroup per output row.
+///
+/// `nemo_mxfp4_gemv` gives one thread a whole output row, so the grid is only
+/// `outDim` threads tall: 4,096 for an expert's w1 and 768 for its w2, i.e. 16
+/// and 3 threadgroups of 256 on a 40-core GPU. A warp's lanes are then a full
+/// row apart, so 32 lanes touch 32 sectors per 32 bytes requested, and each
+/// thread walks its whole row as one dependent chain (128 blocks for w2).
+/// Measured isolated on the published checkpoint: w1 65 GB/s, w2 17 GB/s,
+/// against 550 GB/s for the same GPU on `bf16_gemv_rows`.
+///
+/// Here a threadgroup owns one output row and lane `l` takes blocks `l,
+/// l + lanes, ...`, so a warp reads 32 adjacent 16-byte blocks -- one 512-byte
+/// window per step -- and the partials reduce with one `simd_sum` plus a
+/// lane-0 pass. Buffer indices match the one-thread form, so a caller swaps the
+/// pipeline and the dispatch shape and nothing else.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row. `[[threadgroup(0)]]`
+/// needs one float per 32 lanes.
+kernel void nemo_mxfp4_gemv_rows(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = lane; b < blocks; b += laneCount) {
+        total += nemo_mxfp4_block_dot(w + b * 16u, input + b * 32u, s[b]);
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        output[row] = sum;
+    }
+}
+
+/// The MXFP4 block dot with the weight bytes ALREADY in registers.
+///
+/// `nemo_mxfp4_block_dot` loads the 16 weight bytes itself. The slot kernels
+/// below read one weight block for up to eight positions, so the load is
+/// hoisted out of the slot loop and this is the arithmetic half. The
+/// accumulation order is `nemo_mxfp4_block_dot`'s exactly -- two accumulator
+/// pairs, low nibble first -- so a slot's result is bit-identical to the
+/// per-position kernel's (verified 0/32,768 differ for slot counts 1..8).
+inline float nemo_mxfp4_block_dot_loaded(
+    uchar4 b0, uchar4 b1, uchar4 b2, uchar4 b3,
+    device const float* x, uchar scaleByte
+) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    a0 += dsv41_unpack_e2m1(b0.x & 0x0F) * x[0];
+    a1 += dsv41_unpack_e2m1((b0.x >> 4) & 0x0F) * x[1];
+    a0 += dsv41_unpack_e2m1(b0.y & 0x0F) * x[2];
+    a1 += dsv41_unpack_e2m1((b0.y >> 4) & 0x0F) * x[3];
+    a0 += dsv41_unpack_e2m1(b0.z & 0x0F) * x[4];
+    a1 += dsv41_unpack_e2m1((b0.z >> 4) & 0x0F) * x[5];
+    a0 += dsv41_unpack_e2m1(b0.w & 0x0F) * x[6];
+    a1 += dsv41_unpack_e2m1((b0.w >> 4) & 0x0F) * x[7];
+    a0 += dsv41_unpack_e2m1(b1.x & 0x0F) * x[8];
+    a1 += dsv41_unpack_e2m1((b1.x >> 4) & 0x0F) * x[9];
+    a0 += dsv41_unpack_e2m1(b1.y & 0x0F) * x[10];
+    a1 += dsv41_unpack_e2m1((b1.y >> 4) & 0x0F) * x[11];
+    a0 += dsv41_unpack_e2m1(b1.z & 0x0F) * x[12];
+    a1 += dsv41_unpack_e2m1((b1.z >> 4) & 0x0F) * x[13];
+    a0 += dsv41_unpack_e2m1(b1.w & 0x0F) * x[14];
+    a1 += dsv41_unpack_e2m1((b1.w >> 4) & 0x0F) * x[15];
+    a0 += dsv41_unpack_e2m1(b2.x & 0x0F) * x[16];
+    a1 += dsv41_unpack_e2m1((b2.x >> 4) & 0x0F) * x[17];
+    a0 += dsv41_unpack_e2m1(b2.y & 0x0F) * x[18];
+    a1 += dsv41_unpack_e2m1((b2.y >> 4) & 0x0F) * x[19];
+    a0 += dsv41_unpack_e2m1(b2.z & 0x0F) * x[20];
+    a1 += dsv41_unpack_e2m1((b2.z >> 4) & 0x0F) * x[21];
+    a0 += dsv41_unpack_e2m1(b2.w & 0x0F) * x[22];
+    a1 += dsv41_unpack_e2m1((b2.w >> 4) & 0x0F) * x[23];
+    a0 += dsv41_unpack_e2m1(b3.x & 0x0F) * x[24];
+    a1 += dsv41_unpack_e2m1((b3.x >> 4) & 0x0F) * x[25];
+    a0 += dsv41_unpack_e2m1(b3.y & 0x0F) * x[26];
+    a1 += dsv41_unpack_e2m1((b3.y >> 4) & 0x0F) * x[27];
+    a0 += dsv41_unpack_e2m1(b3.z & 0x0F) * x[28];
+    a1 += dsv41_unpack_e2m1((b3.z >> 4) & 0x0F) * x[29];
+    a0 += dsv41_unpack_e2m1(b3.w & 0x0F) * x[30];
+    a1 += dsv41_unpack_e2m1((b3.w >> 4) & 0x0F) * x[31];
+    return (a0 + a1) * decode_e8m0_scale(scaleByte);
+}
+
+/// The MXFP4 GEMV over a block of positions, weight-stationary, for a
+/// COMPILE-TIME slot count.
+///
+/// `nemo_mxfp4_gemv_rows` gives a threadgroup one output row for ONE position,
+/// so a block of eight positions reads the same expert's weight row eight
+/// times. A block of eight positions shares 41.3% of its (block, expert) pairs
+/// (`NemoChonkExpertReuseTests`).
+///
+/// In situ the win is 1.016x of the blocked prefill rather than the isolated
+/// 1.19-1.48x: the per-position kernel's re-reads of the same expert are L2
+/// hits (1.14x a cold read, measured), so this saves dispatch count and
+/// almost no DRAM. The routed experts are 40.2% of the wall, measured by
+/// skipping them (`skipsRoutedExperts`), not the 61% a stage label covering
+/// the whole MoE body suggested.
+///
+/// Here a threadgroup owns one output row and streams it ONCE for every
+/// position in the block that routes to this expert. `slotIndices` names those
+/// positions (their place in the slot-major working buffers) and `S` is how
+/// many there are. The accumulation order is `nemo_mxfp4_gemv_rows`'s exactly
+/// -- the same per-block dot, the same `simd_sum` and the same lane-0 pass --
+/// so a slot's output is bit-identical to the per-position kernel's.
+///
+/// `S` is a template parameter rather than a runtime `slotCount` because the
+/// runtime form is SLOWER than the per-position kernel at one slot (0.68x):
+/// the eight `if (i < slotCount)` guards are in the inner loop and the
+/// accumulator array does not stay in registers. With `S` known the guards
+/// vanish, the loop unrolls, and the weight load hoists out of the slot loop
+/// -- measured 1.19-1.48x (w1) and 0.99-1.58x (w2) over the per-position
+/// kernel for slot counts 1..8, so the host dispatches this form at EVERY
+/// count and the per-position kernel is left for the dense projections.
+///
+/// Buffer indices 0-7 match `nemo_mxfp4_gemv_rows`; `slotIndices` is 8.
+/// `[[threadgroup(0)]]` needs `S` floats per 32 lanes.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row.
+template <int S>
+inline void nemo_mxfp4_gemv_slots_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices,
+    threadgroup float* partials,
+    uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    // One accumulator per slot, and the slot indices in registers: both are
+    // indexed by the compile-time bound, so both stay in registers.
+    float acc[S];
+    int index[S];
+    for (int i = 0; i < S; i++) { acc[i] = 0.0f; index[i] = slotIndices[i]; }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)index[i] * outDim + row] = sum;
+        }
+    }
+}
+
+/// The MXFP4 down projection over a block of positions, weight-stationary,
+/// written to a PER-GROUP partial row:
+/// `partial[group * 8 + slot] = slotWeight[i] * dot(W[row], x[slot])`.
+///
+/// The same shape as `nemo_mxfp4_gemv_slots_t`, with the per-position routing
+/// weight read from `slotWeights` (buffer 9) so one weight read serves every
+/// position in the block that routes to this expert. Buffer indices 0-8 match
+/// `nemo_mxfp4_gemv_slots_t`; `slotWeights` is 9 and `group` is 10. The
+/// per-slot partials are summed by `nemo_mxfp4_group_reduce` in the slot's
+/// router-selection order, which is what makes the slot schedule's
+/// accumulation order the per-position kernel's for every slot count.
+template <int S>
+inline void nemo_mxfp4_down_accumulate_slots_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices, device const float* slotWeights,
+    uint32_t group,
+    threadgroup float* partials,
+    uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    float slotWeight[S];
+    for (int i = 0; i < S; i++) {
+        acc[i] = 0.0f; index[i] = slotIndices[i]; slotWeight[i] = slotWeights[i];
+    }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] =
+                slotWeight[i] * sum;
+        }
+    }
+}
+
+/// One kernel per slot count, 1..8. The host picks by the number of positions
+/// in the block that route to the expert, which it already has from the
+/// router's readback.
+#define NEMO_MXFP4_SLOTS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    constant uint64_t& weightOffset [[buffer(4)]], \
+    constant uint64_t& scaleOffset [[buffer(5)]], \
+    constant uint32_t& inDim [[buffer(6)]], \
+    constant uint32_t& outDim [[buffer(7)]], \
+    device const int* slotIndices [[buffer(8)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    nemo_mxfp4_gemv_slots_t<S>( \
+        weight, scale, input, output, weightOffset, scaleOffset, inDim, outDim, \
+        slotIndices, partials, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+#define NEMO_MXFP4_DOWN_SLOTS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    constant uint64_t& weightOffset [[buffer(4)]], \
+    constant uint64_t& scaleOffset [[buffer(5)]], \
+    constant uint32_t& inDim [[buffer(6)]], \
+    constant uint32_t& outDim [[buffer(7)]], \
+    device const int* slotIndices [[buffer(8)]], \
+    device const float* slotWeights [[buffer(9)]], \
+    constant uint32_t& group [[buffer(10)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    nemo_mxfp4_down_accumulate_slots_t<S>( \
+        weight, scale, input, output, weightOffset, scaleOffset, inDim, outDim, \
+        slotIndices, slotWeights, group, partials, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_1, 1)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_2, 2)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_3, 3)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_4, 4)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_5, 5)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_6, 6)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_7, 7)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_8, 8)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_1, 1)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_2, 2)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_3, 3)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_4, 4)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_5, 5)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_6, 6)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_7, 7)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_8, 8)
+
+
+/// The routed experts' grouped form: ONE dispatch per slot count S covers
+/// every expert group of the block that has that S.
+///
+/// The per-group form dispatches w1 and w2 once per expert group -- 47 groups
+/// for a block of eight positions, so 94 dispatches a MoE block and ~84,000
+/// over a 256-position prefill. Measured on the repo's own metallib with a
+/// fixed 64-expert total and only the experts-per-dispatch varied, the GPU
+/// window is 0.678 ms at 1 expert per dispatch against 0.448 ms at 64: a
+/// ~3.6 us fixed cost per launch (w1) and ~5.3 us (w2), against 0.63 us of
+/// host encode time. The grid is the same 4,096 threadgroups either way, so
+/// the cost is the launch, not the work.
+///
+/// The grid is (outDim * bucketCount, 1, 1): threadgroup `gid` owns row
+/// `gid % outDim` of bucket `gid / outDim`, and reads that bucket's weight
+/// and scale offsets, slot indices and ORIGINAL group id from device arrays
+/// the host filled once per block. One dispatch per S rather than one for all
+/// groups because S is the template parameter: a runtime `switch` on S puts
+/// all eight accumulator arrays in the same frame and measured 0.73x of the
+/// per-group form (the same register-pressure wall the runtime-`slotCount`
+/// form hit).
+///
+/// RACE-FREE BY CONSTRUCTION. A position routes to 10 experts, so one slot
+/// appears in 10 groups; the per-group form writes `expertPre[slot]` and
+/// accumulates `routedAccum[slot]`, which is safe only because the dispatches
+/// are serialized. A grouped dispatch runs every bucket concurrently, so both
+/// the activation and the down projection are indexed by (group * 8 + slot)
+/// instead -- each group owns its own row -- and a final reduction sums the
+/// per-group partials into `routedAccum[slot]` in each slot's own
+/// router-selection order (`slotGroupOrder`). The first version of this
+/// kernel wrote the shared slot and differed on 4,608 of 6,144 accumulator
+/// floats; the per-group row plus the selection-order reduce is what makes
+/// it bit-identical (0 of 6,144) for every slot count.
+///
+/// The arithmetic is `nemo_mxfp4_gemv_slots_t`'s exactly.
+///
+/// `[[threadgroup(0)]]` needs S floats per 32 lanes.
+// Race-free grouped w1+relu2: output row is (group * 8 + slot).
+template <int S>
+inline void nemo_mxfp4_gemv_groups_relu2_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices,
+    float clampScale,
+    threadgroup float* partials,
+    uint group, uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    for (int i = 0; i < S; i++) { acc[i] = 0.0f; index[i] = slotIndices[i]; }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            float clamped = clampScale * tanh(sum / clampScale);
+            float relu = max(0.0f, clamped);
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] = nemo_round_bf16(relu * relu);
+        }
+    }
+}
+
+// Race-free grouped down: reads the per-group activation row, writes a
+// per-group partial (group * 8 + slot) -- no shared accumulator.
+template <int S>
+inline void nemo_mxfp4_down_groups_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices, device const float* slotWeights,
+    threadgroup float* partials,
+    uint group, uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    float slotWeight[S];
+    for (int i = 0; i < S; i++) {
+        acc[i] = 0.0f; index[i] = slotIndices[i]; slotWeight[i] = slotWeights[i];
+    }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)(group * 8u + index[i]) * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] = slotWeight[i] * sum;
+        }
+    }
+}
+
+#define GROUPS_RELU2_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    device const uint64_t* groupWeightOffsets [[buffer(4)]], \
+    device const uint64_t* groupScaleOffsets [[buffer(5)]], \
+    device const int* groupSlotIndices [[buffer(6)]], \
+    device const uint32_t* groupIds [[buffer(7)]], \
+    constant uint32_t& inDim [[buffer(8)]], \
+    constant uint32_t& outDim [[buffer(9)]], \
+    constant float& clampScale [[buffer(10)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    uint bucket = gid / outDim; \
+    uint row = gid % outDim; \
+    uint group = groupIds[bucket]; \
+    nemo_mxfp4_gemv_groups_relu2_t<S>( \
+        weight, scale, input, output, \
+        groupWeightOffsets[bucket], groupScaleOffsets[bucket], \
+        inDim, outDim, groupSlotIndices + bucket * 8u, clampScale, \
+        partials, group, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+#define DOWN_GROUPS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    device const uint64_t* groupWeightOffsets [[buffer(4)]], \
+    device const uint64_t* groupScaleOffsets [[buffer(5)]], \
+    device const int* groupSlotIndices [[buffer(6)]], \
+    device const float* groupSlotWeights [[buffer(7)]], \
+    device const uint32_t* groupIds [[buffer(8)]], \
+    constant uint32_t& inDim [[buffer(9)]], \
+    constant uint32_t& outDim [[buffer(10)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    uint bucket = gid / outDim; \
+    uint row = gid % outDim; \
+    uint group = groupIds[bucket]; \
+    nemo_mxfp4_down_groups_t<S>( \
+        weight, scale, input, output, \
+        groupWeightOffsets[bucket], groupScaleOffsets[bucket], \
+        inDim, outDim, groupSlotIndices + bucket * 8u, \
+        groupSlotWeights + bucket * 8u, \
+        partials, group, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_1, 1)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_2, 2)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_3, 3)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_4, 4)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_5, 5)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_6, 6)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_7, 7)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_8, 8)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_1, 1)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_2, 2)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_3, 3)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_4, 4)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_5, 5)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_6, 6)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_7, 7)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_8, 8)
+
+// Reduction into the slot's accumulator in the slot's OWN router-selection
+// order: `slotGroupOrder[slot * expertsPerSlot + k]` is the group index of
+// the slot's k-th selected expert. The partial rows are summed in that order
+// rather than in group-id (first-appearance) order, so the result is
+// bit-identical to the per-position kernel's sequential accumulation for
+// every slot count, not only a one-position block.
+kernel void nemo_mxfp4_group_reduce(
+    device const float* partials [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device const int* slotGroupOrder [[buffer(2)]],
+    constant uint32_t& groupCount [[buffer(3)]],
+    constant uint32_t& slotCount [[buffer(4)]],
+    constant uint32_t& width [[buffer(5)]],
+    constant uint32_t& expertsPerSlot [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= slotCount * width) return;
+    uint slot = gid / width;
+    uint d = gid % width;
+    float sum = 0.0f;
+    for (uint k = 0; k < expertsPerSlot; k++) {
+        int g = slotGroupOrder[slot * expertsPerSlot + k];
+        if (g < 0 || (uint)g >= groupCount) continue;
+        sum += partials[(uint64_t)((uint)g * 8u + slot) * width + d];
+    }
+    output[gid] = sum;
+}
+
+/// MXFP4 down projection accumulate, one threadgroup per output row:
+/// `y[row] += routingWeight * dot(W[row], x)`.
+///
+/// The same reshape as `nemo_mxfp4_gemv_rows`, and the shape that needed it
+/// most: w2 is 768 rows of 4,096 columns, so the one-thread form was 768
+/// threads -- three threadgroups -- each walking 128 blocks, and measured
+/// 17 GB/s.
+kernel void nemo_mxfp4_down_accumulate_rows(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    constant float& routingWeight [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = lane; b < blocks; b += laneCount) {
+        total += nemo_mxfp4_block_dot(w + b * 16u, input + b * 32u, s[b]);
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        output[row] += routingWeight * sum;
+    }
+}
+
+/// The BF16 GEMV over a block of up to eight positions, weight-stationary.
+///
+/// `bf16_gemv_rows` gives a threadgroup one (row, position) pair, so a block of
+/// eight positions reads the same weight row eight times: a 3,072-wide
+/// projection is 18.9 MB and a 1,000-token prompt reads it 1,000 times. Here a
+/// threadgroup owns one output row and streams it ONCE, keeping one
+/// accumulator PAIR per position, so the weight is read exactly as often as it
+/// changes.
+///
+/// The accumulation order is `bf16_gemv_rows`'s exactly -- the same lane
+/// assignment (`i = lane, lane + laneCount, ...`), the same two-accumulator
+/// pairing per position (`a*` takes the low half of each `ushort4`, `b*` the
+/// high half), the same `simd_sum(a + b)` and the same lane-0 pass over the
+/// SIMD partials -- so a block of eight produces the same bits the
+/// per-position kernel produces for each of its eight positions. That is what
+/// makes the block path a scheduling change rather than a numeric one: the
+/// parity gate compares the two paths at zero, not at a tolerance.
+///
+/// It only holds because the file turns FMA contraction off
+/// (`#pragma clang fp contract(off)` at the top): the compiler contracts the
+/// eight-position loop's multiply-adds and not the one-position loop's, which
+/// made slots 1..7 differ by 1 ULP. A pragma scoped to this kernel made it
+/// worse, because both sides must contract or neither.
+///
+/// The tail columns (`inDim % 4`) go to `a*` only, as they do in
+/// `bf16_gemv_rows`. No published row of this model needs it (2,304 and 3,072
+/// are both multiples of four), but dropping them would be a wrong number
+/// rather than an error.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row. `[[threadgroup(0)]]`
+/// needs eight floats per 32 lanes, laid out warp-major.
+kernel void nemo_bf16_gemv_rows8(
+    device const ushort* rawWeightBuffer [[buffer(0)]],
+    device const float* inputVector [[buffer(1)]],
+    device float* outputVector [[buffer(2)]],
+    constant uint64_t& weightOffset [[buffer(3)]],
+    constant uint32_t& inDim [[buffer(4)]],
+    constant uint32_t& outDim [[buffer(5)]],
+    constant uint32_t& inputRowStride [[buffer(6)]],
+    constant uint32_t& outputRowStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u || row >= outDim) return;
+
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    device const ushort* wRow = rawWeightBuffer + (weightOffset / 2) + ((uint64_t)row * inDim);
+
+    // One accumulator pair per position, named rather than indexed: an array
+    // indexed by a runtime bound does not stay in registers.
+    float a0 = 0.0f, b0 = 0.0f;
+    float a1 = 0.0f, b1 = 0.0f;
+    float a2 = 0.0f, b2 = 0.0f;
+    float a3 = 0.0f, b3 = 0.0f;
+    float a4 = 0.0f, b4 = 0.0f;
+    float a5 = 0.0f, b5 = 0.0f;
+    float a6 = 0.0f, b6 = 0.0f;
+    float a7 = 0.0f, b7 = 0.0f;
+    uint32_t num4 = inDim / 4;
+    for (uint32_t i = lane; i < num4; i += laneCount) {
+        uint32_t base = i * 4;
+        ushort4 w4 = load_ushort4_unaligned(wRow + base);
+        device const float* p = inputVector + base;
+        float4 v0 = *(device const float4*)(p);
+        a0 += (bf16_to_fp32(w4.x) * v0.x) + (bf16_to_fp32(w4.y) * v0.y);
+        b0 += (bf16_to_fp32(w4.z) * v0.z) + (bf16_to_fp32(w4.w) * v0.w);
+        // Rows 1..7 are loaded ONLY when the block really has them: the output
+        // write was guarded by `slots`, the LOADS were not, so a block of fewer
+        // than eight positions read past the end of the input buffer (or read
+        // the next buffer's bytes) and folded them into accumulators that were
+        // then discarded -- an out-of-bounds read with no error anywhere.
+        if (1u < slots) {
+            float4 v1 = *(device const float4*)(p + inStride);
+            a1 += (bf16_to_fp32(w4.x) * v1.x) + (bf16_to_fp32(w4.y) * v1.y);
+            b1 += (bf16_to_fp32(w4.z) * v1.z) + (bf16_to_fp32(w4.w) * v1.w);
+        }
+        if (2u < slots) {
+            float4 v2 = *(device const float4*)(p + 2 * inStride);
+            a2 += (bf16_to_fp32(w4.x) * v2.x) + (bf16_to_fp32(w4.y) * v2.y);
+            b2 += (bf16_to_fp32(w4.z) * v2.z) + (bf16_to_fp32(w4.w) * v2.w);
+        }
+        if (3u < slots) {
+            float4 v3 = *(device const float4*)(p + 3 * inStride);
+            a3 += (bf16_to_fp32(w4.x) * v3.x) + (bf16_to_fp32(w4.y) * v3.y);
+            b3 += (bf16_to_fp32(w4.z) * v3.z) + (bf16_to_fp32(w4.w) * v3.w);
+        }
+        if (4u < slots) {
+            float4 v4 = *(device const float4*)(p + 4 * inStride);
+            a4 += (bf16_to_fp32(w4.x) * v4.x) + (bf16_to_fp32(w4.y) * v4.y);
+            b4 += (bf16_to_fp32(w4.z) * v4.z) + (bf16_to_fp32(w4.w) * v4.w);
+        }
+        if (5u < slots) {
+            float4 v5 = *(device const float4*)(p + 5 * inStride);
+            a5 += (bf16_to_fp32(w4.x) * v5.x) + (bf16_to_fp32(w4.y) * v5.y);
+            b5 += (bf16_to_fp32(w4.z) * v5.z) + (bf16_to_fp32(w4.w) * v5.w);
+        }
+        if (6u < slots) {
+            float4 v6 = *(device const float4*)(p + 6 * inStride);
+            a6 += (bf16_to_fp32(w4.x) * v6.x) + (bf16_to_fp32(w4.y) * v6.y);
+            b6 += (bf16_to_fp32(w4.z) * v6.z) + (bf16_to_fp32(w4.w) * v6.w);
+        }
+        if (7u < slots) {
+            float4 v7 = *(device const float4*)(p + 7 * inStride);
+            a7 += (bf16_to_fp32(w4.x) * v7.x) + (bf16_to_fp32(w4.y) * v7.y);
+            b7 += (bf16_to_fp32(w4.z) * v7.z) + (bf16_to_fp32(w4.w) * v7.w);
+        }
+    }
+    for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
+        float w = bf16_to_fp32(wRow[i]);
+        a0 += w * inputVector[i];
+        if (1u < slots) a1 += w * inputVector[inStride + i];
+        if (2u < slots) a2 += w * inputVector[2 * inStride + i];
+        if (3u < slots) a3 += w * inputVector[3 * inStride + i];
+        if (4u < slots) a4 += w * inputVector[4 * inStride + i];
+        if (5u < slots) a5 += w * inputVector[5 * inStride + i];
+        if (6u < slots) a6 += w * inputVector[6 * inStride + i];
+        if (7u < slots) a7 += w * inputVector[7 * inStride + i];
+    }
+
+    float s0 = simd_sum(a0 + b0);
+    float s1 = simd_sum(a1 + b1);
+    float s2 = simd_sum(a2 + b2);
+    float s3 = simd_sum(a3 + b3);
+    float s4 = simd_sum(a4 + b4);
+    float s5 = simd_sum(a5 + b5);
+    float s6 = simd_sum(a6 + b6);
+    float s7 = simd_sum(a7 + b7);
+    if (laneInSimd == 0u) {
+        uint32_t base = simdIdx * 8u;
+        partials[base + 0u] = s0;
+        partials[base + 1u] = s1;
+        partials[base + 2u] = s2;
+        partials[base + 3u] = s3;
+        partials[base + 4u] = s4;
+        partials[base + 5u] = s5;
+        partials[base + 6u] = s6;
+        partials[base + 7u] = s7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) {
+            uint32_t base = g * 8u;
+            t0 += partials[base + 0u];
+            t1 += partials[base + 1u];
+            t2 += partials[base + 2u];
+            t3 += partials[base + 3u];
+            t4 += partials[base + 4u];
+            t5 += partials[base + 5u];
+            t6 += partials[base + 6u];
+            t7 += partials[base + 7u];
+        }
+        if (0u < slots) outputVector[0u * outStride + row] = t0;
+        if (1u < slots) outputVector[1u * outStride + row] = t1;
+        if (2u < slots) outputVector[2u * outStride + row] = t2;
+        if (3u < slots) outputVector[3u * outStride + row] = t3;
+        if (4u < slots) outputVector[4u * outStride + row] = t4;
+        if (5u < slots) outputVector[5u * outStride + row] = t5;
+        if (6u < slots) outputVector[6u * outStride + row] = t6;
+        if (7u < slots) outputVector[7u * outStride + row] = t7;
+    }
+}
+
+/// The BF16 GEMV over a block of up to eight positions, TWO output rows per
+/// threadgroup.
+///
+/// `nemo_bf16_gemv_rows8` gives a threadgroup one output row and loads the
+/// block's eight input vectors once per four weight elements -- eight `float4`
+/// loads per `ushort4` of weight, so the input traffic is sixteen times the
+/// weight traffic and the kernel measured 290 GB/s where a weight-only control
+/// reaches ~600 GB/s. Here a threadgroup owns TWO consecutive rows and hoists
+/// the eight input loads above both rows' multiply-adds, halving the input
+/// loads. Each row's accumulation order is exactly `nemo_bf16_gemv_rows8`'s
+/// (same lane assignment, same `a`/`b` pairing, same `simd_sum`), so the
+/// output is bit-identical (0 of 8*3072 differ on the check).
+///
+/// Grid: (ceil(outDim / 2), 1, 1), one threadgroup per row pair; a trailing
+/// odd row is handled by the `row1 < outDim` guard. `[[threadgroup(0)]]` needs
+/// eight floats per 32 lanes per row (sixteen for the pair).
+kernel void nemo_bf16_gemv_rows8_x2(
+    device const ushort* rawWeightBuffer [[buffer(0)]],
+    device const float* inputVector [[buffer(1)]],
+    device float* outputVector [[buffer(2)]],
+    constant uint64_t& weightOffset [[buffer(3)]],
+    constant uint32_t& inDim [[buffer(4)]],
+    constant uint32_t& outDim [[buffer(5)]],
+    constant uint32_t& inputRowStride [[buffer(6)]],
+    constant uint32_t& outputRowStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u) return;
+    uint firstRow = group * 2u;
+    if (firstRow >= outDim) return;
+    // The trailing row of an odd `outDim` has no second row: reading
+    // `wBase + 1 * inDim` there is one row past the weight buffer.
+    bool hasRow1 = (firstRow + 1u) < outDim;
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    device const ushort* wBase = rawWeightBuffer + (weightOffset / 2) + ((uint64_t)firstRow * inDim);
+    float a0_0 = 0.0f, b0_0 = 0.0f;
+    float a0_1 = 0.0f, b0_1 = 0.0f;
+    float a0_2 = 0.0f, b0_2 = 0.0f;
+    float a0_3 = 0.0f, b0_3 = 0.0f;
+    float a0_4 = 0.0f, b0_4 = 0.0f;
+    float a0_5 = 0.0f, b0_5 = 0.0f;
+    float a0_6 = 0.0f, b0_6 = 0.0f;
+    float a0_7 = 0.0f, b0_7 = 0.0f;
+    float a1_0 = 0.0f, b1_0 = 0.0f;
+    float a1_1 = 0.0f, b1_1 = 0.0f;
+    float a1_2 = 0.0f, b1_2 = 0.0f;
+    float a1_3 = 0.0f, b1_3 = 0.0f;
+    float a1_4 = 0.0f, b1_4 = 0.0f;
+    float a1_5 = 0.0f, b1_5 = 0.0f;
+    float a1_6 = 0.0f, b1_6 = 0.0f;
+    float a1_7 = 0.0f, b1_7 = 0.0f;
+    uint32_t num4 = inDim / 4;
+    for (uint32_t i = lane; i < num4; i += laneCount) {
+        uint32_t base = i * 4;
+        device const float* p = inputVector + base;
+        // Rows 1..7 are loaded ONLY when the block really has them: the output
+        // write was guarded by `slots`, the LOADS were not, so a block of fewer
+        // than eight positions read past the end of the input buffer.
+        float4 v0 = *(device const float4*)(p + 0);
+        float4 v1 = (1u < slots) ? *(device const float4*)(p + 1 * inStride + 0) : float4(0.0f);
+        float4 v2 = (2u < slots) ? *(device const float4*)(p + 2 * inStride + 0) : float4(0.0f);
+        float4 v3 = (3u < slots) ? *(device const float4*)(p + 3 * inStride + 0) : float4(0.0f);
+        float4 v4 = (4u < slots) ? *(device const float4*)(p + 4 * inStride + 0) : float4(0.0f);
+        float4 v5 = (5u < slots) ? *(device const float4*)(p + 5 * inStride + 0) : float4(0.0f);
+        float4 v6 = (6u < slots) ? *(device const float4*)(p + 6 * inStride + 0) : float4(0.0f);
+        float4 v7 = (7u < slots) ? *(device const float4*)(p + 7 * inStride + 0) : float4(0.0f);
+        ushort4 w4_0 = load_ushort4_unaligned(wBase + (uint64_t)0u * inDim + base);
+        float w0_0 = bf16_to_fp32(w4_0.x), w0_1 = bf16_to_fp32(w4_0.y);
+        float w0_2 = bf16_to_fp32(w4_0.z), w0_3 = bf16_to_fp32(w4_0.w);
+        a0_0 += (w0_0 * v0.x) + (w0_1 * v0.y);
+        b0_0 += (w0_2 * v0.z) + (w0_3 * v0.w);
+        a0_1 += (w0_0 * v1.x) + (w0_1 * v1.y);
+        b0_1 += (w0_2 * v1.z) + (w0_3 * v1.w);
+        a0_2 += (w0_0 * v2.x) + (w0_1 * v2.y);
+        b0_2 += (w0_2 * v2.z) + (w0_3 * v2.w);
+        a0_3 += (w0_0 * v3.x) + (w0_1 * v3.y);
+        b0_3 += (w0_2 * v3.z) + (w0_3 * v3.w);
+        a0_4 += (w0_0 * v4.x) + (w0_1 * v4.y);
+        b0_4 += (w0_2 * v4.z) + (w0_3 * v4.w);
+        a0_5 += (w0_0 * v5.x) + (w0_1 * v5.y);
+        b0_5 += (w0_2 * v5.z) + (w0_3 * v5.w);
+        a0_6 += (w0_0 * v6.x) + (w0_1 * v6.y);
+        b0_6 += (w0_2 * v6.z) + (w0_3 * v6.w);
+        a0_7 += (w0_0 * v7.x) + (w0_1 * v7.y);
+        b0_7 += (w0_2 * v7.z) + (w0_3 * v7.w);
+        ushort4 w4_1 = hasRow1
+            ? load_ushort4_unaligned(wBase + (uint64_t)1u * inDim + base)
+            : ushort4(0);
+        float w1_0 = bf16_to_fp32(w4_1.x), w1_1 = bf16_to_fp32(w4_1.y);
+        float w1_2 = bf16_to_fp32(w4_1.z), w1_3 = bf16_to_fp32(w4_1.w);
+        a1_0 += (w1_0 * v0.x) + (w1_1 * v0.y);
+        b1_0 += (w1_2 * v0.z) + (w1_3 * v0.w);
+        a1_1 += (w1_0 * v1.x) + (w1_1 * v1.y);
+        b1_1 += (w1_2 * v1.z) + (w1_3 * v1.w);
+        a1_2 += (w1_0 * v2.x) + (w1_1 * v2.y);
+        b1_2 += (w1_2 * v2.z) + (w1_3 * v2.w);
+        a1_3 += (w1_0 * v3.x) + (w1_1 * v3.y);
+        b1_3 += (w1_2 * v3.z) + (w1_3 * v3.w);
+        a1_4 += (w1_0 * v4.x) + (w1_1 * v4.y);
+        b1_4 += (w1_2 * v4.z) + (w1_3 * v4.w);
+        a1_5 += (w1_0 * v5.x) + (w1_1 * v5.y);
+        b1_5 += (w1_2 * v5.z) + (w1_3 * v5.w);
+        a1_6 += (w1_0 * v6.x) + (w1_1 * v6.y);
+        b1_6 += (w1_2 * v6.z) + (w1_3 * v6.w);
+        a1_7 += (w1_0 * v7.x) + (w1_1 * v7.y);
+        b1_7 += (w1_2 * v7.z) + (w1_3 * v7.w);
+    }
+    for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
+        float v0 = inputVector[i];
+        float v1 = (1u < slots) ? inputVector[1 * inStride + i] : 0.0f;
+        float v2 = (2u < slots) ? inputVector[2 * inStride + i] : 0.0f;
+        float v3 = (3u < slots) ? inputVector[3 * inStride + i] : 0.0f;
+        float v4 = (4u < slots) ? inputVector[4 * inStride + i] : 0.0f;
+        float v5 = (5u < slots) ? inputVector[5 * inStride + i] : 0.0f;
+        float v6 = (6u < slots) ? inputVector[6 * inStride + i] : 0.0f;
+        float v7 = (7u < slots) ? inputVector[7 * inStride + i] : 0.0f;
+        float w0 = bf16_to_fp32(wBase[(uint64_t)0u * inDim + i]);
+        a0_0 += w0 * v0;
+        a0_1 += w0 * v1;
+        a0_2 += w0 * v2;
+        a0_3 += w0 * v3;
+        a0_4 += w0 * v4;
+        a0_5 += w0 * v5;
+        a0_6 += w0 * v6;
+        a0_7 += w0 * v7;
+        if (hasRow1) {
+            float w1 = bf16_to_fp32(wBase[(uint64_t)1u * inDim + i]);
+            a1_0 += w1 * v0;
+            a1_1 += w1 * v1;
+            a1_2 += w1 * v2;
+            a1_3 += w1 * v3;
+            a1_4 += w1 * v4;
+            a1_5 += w1 * v5;
+            a1_6 += w1 * v6;
+            a1_7 += w1 * v7;
+        }
+    }
+    float s0_0 = simd_sum(a0_0 + b0_0);
+    float s0_1 = simd_sum(a0_1 + b0_1);
+    float s0_2 = simd_sum(a0_2 + b0_2);
+    float s0_3 = simd_sum(a0_3 + b0_3);
+    float s0_4 = simd_sum(a0_4 + b0_4);
+    float s0_5 = simd_sum(a0_5 + b0_5);
+    float s0_6 = simd_sum(a0_6 + b0_6);
+    float s0_7 = simd_sum(a0_7 + b0_7);
+    float s1_0 = simd_sum(a1_0 + b1_0);
+    float s1_1 = simd_sum(a1_1 + b1_1);
+    float s1_2 = simd_sum(a1_2 + b1_2);
+    float s1_3 = simd_sum(a1_3 + b1_3);
+    float s1_4 = simd_sum(a1_4 + b1_4);
+    float s1_5 = simd_sum(a1_5 + b1_5);
+    float s1_6 = simd_sum(a1_6 + b1_6);
+    float s1_7 = simd_sum(a1_7 + b1_7);
+    if (laneInSimd == 0u) {
+        uint32_t base = simdIdx * 16u;
+        partials[base + 0u] = s0_0;
+        partials[base + 1u] = s0_1;
+        partials[base + 2u] = s0_2;
+        partials[base + 3u] = s0_3;
+        partials[base + 4u] = s0_4;
+        partials[base + 5u] = s0_5;
+        partials[base + 6u] = s0_6;
+        partials[base + 7u] = s0_7;
+        partials[base + 8u] = s1_0;
+        partials[base + 9u] = s1_1;
+        partials[base + 10u] = s1_2;
+        partials[base + 11u] = s1_3;
+        partials[base + 12u] = s1_4;
+        partials[base + 13u] = s1_5;
+        partials[base + 14u] = s1_6;
+        partials[base + 15u] = s1_7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float t0_0 = 0.0f;
+        float t0_1 = 0.0f;
+        float t0_2 = 0.0f;
+        float t0_3 = 0.0f;
+        float t0_4 = 0.0f;
+        float t0_5 = 0.0f;
+        float t0_6 = 0.0f;
+        float t0_7 = 0.0f;
+        float t1_0 = 0.0f;
+        float t1_1 = 0.0f;
+        float t1_2 = 0.0f;
+        float t1_3 = 0.0f;
+        float t1_4 = 0.0f;
+        float t1_5 = 0.0f;
+        float t1_6 = 0.0f;
+        float t1_7 = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) {
+            uint32_t base = g * 16u;
+            t0_0 += partials[base + 0u];
+            t0_1 += partials[base + 1u];
+            t0_2 += partials[base + 2u];
+            t0_3 += partials[base + 3u];
+            t0_4 += partials[base + 4u];
+            t0_5 += partials[base + 5u];
+            t0_6 += partials[base + 6u];
+            t0_7 += partials[base + 7u];
+            t1_0 += partials[base + 8u];
+            t1_1 += partials[base + 9u];
+            t1_2 += partials[base + 10u];
+            t1_3 += partials[base + 11u];
+            t1_4 += partials[base + 12u];
+            t1_5 += partials[base + 13u];
+            t1_6 += partials[base + 14u];
+            t1_7 += partials[base + 15u];
+        }
+        uint row0 = firstRow + 0u;
+        if (row0 < outDim) {
+            if (0u < slots) outputVector[0u * outStride + row0] = t0_0;
+            if (1u < slots) outputVector[1u * outStride + row0] = t0_1;
+            if (2u < slots) outputVector[2u * outStride + row0] = t0_2;
+            if (3u < slots) outputVector[3u * outStride + row0] = t0_3;
+            if (4u < slots) outputVector[4u * outStride + row0] = t0_4;
+            if (5u < slots) outputVector[5u * outStride + row0] = t0_5;
+            if (6u < slots) outputVector[6u * outStride + row0] = t0_6;
+            if (7u < slots) outputVector[7u * outStride + row0] = t0_7;
+        }
+        uint row1 = firstRow + 1u;
+        if (row1 < outDim) {
+            if (0u < slots) outputVector[0u * outStride + row1] = t1_0;
+            if (1u < slots) outputVector[1u * outStride + row1] = t1_1;
+            if (2u < slots) outputVector[2u * outStride + row1] = t1_2;
+            if (3u < slots) outputVector[3u * outStride + row1] = t1_3;
+            if (4u < slots) outputVector[4u * outStride + row1] = t1_4;
+            if (5u < slots) outputVector[5u * outStride + row1] = t1_5;
+            if (6u < slots) outputVector[6u * outStride + row1] = t1_6;
+            if (7u < slots) outputVector[7u * outStride + row1] = t1_7;
+        }
+    }
+}
+
+/// `y[i] += x[i]` (the shared expert's contribution folded into the routed
+/// output).
+kernel void nemo_vector_add(
+    device float* destination [[buffer(0)]],
+    device const float* source [[buffer(1)]],
+    constant uint32_t& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    destination[gid] += source[gid];
+}
+
+/// `slots` vectors of `count` floats added in ONE dispatch: vector `slot` is
+/// `destination + slot * stride` and `source + slot * stride`.
+///
+/// The MoE block folds the shared expert into the routed output once per
+/// position -- 7,168 dispatches over a 256-position prefill. The vectors are
+/// independent and both buffers are slot-major, so the slot is the high part
+/// of the flat index. A decode position is `slots = 1`.
+kernel void nemo_vector_add_slots(
+    device float* destination [[buffer(0)]],
+    device const float* source [[buffer(1)]],
+    constant uint32_t& count [[buffer(2)]],
+    constant uint32_t& stride [[buffer(3)]],
+    constant uint32_t& slots [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    uint64_t base = (uint64_t)slot * stride + i;
+    destination[base] += source[base];
+}
+
+/// `y[i] = 0` for `count` floats.
+kernel void nemo_clear(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    values[gid] = 0.0f;
+}
+
+/// `slots` vectors of `count` floats zeroed in ONE dispatch.
+///
+/// The MoE block zeroes the routed accumulator once per position -- 7,168
+/// dispatches over a 256-position prefill, each one a single tiny dispatch.
+/// The vectors are independent and the buffer is slot-major, so the slot is
+/// the high part of the flat index. A decode position is `slots = 1`.
+kernel void nemo_clear_slots(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    constant uint32_t& stride [[buffer(2)]],
+    constant uint32_t& slots [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    values[(uint64_t)slot * stride + i] = 0.0f;
 }

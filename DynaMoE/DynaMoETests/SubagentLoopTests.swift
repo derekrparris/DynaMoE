@@ -1462,7 +1462,7 @@ final class SubagentLoopTests: XCTestCase {
     // MARK: - In-loop context compaction
 
     private func assistantBlock(text: String, thinking: String = "", toolResults: [String] = []) -> [AgentBackendMessage] {
-        var block: [AgentBackendMessage] = [.assistant(text: text, thinking: thinking, calls: [])]
+        var block: [AgentBackendMessage] = [.assistant(text: text, thinking: thinking, calls: [], rawText: nil)]
         for (index, content) in toolResults.enumerated() {
             block.append(.toolResult(callId: "c\(index)", name: "file_read", content: content, isError: false))
         }
@@ -1527,7 +1527,8 @@ final class SubagentLoopTests: XCTestCase {
                     rawArguments: hugeArgument,
                     rawText: ""
                 )
-            ]
+            ],
+            rawText: nil
         ))
         for step in 0..<3 {
             messages.append(contentsOf: assistantBlock(text: "step \(step)", toolResults: ["r\(step)"]))
@@ -1548,9 +1549,9 @@ final class SubagentLoopTests: XCTestCase {
         let huge = String(repeating: "x", count: HeadlessAgentLoop.contextCharacterBudget)
         let messages: [AgentBackendMessage] = [
             .user("Do the task."),
-            .assistant(text: huge, thinking: "", calls: []),
+            .assistant(text: huge, thinking: "", calls: [], rawText: nil),
             .toolResult(callId: "c1", name: "file_read", content: huge, isError: false),
-            .assistant(text: huge, thinking: "", calls: [])
+            .assistant(text: huge, thinking: "", calls: [], rawText: nil)
         ]
         let compacted = HeadlessAgentLoop.compactContextIfNeeded(messages)
         let total = compacted.reduce(0) { $0 + $1.textAndThinkingCount }
@@ -1614,19 +1615,19 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertEqual(task, "Do the task.")
         for verbatim in ["step 5 " + longText, "recent"] {
             XCTAssertTrue(compacted.contains { message in
-                if case .assistant(let text, _, _) = message { return text == verbatim }
+                if case .assistant(let text, _, _, _) = message { return text == verbatim }
                 return false
             }, "the recent window must keep \(verbatim.prefix(12)) verbatim")
         }
         XCTAssertTrue(compacted.contains { message in
-            if case .assistant(_, let thinking, _) = message { return thinking == "recent thinking" }
+            if case .assistant(_, let thinking, _, _) = message { return thinking == "recent thinking" }
             return false
         }, "the newest turn keeps its thinking")
 
         // The five aged turns lose their thinking and fold their results.
         for aged in 0..<5 {
             XCTAssertTrue(compacted.contains { message in
-                if case .assistant(let text, let thinking, _) = message {
+                if case .assistant(let text, let thinking, _, _) = message {
                     return text.hasPrefix("step \(aged)") && thinking.isEmpty
                 }
                 return false
@@ -1659,7 +1660,7 @@ final class SubagentLoopTests: XCTestCase {
             return false
         })
         XCTAssertTrue(compacted.contains { message in
-            if case .assistant(let text, _, _) = message { return text == "recent" }
+            if case .assistant(let text, _, _, _) = message { return text == "recent" }
             return false
         })
         XCTAssertLessThan(
@@ -2720,7 +2721,7 @@ private extension AgentBackendMessage {
     var textAndThinkingCount: Int {
         switch self {
         case .user(let text): return text.count
-        case .assistant(let text, let thinking, _): return text.count + thinking.count
+        case .assistant(let text, let thinking, _, _): return text.count + thinking.count
         case .toolResult(_, _, let content, _): return content.count
         }
     }
@@ -2735,7 +2736,7 @@ private func sameMessages(_ lhs: [AgentBackendMessage], _ rhs: [AgentBackendMess
         switch (a, b) {
         case (.user(let x), .user(let y)) where x == y:
             continue
-        case (.assistant(let xt, let xh, let xc), .assistant(let yt, let yh, let yc))
+        case (.assistant(let xt, let xh, let xc, _), .assistant(let yt, let yh, let yc, _))
         where xt == yt && xh == yh && xc.map(\.id) == yc.map(\.id):
             continue
         case (.toolResult(let xid, let xn, let xc, let xe), .toolResult(let yid, let yn, let yc, let ye))

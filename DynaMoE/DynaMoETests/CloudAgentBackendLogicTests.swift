@@ -122,7 +122,7 @@ final class CloudAgentBackendLogicTests: XCTestCase {
         let call = AgentToolCall(id: "call_1", name: "file_read", arguments: ["path": "a.swift"], rawArguments: "{\"path\":\"a.swift\"}")
         let messages: [AgentBackendMessage] = [
             .user("find the bug"),
-            .assistant(text: "reading", thinking: "think", calls: [call]),
+            .assistant(text: "reading", thinking: "think", calls: [call], rawText: nil),
             .toolResult(callId: "call_1", name: "file_read", content: "[file_read] ok", isError: false)
         ]
         let wire = CloudAgentBackend.wireMessages(systemPrompt: "sys", messages: messages)
@@ -145,7 +145,7 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             arguments: ["pattern": "todo", "path": "src"],
             rawArguments: ""
         )
-        let wire = CloudAgentBackend.wireMessages(systemPrompt: "s", messages: [.assistant(text: "", thinking: "", calls: [call])])
+        let wire = CloudAgentBackend.wireMessages(systemPrompt: "s", messages: [.assistant(text: "", thinking: "", calls: [call], rawText: nil)])
         XCTAssertNil(wire[1].content, "an empty assistant body must stay empty, not become a blank string")
         let arguments = wire[1].toolCalls?.first?.function.arguments.data(using: .utf8)
         let object = arguments.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: String]

@@ -704,17 +704,19 @@ final class Inkling2QueueWaitTests: XCTestCase {
     }
 
     /// Polls `/health` until the server answers again.
+    ///
+    /// Through the shared waiter, so a restart that failed to bind reports the
+    /// controller's own `lastError` rather than a bare timeout: the app-hosted
+    /// test host shares `UserDefaults.standard` with the operator's installed
+    /// app, and a foreign listener on this port would otherwise answer `/health`
+    /// for the server that never came back.
     private func waitForHealth(seconds: Double = 20) async -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            if let (_, response) = try? await URLSession.shared.data(
-                from: URL(string: "http://127.0.0.1:\(Self.port)/health")!
-            ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                return true
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        do {
+            try await testServerWaitUntilListening(port: Self.port, timeout: seconds)
+            return true
+        } catch {
+            return false
         }
-        return false
     }
 
     /// What one `stop() with a request queued` probe observed.

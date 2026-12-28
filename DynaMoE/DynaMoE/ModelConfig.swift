@@ -23,6 +23,11 @@ public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
     /// states per visit, block attention residuals and cross-pass message
     /// gates. Its forward pass has its own runtime; see `Inkling2/`.
     case inkling2Mini = "Loop + RelPos MoE (Inkling 2 Mini)"
+    /// Mistral 5 Nano (NemoChonk): a 40-block wide-residual trunk whose mixers
+    /// alternate Gated DeltaProduct linear attention with sparse full attention
+    /// (DSA), carrying latent shortcut MoE blocks. Its forward pass has its own
+    /// runtime; see `NemoChonk/`.
+    case nemochonkNano = "Wide-Residual GDP + DSA MoE (Mistral 5 Nano)"
 
     public var id: String { rawValue }
 
@@ -35,6 +40,7 @@ public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
         case .denseTransformer: return "Dense Transformer"
         case .deepSeekV41Flash: return "DeepSeek V4.1 Flash"
         case .inkling2Mini: return "Inkling 2 Mini"
+        case .nemochonkNano: return "Mistral 5 Nano"
         }
     }
 
@@ -47,6 +53,7 @@ public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
         case .denseTransformer: return "cube.fill"
         case .deepSeekV41Flash: return "brain.head.profile"
         case .inkling2Mini: return "arrow.trianglehead.2.clockwise.rotate.90"
+        case .nemochonkNano: return "square.stack.3d.up.fill"
         }
     }
 
@@ -68,6 +75,13 @@ public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
     /// dedicated engine in `Inkling2/` rather than the generic decode loop.
     public var isInkling2: Bool {
         return self == .inkling2Mini
+    }
+
+    /// True for the Mistral 5 Nano (NemoChonk) family, whose forward pass is
+    /// served by the dedicated engine in `NemoChonk/` rather than the generic
+    /// decode loop.
+    public var isNemoChonk: Bool {
+        return self == .nemochonkNano
     }
 }
 
@@ -122,6 +136,14 @@ public struct SlidingAttentionRopeParameters: Codable {
 public struct TokenIdOrArray: Codable {
     public var single: Int?
     public var array: [Int]?
+
+    /// A memberwise init, for a config assembled in code rather than decoded
+    /// (the NemoChonk `params.json` bridge). The synthesized one is lost once
+    /// `init(from:)` is declared.
+    public init(single: Int?, array: [Int]? = nil) {
+        self.single = single
+        self.array = array ?? single.map { [$0] }
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -688,6 +710,37 @@ public struct ModelConfig: Codable {
         )
     }
 
+    /// Mistral 5 Nano (NemoChonk). This family ships NO `config.json`: its
+    /// snapshot carries `params.json`, so identity comes from the bridge
+    /// (`nemoChonkBridge`) or from the directory probe, never from a
+    /// `model_type` string.
+    public var isNemoChonkModel: Bool {
+        Self.isNemoChonkIdentity(
+            modelType: modelType,
+            architectures: architectures
+        )
+    }
+
+    /// The name-based half of NemoChonk identity, shared by the bridged config,
+    /// the file-only probe and discovery so all three agree.
+    ///
+    /// The bridge sets `model_type: "mistral_large5"` and
+    /// `architectures: ["MistralLarge5ForConditionalGeneration"]`, which is
+    /// what the reference's `params.json` → HF config conversion produces.
+    nonisolated public static func isNemoChonkIdentity(
+        modelType: String?,
+        architectures: [String]?
+    ) -> Bool {
+        let type = (modelType ?? "").lowercased()
+        if type.contains("mistral_large5") || type.contains("mistral5") || type.contains("nemochonk") {
+            return true
+        }
+        return (architectures ?? []).contains {
+            let lower = $0.lowercased()
+            return lower.contains("mistrallarge5") || lower.contains("nemochonk")
+        }
+    }
+
     /// The name-based half of Inkling identity, shared by the decoded config,
     /// the file-only probe and discovery so all three agree.
     nonisolated public static func isInkling2Identity(
@@ -939,6 +992,14 @@ public struct ModelConfig: Codable {
         if isDeepSeekV41Model {
             return .deepSeekV41Flash
         }
+        // NemoChonk is checked BEFORE the Qwen 3.8 rule below: that rule
+        // classifies any checkpoint with `maxExpertId >= 500` as Qwen 3.8 Flash
+        // Next, and this family has 512 routed experts. Without this arm the
+        // model row would name the wrong architecture and the generic decode
+        // loop would try to bind tensors it cannot.
+        if isNemoChonkModel {
+            return .nemochonkNano
+        }
 
         let isQwen38Model = rawType.contains("qwen3_8") || rawType.contains("qwen38") || rawType.contains("flash_next") || rawType.contains("qwen4") || archs.contains(where: { $0.contains("qwen3_8") || $0.contains("flash_next") || $0.contains("qwen4") }) || effectiveNumExperts >= 512 || (summary != nil && summary!.maxExpertId >= 500)
         if isQwen38Model {
@@ -989,8 +1050,82 @@ public struct ModelConfig: Codable {
     // Static Loaders
     public static func load(from directoryUrl: URL) -> ModelConfig? {
         let configUrl = directoryUrl.appendingPathComponent("config.json")
-        guard FileManager.default.fileExists(atPath: configUrl.path) else { return nil }
-        return load(fromFilePath: configUrl.path)
+        if FileManager.default.fileExists(atPath: configUrl.path) {
+            return load(fromFilePath: configUrl.path)
+        }
+        // Mistral 5 Nano (NemoChonk) ships NO config.json: its snapshot carries
+        // `params.json`. Every `modelConfig?.isX` gate in the app reads a
+        // ModelConfig, so without this bridge the family is invisible to the
+        // whole app -- the sidebar row, the prompt formatter, the server's
+        // model gate, the vision flag. The bridge is deliberately MINIMAL: it
+        // carries identity and the geometry the generic gates read, and the
+        // family's own runtime decodes `params.json` through `NemoChonkConfig`.
+        if let bridged = nemoChonkBridge(directoryUrl) {
+            return bridged
+        }
+        return nil
+    }
+
+    /// A minimal `ModelConfig` for a Mistral 5 Nano snapshot, or nil when the
+    /// directory is not one.
+    ///
+    /// `model_type` / `architectures` are the reference's own HF conversion
+    /// names, so `isNemoChonkIdentity` answers true for the bridged config, the
+    /// directory probe and discovery alike. `num_hidden_layers` is the BLOCK
+    /// count (40), not the 72 sublayers: the generic code that reads it means
+    /// "decoder blocks", and the sublayer indices are the family runtime's own
+    /// business.
+    nonisolated public static func nemoChonkBridge(_ directory: URL) -> ModelConfig? {
+        let paramsUrl = directory.appendingPathComponent("params.json")
+        guard let data = try? Data(contentsOf: paramsUrl),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              NemoChonkConfig.identifies(json) else {
+            return nil
+        }
+        // A `params.json` this decoder REFUSES is logged by name rather than
+        // swallowed: `try?` returned nil, so the app fell through to the
+        // generic path and the operator saw "not a supported model" with no
+        // reason. The bridge still answers nil (the family is not loadable),
+        // but the refusal is said out loud.
+        let config: NemoChonkConfig
+        do {
+            config = try NemoChonkConfig.decode(object: json)
+        } catch {
+            DiagLog.warning(
+                "nemochonk.bridge",
+                "params.json was refused: \(error)"
+            )
+            return nil
+        }
+        var bridged = ModelConfig()
+        bridged.architectures = ["MistralLarge5ForConditionalGeneration"]
+        bridged.modelType = "mistral_large5"
+        bridged.hiddenSize = config.dim
+        bridged.numHiddenLayers = config.numBlocks
+        bridged.numAttentionHeads = config.nHeads
+        bridged.numKeyValueHeads = config.nKVHeads
+        bridged.headDim = config.headDim
+        bridged.intermediateSize = config.hiddenDim
+        bridged.vocabSize = config.vocabSize
+        bridged.numExperts = config.moe.numExperts
+        bridged.numExpertsPerTok = config.moe.numExpertsPerTok
+        // The PROVISIONED ceiling, not the checkpoint's 1,048,576 declaration:
+        // `policyMaxRows` clamps a declared 1M to its own 262,144 absolute
+        // maximum, and the family's plan would then provision 262,144 positions
+        // -- 5.37 GB of sparse K/V rows allocated eagerly, 8x the 671 MB the
+        // plan documents, for a 10-token prompt. The family's budget story is
+        // the 32,768-position cache, so that is what the bridged config
+        // advertises and what the Settings slider and the prompt-fit refusal
+        // read.
+        bridged.maxPositionEmbeddings = NemoChonkContextBudget.provisionedCeilingRows
+        bridged.rmsNormEps = config.normEps
+        bridged.ropeTheta = config.ropeTheta
+        bridged.tieWordEmbeddings = config.tiedEmbeddings
+        bridged.eosTokenId = TokenIdOrArray(single: 2)
+        bridged.bosTokenId = TokenIdOrArray(single: 1)
+        bridged.routedScalingFactor = Double(config.moe.routedScale)
+        bridged.layerTypes = config.blocks.map { $0.isSparse ? "full_attention" : "linear_attention" }
+        return bridged
     }
 
     public static func load(fromFilePath path: String) -> ModelConfig? {
@@ -1373,6 +1508,14 @@ public struct ModelConfig: Codable {
     }
 
     /// Combines the model's required system prompt with the user's custom system prompt in conjunction
+    ///
+    /// For Mistral 5 Nano (NemoChonk) the caller-supplied system text is
+    /// neutralized: the tekken tokenizer special-tokenizes `[INST]`,
+    /// `[TOOL_CALLS]`, `[IMG]`, `[THINK]` and the rest ANYWHERE in the
+    /// prompt, so a client system message carrying one would forge structure
+    /// -- or, for `[IMG]`, make every turn fail the placeholder-count check.
+    /// The harness's own NemoChonk instructions are added later and keep their
+    /// worked marker example; only this untrusted input is escaped.
     public static func buildEffectiveSystemPrompt(
         userPrompt: String,
         config: ModelConfig?,
@@ -1381,8 +1524,18 @@ public struct ModelConfig: Codable {
         modelPath: String? = nil,
         currentDate: Date? = nil
     ) -> String {
-        let required = resolveRequiredSystemPrompt(config: config, summary: summary, modelName: modelName, modelPath: modelPath).trimmingCharacters(in: .whitespacesAndNewlines)
-        let user = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNemoChonk = config?.isNemoChonkModel == true
+            || (config == nil && modelPath.map {
+                Self.isNemoChonkDirectory(URL(fileURLWithPath: $0))
+            } == true)
+        let requiredRaw = resolveRequiredSystemPrompt(config: config, summary: summary, modelName: modelName, modelPath: modelPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        let userRaw = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let required = isNemoChonk
+            ? NemoChonkPrompt().escaped(requiredRaw, includingImagePlaceholder: true)
+            : requiredRaw
+        let user = isNemoChonk
+            ? NemoChonkPrompt().escaped(userRaw, includingImagePlaceholder: true)
+            : userRaw
 
         var combined: String
         if !required.isEmpty && !user.isEmpty {
@@ -1425,6 +1578,10 @@ public struct ModelConfig: Codable {
         // config rather than a name, so a renamed copy still answers.
         if config?.isInkling2Model == true { return true }
         if config == nil, Self.isInkling2Directory(URL(fileURLWithPath: modelPath ?? "")) { return true }
+        // Mistral 5 Nano ships no config.json, so the bridge is what names it;
+        // the directory probe covers a caller that has no ModelConfig yet.
+        if config?.isNemoChonkModel == true { return true }
+        if config == nil, Self.isNemoChonkDirectory(URL(fileURLWithPath: modelPath ?? "")) { return true }
         // Nanbeige's shape is `llama`-typed, so a renamed copy has no name to
         // match and only the checkpoint's own geometry to go on.
         if config?.isNanbeige43Model == true { return true }
@@ -1507,6 +1664,9 @@ public struct ModelConfig: Codable {
         }
         let supported = (DeepSeekV41Availability.isRuntimeAvailable
                 && isDeepSeekV41Directory(directory))
+            || (NemoChonkAvailability.isRuntimeAvailable
+                && isNemoChonkDirectory(directory)
+                && nemoChonkPublishesReasoningEffort(directory))
             || (Inkling2Availability.isRuntimeAvailable
                 && isInkling2Directory(directory)
                 && chatTemplateText(in: directory)?.contains("reasoning_effort") == true)
@@ -1557,6 +1717,17 @@ public struct ModelConfig: Codable {
             // exactly the half-downloaded case the load path refuses for the
             // backbone; here it must keep the composer closed instead.
             supported = DeepSeekV41VisionWeights.directoryHasTower(directory)
+        } else if NemoChonkAvailability.isRuntimeAvailable, isNemoChonkDirectory(directory),
+                  let config = try? NemoChonkConfig.decode(
+                      contentsOf: directory.appendingPathComponent("params.json")
+                  ),
+                  let vision = config.vision {
+            // The tower's own tensors must be in the snapshot: a config can
+            // promise a tower the shards do not ship, and the composer's
+            // attachment button must not advertise a picture the load refuses.
+            supported = NemoChonkPreflight.visionTowerIsPresent(
+                snapshotDir: directory, blockCount: vision.numHiddenLayers
+            )
         } else if Inkling2Availability.isRuntimeAvailable, isInkling2Directory(directory),
                   let config = try? Inkling2Config.decode(
                       contentsOf: directory.appendingPathComponent("config.json")
@@ -1632,17 +1803,23 @@ public struct ModelConfig: Codable {
     /// What an attachment of this pixel size is expected to cost the vision tower,
     /// from the resize plan alone.
     ///
-    /// The range across images the checkpoint accepts is wide (0.32 s for the
-    /// smallest, 6.95 s for the largest on the device encode, measured), so the
-    /// composer shows this before the encode rather than letting a large photo look
-    /// like a hang.
+    /// The range across images a checkpoint accepts is wide (DeepSeek V4.1's
+    /// device encode is 0.32 s for the smallest and 6.95 s for the largest,
+    /// measured; Mistral 5 Nano's host tower is 0.19 s at 16 patches to
+    /// 26.98 s at 4,144 and ~124 s at its 12,100-patch maximum, measured), so
+    /// the composer shows this before the encode rather than letting a large
+    /// photo look like a hang. Both families are priced from their own grid
+    /// rule; nil for a model with no vision tower.
     nonisolated public static func visionCostEstimate(
         modelPath: String?,
         width: Int,
         height: Int
     ) -> DeepSeekV41VisionPricing.Estimate? {
-        guard let spec = visionSpec(modelPath: modelPath) else { return nil }
-        return DeepSeekV41VisionPricing.estimate(width: width, height: height, spec: spec)
+        if let spec = visionSpec(modelPath: modelPath) {
+            return DeepSeekV41VisionPricing.estimate(width: width, height: height, spec: spec)
+        }
+        guard nemoChonkVisionCostModelApplies(modelPath: modelPath) else { return nil }
+        return NemoChonkVisionPricing.estimate(width: width, height: height)
     }
 
     /// What ONE attachment can cost, at either end of the images this checkpoint
@@ -1657,8 +1834,18 @@ public struct ModelConfig: Codable {
     nonisolated public static func visionCostBounds(
         modelPath: String?
     ) -> DeepSeekV41VisionPricing.Bounds? {
-        guard let spec = visionSpec(modelPath: modelPath) else { return nil }
-        return DeepSeekV41VisionPricing.bounds(spec: spec)
+        if let spec = visionSpec(modelPath: modelPath) {
+            return DeepSeekV41VisionPricing.bounds(spec: spec)
+        }
+        guard nemoChonkVisionCostModelApplies(modelPath: modelPath) else { return nil }
+        return NemoChonkVisionPricing.bounds()
+    }
+
+    /// Whether a path is a Mistral 5 Nano snapshot whose tower is really
+    /// present -- the same gate `supportsVision` uses.
+    nonisolated private static func nemoChonkVisionCostModelApplies(modelPath: String?) -> Bool {
+        guard let path = modelPath, !path.isEmpty else { return false }
+        return supportsVision(modelPath: path)
     }
 
     private final class VisionSpecBox: NSObject {
@@ -1677,6 +1864,112 @@ public struct ModelConfig: Codable {
         let modelType = json["model_type"] as? String
         let architectures = json["architectures"] as? [String]
         return isSparkModel(modelType: modelType, architectures: architectures)
+    }
+
+    /// Whether the model directory holds a Mistral 5 Nano (NemoChonk)
+    /// checkpoint. This family has no `config.json`; identity is `params.json`'s
+    /// own shape (`hybrid_layer_pattern` plus `gdp`/`dsa`/`moe`).
+    nonisolated static func isNemoChonkDirectory(_ directory: URL) -> Bool {
+        let paramsUrl = directory.appendingPathComponent("params.json")
+        guard let data = try? Data(contentsOf: paramsUrl),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return NemoChonkConfig.identifies(json)
+    }
+
+    /// Whether the snapshot's `tekken.json` publishes a `reasoning_effort`
+    /// model setting. The v15 template is GENERATED by mistral-common rather
+    /// than shipped as a jinja file, so the tokenizer's own
+    /// `model_settings_builder` is the authority on whether the level menu is
+    /// honest for this checkpoint.
+    nonisolated static func nemoChonkPublishesReasoningEffort(_ directory: URL) -> Bool {
+        nemoChonkEffortLadder(directory) != nil
+    }
+
+    /// The `reasoning_effort` words the snapshot's `tekken.json` publishes, in
+    /// the checkpoint's own order, or nil when it publishes none.
+    ///
+    /// This is the ladder the menu offers: the checkpoint's
+    /// `model_settings_builder.reasoning_effort.values` is `["low", "high",
+    /// "max"]` on the published snapshot, so a menu that offered only the
+    /// engine's two levels would hide a level the model was trained to read.
+    ///
+    /// Gated on the FAMILY, not on the file: `tekken.json` is Mistral's own
+    /// tokenizer format and another Mistral checkpoint could ship one whose
+    /// `model_settings_builder` names a setting this app does not render. Only
+    /// a NemoChonk snapshot's ladder is this family's.
+    ///
+    /// Memoized by path with the same stamp rule as `supportsVision`: a
+    /// positive never needs revisiting, a negative does, because a
+    /// half-finished download lands `tekken.json` later.
+    nonisolated public static func nemoChonkEffortLadder(modelPath: String?) -> [String]? {
+        guard let modelPath, !modelPath.isEmpty else { return nil }
+        return nemoChonkEffortLadder(URL(fileURLWithPath: modelPath))
+    }
+
+    nonisolated static func nemoChonkEffortLadder(_ directory: URL) -> [String]? {
+        let key = directory.path as NSString
+        let stamp = snapshotStamp(directory)
+        // The SAME rule as `supportsVision`: a POSITIVE (a non-empty ladder) is
+        // kept -- the checkpoint's own `tekken.json` does not grow a ladder
+        // twice -- and a NEGATIVE is only kept while the snapshot's stamp is
+        // unchanged, because a half-finished download lands `tekken.json`
+        // later. The condition used to be inverted (`cached.ladder.isEmpty ||
+        // ...`), so a positive was never reused and the ~33 MB `tekken.json`
+        // was re-read and JSON-parsed on every call (the menu reads this from
+        // `ContentView.body`, and the server's `buildTurnPlan` reads it per
+        // request), while a negative was returned forever.
+        if let cached = nemoChonkLadderCache.object(forKey: key) as? StampedLadderBox,
+           !cached.ladder.isEmpty || (cached.stamp != nil && cached.stamp == stamp) {
+            return cached.ladder.isEmpty ? nil : cached.ladder
+        }
+        let ladder = isNemoChonkDirectory(directory)
+            ? readNemoChonkEffortLadder(directory) : nil
+        nemoChonkLadderCache.setObject(
+            StampedLadderBox(
+                ladder: ladder ?? [],
+                stamp: ladder == nil ? stamp : nil
+            ),
+            forKey: key
+        )
+        return ladder
+    }
+
+    /// One read of `tekken.json`'s `model_settings_builder.reasoning_effort`.
+    /// The file is ~33 MB, so this is called once per path, not per frame.
+    nonisolated private static func readNemoChonkEffortLadder(_ directory: URL) -> [String]? {
+        let tekkenUrl = directory.appendingPathComponent("tekken.json")
+        guard let data = try? Data(contentsOf: tekkenUrl),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let builder = json["model_settings_builder"] as? [String: Any],
+              let effort = builder["reasoning_effort"] as? [String: Any],
+              let values = effort["values"] as? [String],
+              !values.isEmpty else {
+            return nil
+        }
+        return values
+    }
+
+    /// A memoized ladder plus, for a nil answer, the stamp it was decided at.
+    private final class StampedLadderBox: NSObject {
+        /// Empty for a negative; `stamp` then says when that was decided.
+        let ladder: [String]
+        let stamp: TimeInterval?
+
+        init(ladder: [String], stamp: TimeInterval?) {
+            self.ladder = ladder
+            self.stamp = stamp
+        }
+    }
+
+    nonisolated(unsafe) private static let nemoChonkLadderCache = NSCache<NSString, NSObject>()
+
+    /// Drops every memoized effort ladder, so the next call re-reads the
+    /// snapshot's `tekken.json`. Used by tests and by anything that knows a
+    /// snapshot changed.
+    nonisolated public static func invalidateNemoChonkLadderCache() {
+        nemoChonkLadderCache.removeAllObjects()
     }
 
     /// Whether the model directory holds an Inkling 2 checkpoint. Uses the same

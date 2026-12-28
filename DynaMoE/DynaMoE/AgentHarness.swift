@@ -32,7 +32,7 @@ public struct ToolDefinition: Codable, Equatable, Sendable {
     }
 }
 
-public struct ParsedToolCall: Equatable {
+public nonisolated struct ParsedToolCall: Equatable {
     public let name: String
     public let arguments: [String: Any]
     public let rawArguments: String
@@ -43,7 +43,7 @@ public struct ParsedToolCall: Equatable {
     }
 }
 
-public struct AnyCodable: Codable, Equatable, @unchecked Sendable {
+public nonisolated struct AnyCodable: Codable, Equatable, @unchecked Sendable {
     public let value: Any
 
     public init(_ value: Any) {
@@ -4066,6 +4066,40 @@ extension ToolExecutionStatus {
     }
 }
 
+/// The names of every installed tool, readable from outside the main actor.
+///
+/// `AgentHarness` is MainActor-isolated (`SWIFT_DEFAULT_ACTOR_ISOLATION`), so
+/// a detached turn task cannot read `tools` for them, and reading it anyway is
+/// a data race. Both `AgentHarness.parseToolCalls(from:)` and
+/// `StreamingToolParser.parseStreamingToolCalls` need the set for the parser's
+/// raw-JSON fallback, so the registry mirrors its keys here under a lock on
+/// every registration change.
+public nonisolated final class RegisteredToolNames: @unchecked Sendable {
+    public static let shared = RegisteredToolNames()
+    private let lock = NSLock()
+    private var names: Set<String> = []
+
+    private init() {}
+
+    public var snapshot: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return names
+    }
+
+    func insert(_ name: String) {
+        lock.lock()
+        names.insert(name)
+        lock.unlock()
+    }
+
+    func remove(_ name: String) {
+        lock.lock()
+        names.remove(name)
+        lock.unlock()
+    }
+}
+
 public final class AgentHarness {
     public static let shared = AgentHarness()
 
@@ -4782,6 +4816,7 @@ public final class AgentHarness {
 
     public func registerTool(_ tool: AgentTool) {
         tools[tool.definition.function.name] = tool
+        RegisteredToolNames.shared.insert(tool.definition.function.name)
         // Re-registering an already-loaded tool keeps it loaded.
         mutateLoadedTools { set in
             if set[tool.definition.function.name] != nil {
@@ -4799,6 +4834,7 @@ public final class AgentHarness {
         mutateLoadedTools { set in
             for tool in batch {
                 tools[tool.definition.function.name] = tool
+                RegisteredToolNames.shared.insert(tool.definition.function.name)
                 if set[tool.definition.function.name] != nil {
                     set[tool.definition.function.name] = tool
                 }
@@ -4820,6 +4856,7 @@ public final class AgentHarness {
     @discardableResult
     public func unregisterTool(named name: String) -> Bool {
         let wasInstalled = tools.removeValue(forKey: name) != nil
+        if wasInstalled { RegisteredToolNames.shared.remove(name) }
         let wasLoaded = mutateLoadedTools { $0.removeValue(forKey: name) != nil }
         if wasInstalled || wasLoaded {
             syncGrammar()
@@ -4834,6 +4871,7 @@ public final class AgentHarness {
         guard !matching.isEmpty else { return 0 }
         for name in matching {
             tools.removeValue(forKey: name)
+            RegisteredToolNames.shared.remove(name)
         }
         mutateLoadedTools { set in
             for name in matching {
@@ -4852,6 +4890,7 @@ public final class AgentHarness {
         var removed = Set<String>()
         for name in names where tools.removeValue(forKey: name) != nil {
             removed.insert(name)
+            RegisteredToolNames.shared.remove(name)
         }
         let removedFromSet = mutateLoadedTools { set -> Set<String> in
             var gone = Set<String>()
@@ -5887,13 +5926,27 @@ public final class AgentHarness {
     /// unloaded-tool notice). Shared by `buildSystemPrompt` and
     /// `refreshingLoadedToolsSection(inPrompt:)` so a mid-run refresh renders
     /// byte-identical text to a freshly built prompt.
-    public func buildToolsSection(mode: AgentMode = .code) -> String {
+    public func buildToolsSection(mode: AgentMode = .code, isNemoChonkModel: Bool = false) -> String {
         var prompt = "# Tools\n\nOnly the following functions are currently loaded and callable:\n\n<tools>\n"
         let toolSchemaEncoder = JSONEncoder()
         toolSchemaEncoder.outputFormatting = [.sortedKeys]
         for tool in availableToolDefinitions(mode: mode) {
             if let data = try? toolSchemaEncoder.encode(tool),
-               let jsonStr = String(data: data, encoding: .utf8) {
+               var jsonStr = String(data: data, encoding: .utf8) {
+                // Tool metadata (names, descriptions, schema strings) can come
+                // from an MCP server or an API client. Mistral 5 Nano's tekken
+                // tokenizer special-tokenizes marker literals anywhere in the
+                // prompt, so a literal `[IMG]` in a description would make
+                // every later turn fail the placeholder-count check and a
+                // `[TOOL_CALLS]` would forge a call. The system turn itself
+                // stays verbatim (the family's own instructions spell a
+                // worked example), so the untrusted copy is neutralized here,
+                // at its source.
+                if isNemoChonkModel {
+                    jsonStr = NemoChonkPrompt().escaped(
+                        jsonStr, includingImagePlaceholder: true
+                    )
+                }
                 prompt += jsonStr + "\n"
             }
         }
@@ -6112,7 +6165,28 @@ public final class AgentHarness {
     /// block still omitted it (observed live: the model burned 500+ tokens never
     /// committing to a call). Returns the prompt unchanged when it carries no tools
     /// section (non-agent chat) or the rendered section already matches the registry.
-    public func refreshingLoadedToolsSection(inPrompt prompt: String, mode: AgentMode = .code) -> String {
+    public func refreshingLoadedToolsSection(
+        inPrompt originalPrompt: String, mode: AgentMode = .code, isNemoChonkModel: Bool = false
+    ) -> String {
+        var prompt = originalPrompt
+        // NemoChonk declares its tools in the v15 template's own
+        // `[AVAILABLE_TOOLS]` block, separate from the `# Tools` section
+        // below: a live `tools_load`/`tools_unload` has to rewrite BOTH, or
+        // the two surfaces disagree for the rest of the run. The harness
+        // receives the definitions through `$activeTurnToolSet`, which the
+        // caller binds around this call.
+        if isNemoChonkModel {
+            let declarations = availableToolDefinitions(mode: mode)
+                .map { NemoChonkToolDeclaration($0) }
+            if let refreshed = NemoChonkPrompt().refreshingToolDeclarationBlock(
+                in: prompt, tools: declarations
+            ) {
+                if refreshed != prompt {
+                    print("🔄 [TOOLS] NemoChonk [AVAILABLE_TOOLS] changed since this prompt was built — rewriting it")
+                }
+                prompt = refreshed
+            }
+        }
         let sectionMarker = "# Tools\n\nOnly the following functions are currently loaded and callable:"
         guard let toolsStart = prompt.range(of: sectionMarker)?.lowerBound else { return prompt }
         // This heading is a STRUCTURAL anchor, not just prose: it is where the
@@ -6126,7 +6200,9 @@ public final class AgentHarness {
         // `mode` must travel with the refresh: rebuilding the block from the
         // unfiltered registry would hand a plan-mode turn its write tools back
         // on the very next agent step.
-        let refreshed = String(prompt[..<toolsStart]) + buildToolsSection(mode: mode) + "\n" + heading + String(prompt[headingRange.upperBound...])
+        let refreshed = String(prompt[..<toolsStart])
+            + buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
+            + "\n" + heading + String(prompt[headingRange.upperBound...])
         if refreshed == prompt { return prompt }
         print("🔄 [TOOLS] tool block changed since this prompt was built — rewriting system tools section (loaded=\(loadedTools.count))")
         return refreshed
@@ -6210,13 +6286,20 @@ public final class AgentHarness {
         isGemma4Model: Bool = false,
         isDeepSeekV41Model: Bool = false,
         isInkling2Model: Bool = false,
+        isNemoChonkModel: Bool = false,
         currentDate: Date = Date(),
         budget: AgentBudget? = nil
     ) -> String {
         var prompt = AgentHarness.formattedDateTimeContext(date: currentDate) + "\n\n"
         let cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanBase.isEmpty {
-            prompt += cleanBase + "\n\n"
+            // The base system can carry client/user text; for Mistral 5 Nano
+            // its marker literals are neutralized before they are joined to the
+            // family's own instructions.
+            let safeBase = isNemoChonkModel
+                ? NemoChonkPrompt().escaped(cleanBase, includingImagePlaceholder: true)
+                : cleanBase
+            prompt += safeBase + "\n\n"
         }
         prompt += """
         # Subagent Role
@@ -6226,16 +6309,20 @@ public final class AgentHarness {
         The coordinator owns the conversation with the user; you do not. Work only on the task you were given, with the tools listed below, and return a report the coordinator can use. Do not ask the user questions and do not wait for approval you cannot receive.
 
         """
-        prompt += workerWorkspaceSection()
+        let workspaceSection = workerWorkspaceSection()
+        prompt += isNemoChonkModel
+            ? NemoChonkPrompt().escaped(workspaceSection, includingImagePlaceholder: true)
+            : workspaceSection
         if mode == .plan {
             prompt += PlanModePolicy.directive(toolNames: availableToolDefinitions(mode: mode).map { $0.function.name }) + "\n\n"
         }
-        prompt += buildToolsSection(mode: mode)
+        prompt += buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
         prompt += Self.workerToolCallSyntaxSection(
             isLingModel: isLingModel,
             isGemma4Model: isGemma4Model,
             isDeepSeekV41Model: isDeepSeekV41Model,
-            isInkling2Model: isInkling2Model
+            isInkling2Model: isInkling2Model,
+            isNemoChonkModel: isNemoChonkModel
         )
         prompt += """
 
@@ -6298,13 +6385,17 @@ public final class AgentHarness {
         isLingModel: Bool,
         isGemma4Model: Bool,
         isDeepSeekV41Model: Bool,
-        isInkling2Model: Bool = false
+        isInkling2Model: Bool = false,
+        isNemoChonkModel: Bool = false
     ) -> String {
         if isDeepSeekV41Model {
             return "\n\n" + DeepSeekV41ToolDialect.instructions() + "\n\n"
         }
         if isInkling2Model {
             return "\n\n" + Inkling2ToolDialect.instructions() + "\n\n"
+        }
+        if isNemoChonkModel {
+            return "\n\n" + NemoChonkToolDialect.instructions() + "\n\n"
         }
         if isLingModel {
             return """
@@ -6561,10 +6652,13 @@ public final class AgentHarness {
         """
     }
 
-    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
+    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, isNemoChonkModel: Bool = false, mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
             cleanBase = "You are an expert AI software engineering and reasoning assistant with direct access to local macOS development tools."
+        }
+        if isNemoChonkModel {
+            cleanBase = NemoChonkPrompt().escaped(cleanBase, includingImagePlaceholder: true)
         }
 
         var prompt = ""
@@ -6585,7 +6679,7 @@ public final class AgentHarness {
             ) + "\n\n"
         }
 
-        prompt += buildToolsSection(mode: mode)
+        prompt += buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
 
         // The heading is always present; only the body follows the master
         // switch. See `subagentPolicyHeading` for why it cannot be omitted.
@@ -6599,7 +6693,11 @@ public final class AgentHarness {
         // past it also keeps the "refreshed == freshly built" invariant true.
         let skillsSection = buildSkillsSection()
         if !skillsSection.isEmpty {
-            prompt += "\n\n" + skillsSection
+            // Skill names and descriptions come from files on disk; for Mistral
+            // 5 Nano they cross the same marker neutralization as tool metadata.
+            prompt += "\n\n" + (isNemoChonkModel
+                ? NemoChonkPrompt().escaped(skillsSection, includingImagePlaceholder: true)
+                : skillsSection)
         }
 
         // Where this conversation's tools run. Deliberately AFTER the skills
@@ -6612,7 +6710,10 @@ public final class AgentHarness {
         // did (`workerWorkspaceSection`). With a directory per conversation the
         // model cannot infer it, and a wrong guess costs a failed shell_run.
         if let workspace = workingDirectory {
-            prompt += Self.workspaceSection(for: workspace)
+            let section = Self.workspaceSection(for: workspace)
+            prompt += isNemoChonkModel
+                ? NemoChonkPrompt().escaped(section, includingImagePlaceholder: true)
+                : section
         }
 
         // The local prompt is assembled here rather than by
@@ -6718,6 +6819,24 @@ public final class AgentHarness {
 
             \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
+            """
+        } else if isNemoChonkModel {
+            // The v15 template declares the tools in `[AVAILABLE_TOOLS]` and
+            // defines the call as `[TOOL_CALLS]name[ARGS]{json}`, so the
+            // instructions teach exactly that block rather than ChatML's.
+            prompt += "\n\n" + NemoChonkToolDialect.instructions()
+            prompt += """
+
+
+            \(AgentHarness.webResearchGroundingRules())
+
+            Tool Result Format & Reading Guidance:
+            Tool results arrive as text blocks inside the family's tool-results
+            block, not as JSON, and may carry `--- content ---` sections,
+            truncation markers and page hints. Read the content section as the
+            actual file/page text; `next_start_line`/`continuation_hint` mean the
+            result was paged, so call the tool again with that start line rather
+            than assuming the document is broken.
             """
         } else if isInkling2Model {
             // The checkpoint's own template defines the call shape, so the
@@ -6869,6 +6988,45 @@ public final class AgentHarness {
             // so a live continuation opened a channel the rebuilt history never opened
             // and the pinned prefix was lost on every turn after a tool call.
             turn += ChatPromptFormatter.openReasoningSuffix
+        }
+        return turn
+    }
+
+    /// Mistral 5 Nano's v15 tool-result turn: one `[TOOL_RESULTS]payload[/TOOL_RESULTS]`
+    /// block per result, with no role marker and NO assistant prefix.
+    ///
+    /// The template has exactly one turn frame (`[INST]...[/INST]`) and writes no
+    /// whitespace between messages, so a result follows the call turn's `</s>`
+    /// directly and generation begins right after the last `[/TOOL_RESULTS]`.
+    ///
+    /// This arm exists because the ChatML shape this family used to fall into
+    /// (`[im_start]user` + `[tool_response]` + `[im_start]assistant\n<think>`) is
+    /// not this checkpoint's dialect at all. The injected `<think>` opened a
+    /// reasoning channel the model was never post-trained to see, so it wrote its
+    /// reasoning with NO `[THINK]` opener and only a `[/THINK]` closer -- which
+    /// `NemoChonkReply.split` then read as answer text, putting the whole reasoning
+    /// block in the bubble and breaking the append-only contract mid-stream.
+    ///
+    /// The payload is the same `renderToolResultForModel` rendering the history
+    /// rebuild embeds, so a live continuation and a rebuilt history are the same
+    /// bytes and the pin survives the round trip. The ground-truth and
+    /// registration notices are deliberately NOT written here: the rebuild cannot
+    /// reproduce them (it holds the rendered payload, not the result JSON), and a
+    /// notice on one side only would diverge the prefix at the first result block.
+    public func formatNemoChonkToolResponseTurn(
+        responses: [String], imageCounts: [Int] = []
+    ) -> String {
+        var turn = ""
+        for (index, r) in responses.enumerated() {
+            // A result that carries pictures gets one `[IMG]` placeholder per
+            // image FIRST inside the block, in the order the engine expands
+            // them. The count comes from the images that actually decoded,
+            // never from the refs that were asked for.
+            let imageCount = index < imageCounts.count ? imageCounts[index] : 0
+            turn += NemoChonkToolDialect.resultTurn(
+                payload: Self.renderToolResultForModel(r),
+                imageCount: imageCount
+            )
         }
         return turn
     }
@@ -7207,6 +7365,9 @@ public final class AgentHarness {
         if modelConfig?.isInkling2Model == true {
             return Inkling2ToolDialect.truncatedCallInstruction()
         }
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkToolDialect.truncatedCallInstruction()
+        }
         return "Your previous tool call was cut off before it could be parsed. Re-emit the "
             + "ENTIRE call now, complete and correctly formatted: the <tool_call> opener, "
             + "<function=name> with every needed <parameter=key>value</parameter> block, then "
@@ -7218,6 +7379,9 @@ public final class AgentHarness {
     public static func actionContinuationInstruction(modelConfig: ModelConfig?) -> String {
         if modelConfig?.isInkling2Model == true {
             return Inkling2ToolDialect.actionContinuationInstruction()
+        }
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkToolDialect.actionContinuationInstruction()
         }
         return "If you intended to take an action, execute it now by emitting a complete tool "
             + "call like <tool_call><function=file_read><parameter=path>/Users/example.txt"
@@ -7264,13 +7428,21 @@ public final class AgentHarness {
     /// matched none of the four markers, and the turn ended as prose with the
     /// action never taken. The marker is one added token no other family emits,
     /// so asking unconditionally costs nothing.
-    public func hasToolCallMarkup(in text: String) -> Bool {
-        text.contains(StreamingToolParser.qwenToolCallOpen)
-            || text.contains(StreamingToolParser.qwenFunctionOpen)
-            || text.contains(StreamingToolParser.llamaTagOpen)
-            || text.contains(StreamingToolParser.gemmaToolCallOpen)
-            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
-            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
+    nonisolated public func hasToolCallMarkup(in text: String, isNemoChonkModel: Bool = false) -> Bool {
+        // A NemoChonk turn's `[THINK]` reasoning may quote the system prompt's
+        // worked `[TOOL_CALLS]` example; only the text outside the reasoning
+        // block counts as a call attempt. `NemoChonkReply.shouldFreeze` applies
+        // the same rule.
+        let scanned = isNemoChonkModel
+            ? NemoChonkReply.textOutsideThinking(in: text)
+            : text
+        return scanned.contains(StreamingToolParser.qwenToolCallOpen)
+            || scanned.contains(StreamingToolParser.qwenFunctionOpen)
+            || scanned.contains(StreamingToolParser.llamaTagOpen)
+            || scanned.contains(StreamingToolParser.gemmaToolCallOpen)
+            || scanned.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
+            || scanned.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
+            || scanned.contains(NemoChonkPromptMarkers.familyDefault.toolCalls)
     }
 
     /// Response text with every `<tool_call>…</tool_call>` block removed, so callers can
@@ -7284,7 +7456,11 @@ public final class AgentHarness {
     /// matches without a surrounding `<tool_call>`). Missing any of these would leave raw
     /// markup behind, making the caller think the model wrote an answer.
     public func responseTextWithoutToolCalls(_ text: String) -> String {
-        let pattern = #"<tool_call>[\s\S]*?</tool_call>|<\|python_tag\|>[\s\S]*?(?:</\|python_tag\|>|$)|<function=[^>]*>[\s\S]*?(?:</function>|$)|<\|tool_call>[\s\S]*$"#
+        let nemoCallOpen = NSRegularExpression.escapedPattern(
+            for: NemoChonkPromptMarkers.familyDefault.toolCalls
+        )
+        let pattern = #"<tool_call>[\s\S]*?</tool_call>|<\|python_tag\|>[\s\S]*?(?:</\|python_tag\|>|$)|<function=[^>]*>[\s\S]*?(?:</function>|$)|<\|tool_call>[\s\S]*$|"#
+            + nemoCallOpen + #"[\s\S]*$"#
         guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
@@ -7326,6 +7502,20 @@ public final class AgentHarness {
     // MARK: - Tolerant Tool Call Parser (XML + JSON + Multi-Call + Truncation Recovery)
 
     public func parseToolCalls(from text: String) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
+        AgentHarness.parseToolCalls(
+            from: text, knownToolNames: RegisteredToolNames.shared.snapshot
+        )
+    }
+
+    /// The pure body of `parseToolCalls(from:)`, callable off the main actor.
+    ///
+    /// `knownToolNames` is what the raw-JSON fallback matches a bare
+    /// `{"name": ..., "arguments": ...}` against. A caller outside the main
+    /// actor cannot read `tools`, so the names are passed in (the harness
+    /// mirrors them into `RegisteredToolNames`).
+    public nonisolated static func parseToolCalls(
+        from text: String, knownToolNames: Set<String>
+    ) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
         // A parameter closer the model split across lines (`</parameter=\n>`) would
         // otherwise be absorbed into the argument value and handed to the tool as
         // literal markup. Normalize before any of the parsers below look at it.
@@ -7334,7 +7524,7 @@ public final class AgentHarness {
         var broken: [String] = []
 
         // 1. Native XML function calls (<function=name>...<parameter=k>v</parameter>...)
-        let xmlCalls = parseAllXMLFunctionCalls(text)
+        let xmlCalls = AgentHarness.parseAllXMLFunctionCalls(text)
         if !xmlCalls.isEmpty {
             return (xmlCalls, [])
         }
@@ -7351,10 +7541,10 @@ public final class AgentHarness {
             let innerText = nsText.substring(with: innerRange).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !innerText.isEmpty else { continue }
 
-            let innerXml = parseAllXMLFunctionCalls(innerText)
+            let innerXml = AgentHarness.parseAllXMLFunctionCalls(innerText)
             if !innerXml.isEmpty {
                 calls.append(contentsOf: innerXml)
-            } else if let parsed = extractBalancedJSON(innerText) {
+            } else if let parsed = AgentHarness.extractBalancedJSON(innerText) {
                 if let name = parsed["name"] as? String {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
@@ -7376,10 +7566,10 @@ public final class AgentHarness {
             let parts = text.components(separatedBy: "<tool_call>")
             for part in parts.dropFirst() {
                 let candidate = part.replacingOccurrences(of: "</tool_call>", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let candXml = parseAllXMLFunctionCalls(candidate)
+                let candXml = AgentHarness.parseAllXMLFunctionCalls(candidate)
                 if !candXml.isEmpty {
                     calls.append(contentsOf: candXml)
-                } else if let parsed = extractBalancedJSON(candidate), let name = parsed["name"] as? String {
+                } else if let parsed = AgentHarness.extractBalancedJSON(candidate), let name = parsed["name"] as? String {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
                     calls.append(ParsedToolCall(name: name, arguments: args, rawArguments: rawArgs, rawText: candidate))
@@ -7391,8 +7581,7 @@ public final class AgentHarness {
 
         // 4. Fallback: Check if output contains raw JSON with a recognized tool name
         if calls.isEmpty {
-            let knownToolNames = Set(allToolDefinitions.map { $0.function.name })
-            if let parsed = extractBalancedJSON(text), let name = parsed["name"] as? String {
+            if let parsed = AgentHarness.extractBalancedJSON(text), let name = parsed["name"] as? String {
                 if knownToolNames.contains(name) {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
@@ -7404,7 +7593,7 @@ public final class AgentHarness {
         return (calls, broken)
     }
 
-    public func parseAllXMLFunctionCalls(_ text: String) -> [ParsedToolCall] {
+    public nonisolated static func parseAllXMLFunctionCalls(_ text: String) -> [ParsedToolCall] {
         var calls: [ParsedToolCall] = []
         let fnRegex = try? NSRegularExpression(pattern: "<function=([^>]+)>([\\s\\S]*?)(?:</function>|(?=<function=)|$)", options: [])
         let nsText = text as NSString
@@ -7439,7 +7628,7 @@ public final class AgentHarness {
             if let data = trimmedBody.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 args = json
-            } else if let parsed = extractBalancedJSON(body) {
+            } else if let parsed = AgentHarness.extractBalancedJSON(body) {
                 args = parsed
             } else {
                 let paramRegex = try? NSRegularExpression(pattern: "<parameter=([^>]+)>([\\s\\S]*?)(?:</parameter>|$)", options: [])
@@ -7481,7 +7670,7 @@ public final class AgentHarness {
     }
 
     /// String & escape aware balanced bracket JSON scanner
-    public func extractBalancedJSON(_ text: String) -> [String: Any]? {
+    public nonisolated static func extractBalancedJSON(_ text: String) -> [String: Any]? {
         var currentIndex = text.startIndex
         while currentIndex < text.endIndex, let startIdx = text[currentIndex...].firstIndex(of: "{") {
             let sub = text[startIdx...]

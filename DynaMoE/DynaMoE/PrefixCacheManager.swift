@@ -67,6 +67,38 @@ nonisolated public final class PrefixCacheManager: @unchecked Sendable {
 
     private init() {}
 
+#if DEBUG
+    /// Tests only: the pin state, so a test that calls `invalidate()` to
+    /// start clean can put another case's pin back instead of wiping it.
+    struct StateSnapshot {
+        fileprivate let activeSessionId: UUID?
+        fileprivate let pinnedTokenIds: [UInt32]
+        fileprivate let pinnedAsOfDate: (sessionId: UUID?, date: Date)?
+        fileprivate let pendingAsOfDates: [(sessionId: UUID, date: Date)]
+        fileprivate let metrics: PrefixCacheMetrics
+    }
+
+    func stateSnapshot() -> StateSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return StateSnapshot(
+            activeSessionId: activeSessionId, pinnedTokenIds: pinnedTokenIds,
+            pinnedAsOfDate: pinnedAsOfDate, pendingAsOfDates: pendingAsOfDates,
+            metrics: metrics
+        )
+    }
+
+    func restoreState(_ snapshot: StateSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSessionId = snapshot.activeSessionId
+        pinnedTokenIds = snapshot.pinnedTokenIds
+        pinnedAsOfDate = snapshot.pinnedAsOfDate
+        pendingAsOfDates = snapshot.pendingAsOfDates
+        metrics = snapshot.metrics
+    }
+#endif
+
     /// Finds the length of the longest matching token prefix between the proposed prompt and the cached state.
     /// - Parameters:
     ///   - promptTokenIds: The full tokenized prompt for the current turn.
