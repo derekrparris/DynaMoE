@@ -28,6 +28,7 @@ nonisolated public enum NemoChonkVisionBindingError: Error, Equatable, CustomStr
     case spanDigestMismatch(index: Int)
     case spanRowsUnavailable(index: Int)
     case promptTooLong(promptTokens: Int, available: Int)
+    case promptLengthOverflow
 
     public var description: String {
         switch self {
@@ -43,6 +44,8 @@ nonisolated public enum NemoChonkVisionBindingError: Error, Equatable, CustomStr
             return "image \(index + 1)'s rows are no longer encoded and its pixels were not sent again"
         case .promptTooLong(let promptTokens, let available):
             return "the image-expanded prompt needs \(promptTokens) positions but the cache holds \(available)"
+        case .promptLengthOverflow:
+            return "the image-expanded prompt length does not fit in an Int"
         }
     }
 }
@@ -87,15 +90,27 @@ nonisolated public enum NemoChonkVisionBinder {
     public static func pricedPromptTokens(
         promptTokenIds: [UInt32], grids: [NemoChonkVisionGrid], imageTokenID: Int
     ) throws -> Int {
-        let marker = UInt32(clamping: imageTokenID)
+        guard imageTokenID >= 0, let marker = UInt32(exactly: imageTokenID) else {
+            throw NemoChonkVisionError.invalidImageTokenID(imageTokenID)
+        }
         let placeholders = promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
         guard placeholders == grids.count else {
             throw NemoChonkVisionBindingError.placeholderCountMismatch(
                 placeholders: placeholders, images: grids.count
             )
         }
-        let expanded = grids.reduce(0) { $0 + $1.promptTokens }
-        return promptTokenIds.count - placeholders + expanded
+        var expanded = 0
+        for grid in grids {
+            try NemoChonkVisionPixels.validate(grid)
+            let (next, overflow) = expanded.addingReportingOverflow(grid.promptTokens)
+            guard !overflow else { throw NemoChonkVisionBindingError.promptLengthOverflow }
+            expanded = next
+        }
+        let (base, underflow) = promptTokenIds.count.subtractingReportingOverflow(placeholders)
+        guard !underflow else { throw NemoChonkVisionBindingError.promptLengthOverflow }
+        let (total, overflow) = base.addingReportingOverflow(expanded)
+        guard !overflow else { throw NemoChonkVisionBindingError.promptLengthOverflow }
+        return total
     }
 
     /// Expands the prompt and builds the position -> row map.
@@ -116,6 +131,19 @@ nonisolated public enum NemoChonkVisionBinder {
         guard rows.count == grids.count else {
             throw NemoChonkVisionBindingError.placeholderCountMismatch(
                 placeholders: grids.count, images: rows.count
+            )
+        }
+        // Every marker in the expanded prompt must sit inside a span: a stray
+        // `[IMG_BREAK]`/`[IMG_END]` in the prompt text would run as ordinary
+        // text. `validate`, `place` and `placeMixed` already hold this rule;
+        // `bind` was the one entry that did not.
+        let markerCount = expanded.tokens.filter {
+            $0 == imageTokenID || $0 == breakTokenID || $0 == endTokenID
+        }.count
+        let coveredPositions = expanded.ranges.reduce(0) { $0 + $1.count }
+        guard markerCount == coveredPositions else {
+            throw NemoChonkVisionError.imageMarkerOutsideSpans(
+                markers: markerCount, covered: coveredPositions
             )
         }
         var imageRows: [Int: [Float]] = [:]
@@ -179,10 +207,14 @@ nonisolated extension NemoChonkVisionBinder {
             )
         }
         let ids = promptTokenIds.map { Int($0) }
+        guard imageTokenID >= 0 else {
+            throw NemoChonkVisionError.invalidImageTokenID(imageTokenID)
+        }
         var spans: [NemoChonkVisionSpan] = []
         var imageRows: [Int: [Float]] = [:]
         var previousEnd = 0
         for (index, grid) in grids.enumerated() {
+            try NemoChonkVisionPixels.validate(grid)
             let range = ranges[index]
             guard range.lowerBound >= 0, range.upperBound <= ids.count else {
                 throw NemoChonkVisionError.spanRangeInvalid(
@@ -267,6 +299,9 @@ nonisolated extension NemoChonkVisionBinder {
             )
         }
         let ids = promptTokenIds.map { Int($0) }
+        guard imageTokenID >= 0 else {
+            throw NemoChonkVisionError.invalidImageTokenID(imageTokenID)
+        }
         let lastCarriedEnd = ranges.map(\.upperBound).max() ?? 0
 
         // Validate the carried spans the way `place` does.
@@ -275,6 +310,7 @@ nonisolated extension NemoChonkVisionBinder {
         var previousEnd = 0
         for (index, range) in ranges.enumerated() {
             let grid = grids[index]
+            try NemoChonkVisionPixels.validate(grid)
             guard range.lowerBound >= 0, range.upperBound <= ids.count else {
                 throw NemoChonkVisionError.spanRangeInvalid(
                     image: index, range: range, promptTokens: ids.count
@@ -335,6 +371,12 @@ nonisolated extension NemoChonkVisionBinder {
             let id = ids[position]
             if id == imageTokenID, position >= lastCarriedEnd, nextNew < grids.count {
                 let grid = grids[nextNew]
+                try NemoChonkVisionPixels.validate(grid)
+                guard rows[nextNew].count == grid.imageTokens else {
+                    throw NemoChonkVisionError.spanLengthMismatch(
+                        image: nextNew, expected: grid.imageTokens, actual: rows[nextNew].count
+                    )
+                }
                 let expected = NemoChonkVisionPixels.promptTokens(
                     grid: grid, imageTokenID: imageTokenID,
                     breakTokenID: breakTokenID, endTokenID: endTokenID

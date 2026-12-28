@@ -27,6 +27,7 @@
 //  embeddings; only the `[IMG]` positions are replaced by the tower's rows.
 //
 
+import Accelerate
 import Foundation
 
 // MARK: - Errors
@@ -34,9 +35,11 @@ import Foundation
 nonisolated public enum NemoChonkVisionError: Error, Equatable, CustomStringConvertible {
     case invalidImage(width: Int, height: Int)
     case invalidImageTokenID(Int)
+    case invalidGrid(rows: Int, columns: Int)
     case gridTooLarge(rows: Int, columns: Int)
     case placeholderCountMismatch(placeholders: Int, images: Int)
     case spanLengthMismatch(image: Int, expected: Int, actual: Int)
+    case spanGridMismatch(image: Int)
     case rowWidthMismatch(image: Int, position: Int, expected: Int, actual: Int)
     case spanCountMismatch(spans: Int, ranges: Int)
     case spanRangeInvalid(image: Int, range: Range<Int>, promptTokens: Int)
@@ -50,12 +53,16 @@ nonisolated public enum NemoChonkVisionError: Error, Equatable, CustomStringConv
             return "an image of \(width)x\(height) has no pixels"
         case .invalidImageTokenID(let id):
             return "image token id \(id) is not a token id"
+        case .invalidGrid(let rows, let columns):
+            return "an image grid of \(rows)x\(columns) cells is not a positive grid"
         case .gridTooLarge(let rows, let columns):
-            return "an image grid of \(rows)x\(columns) cells is past the checkpoint's 110x110 patches"
+            return "an image grid of \(rows)x\(columns) cells is past the checkpoint's 55x55 token grid (110x110 patches)"
         case .placeholderCountMismatch(let placeholders, let images):
             return "the prompt has \(placeholders) image placeholder(s) but \(images) image(s) were supplied"
         case .spanLengthMismatch(let image, let expected, let actual):
             return "image \(image) has \(actual) span rows where its grid needs \(expected)"
+        case .spanGridMismatch(let image):
+            return "image \(image)'s recorded span carries a different grid than the one supplied"
         case .rowWidthMismatch(let image, let position, let expected, let actual):
             return "image \(image) row \(position) is \(actual) wide, expected \(expected)"
         case .spanCountMismatch(let spans, let ranges):
@@ -133,6 +140,24 @@ nonisolated public enum NemoChonkVisionPixels {
     public static let tokenStride = patchSize * spatialMergeSize
     /// The largest grid the checkpoint accepts: 110 x 110 patches.
     public static let maxPatchSide = maxImageSize / patchSize
+    /// The largest TOKEN grid: 55 x 55 cells, i.e. `maxPatchSide` patches per
+    /// side divided by the 2x2 spatial merge. Comparing token counts against
+    /// `maxPatchSide` itself let a 56..110-cell grid pass validation even
+    /// though its patch grid is past 110.
+    public static let maxTokenSide = maxPatchSide / spatialMergeSize
+
+    /// Refuses a grid that is not positive or is past the checkpoint's 55x55
+    /// token grid. Every throwing vision entry point (\(expand), validate,
+    /// bind, place, the tower) shares this rule so a crafted
+    /// `NemoChonkVisionGrid` can never be silently dropped.
+    public static func validate(_ grid: NemoChonkVisionGrid) throws {
+        guard grid.isValid else {
+            throw NemoChonkVisionError.invalidGrid(rows: grid.tokenRows, columns: grid.tokenColumns)
+        }
+        guard grid.tokenRows <= maxTokenSide, grid.tokenColumns <= maxTokenSide else {
+            throw NemoChonkVisionError.gridTooLarge(rows: grid.tokenRows, columns: grid.tokenColumns)
+        }
+    }
 
     /// Python's `round`: half to even. Swift's `.rounded()` is half away from
     /// zero, which disagrees on exactly the halves this rule can hit.
@@ -163,7 +188,7 @@ nonisolated public enum NemoChonkVisionPixels {
         guard wt > 0, ht > 0 else {
             throw NemoChonkVisionError.invalidImage(width: width, height: height)
         }
-        guard wt <= maxPatchSide, ht <= maxPatchSide else {
+        guard wt <= maxTokenSide, ht <= maxTokenSide else {
             throw NemoChonkVisionError.gridTooLarge(rows: ht, columns: wt)
         }
         return NemoChonkVisionGrid(tokenRows: ht, tokenColumns: wt)
@@ -182,7 +207,7 @@ nonisolated public enum NemoChonkVisionPixels {
         // nonsensical one rather than trapping on the reserve or looping
         // forever.
         guard grid.tokenRows >= 0, grid.tokenColumns >= 0,
-              grid.tokenRows <= maxPatchSide, grid.tokenColumns <= maxPatchSide else {
+              grid.tokenRows <= maxTokenSide, grid.tokenColumns <= maxTokenSide else {
             return []
         }
         var tokens: [Int] = []
@@ -200,7 +225,7 @@ nonisolated public enum NemoChonkVisionPixels {
         grid: NemoChonkVisionGrid, imageTokenID: Int
     ) -> [Int] {
         guard grid.tokenRows >= 0, grid.tokenColumns >= 0,
-              grid.tokenRows <= maxPatchSide, grid.tokenColumns <= maxPatchSide else {
+              grid.tokenRows <= maxTokenSide, grid.tokenColumns <= maxTokenSide else {
             return []
         }
         var positions: [Int] = []
@@ -426,6 +451,9 @@ nonisolated public enum NemoChonkVisionPrompt {
         guard imageTokenID >= 0 else {
             throw NemoChonkVisionError.invalidImageTokenID(imageTokenID)
         }
+        for grid in grids {
+            try NemoChonkVisionPixels.validate(grid)
+        }
         let placeholders = promptTokenIds.filter { $0 == imageTokenID }.count
         guard placeholders == grids.count else {
             throw NemoChonkVisionError.placeholderCountMismatch(
@@ -478,6 +506,10 @@ nonisolated public enum NemoChonkVisionPrompt {
             }
             previousEnd = span.range.upperBound
             let grid = grids[image]
+            try NemoChonkVisionPixels.validate(grid)
+            guard span.grid == grid else {
+                throw NemoChonkVisionError.spanGridMismatch(image: image)
+            }
             guard span.rows.count == grid.imageTokens else {
                 throw NemoChonkVisionError.spanLengthMismatch(
                     image: image, expected: grid.imageTokens, actual: span.rows.count
@@ -525,9 +557,19 @@ nonisolated public enum NemoChonkVisionPrompt {
     ) throws -> [[Float]] {
         var output = embeddings
         for (image, span) in spans.enumerated() {
+            try NemoChonkVisionPixels.validate(span.grid)
+            guard span.range.lowerBound >= 0, span.range.upperBound <= output.count else {
+                throw NemoChonkVisionError.spanRangeInvalid(
+                    image: image, range: span.range, promptTokens: output.count
+                )
+            }
+            guard span.rows.count == span.grid.imageTokens else {
+                throw NemoChonkVisionError.spanLengthMismatch(
+                    image: image, expected: span.grid.imageTokens, actual: span.rows.count
+                )
+            }
             var rowIndex = 0
             for position in span.range {
-                guard position < output.count else { continue }
                 // The `[IMG]` positions are the first `wt` of each `wt + 1`
                 // block; the trailing marker keeps its embedding.
                 let offset = position - span.range.lowerBound
@@ -657,6 +699,225 @@ nonisolated public final class NemoChonkVisionTower {
         return 0.5 * t * (1 + tanhf(c * (t + 0.044715 * t * t * t)))
     }
 
+    /// `y = x Wᵀ` for a whole block of tokens through one BLAS GEMM.
+    ///
+    /// `weight` is row-major `[rows][columns]`. The tower used to call the
+    /// scalar `NemoChonkMath.matvec` once per patch per projection, which is
+    /// what made an ordinary image cost minutes of host time on the main
+    /// actor; this is the same arithmetic in one GEMM. The scalar form stays
+    /// as the definition the tests compare against.
+    static func linearBatched(
+        _ inputs: [[Float]], weight: [Float], rows: Int, columns: Int
+    ) throws -> [[Float]] {
+        let tokens = inputs.count
+        let (expected, overflow) = rows.multipliedReportingOverflow(by: columns)
+        guard !overflow, rows > 0, columns > 0, weight.count == expected else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "a linear of \(rows)x\(columns) was given \(weight.count) weight values"
+            )
+        }
+        for (index, row) in inputs.enumerated() where row.count != columns {
+            throw NemoChonkForwardError.shapeMismatch(
+                "linear input row \(index) has \(row.count) values, expected \(columns)"
+            )
+        }
+        guard tokens <= Int(Int32.max), rows <= Int(Int32.max), columns <= Int(Int32.max) else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "a linear of \(tokens)x\(rows)x\(columns) is past cblas_sgemm's Int32 dimensions"
+            )
+        }
+        guard tokens > 0 else { return [] }
+        var source = [Float]()
+        source.reserveCapacity(tokens * columns)
+        for row in inputs { source.append(contentsOf: row) }
+        var product = [Float](repeating: 0, count: tokens * rows)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            Int32(tokens), Int32(rows), Int32(columns),
+            1, source, Int32(columns),
+            weight, Int32(columns),
+            0, &product, Int32(rows)
+        )
+        var output: [[Float]] = []
+        output.reserveCapacity(tokens)
+        for token in 0..<tokens {
+            output.append(Array(product[(token * rows)..<((token + 1) * rows)]))
+        }
+        return output
+    }
+
+    /// `softmax(x - max(x))` over one contiguous row, in place.
+    static func softmaxRow(_ block: inout [Float], offset: Int, count: Int) {
+        guard count > 0, offset >= 0, offset + count <= block.count else { return }
+        block.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            let row = base + offset
+            let length = vDSP_Length(count)
+            var maximum: Float = -Float.infinity
+            vDSP_maxv(row, 1, &maximum, length)
+            var negativeMax = -maximum
+            vDSP_vsadd(row, 1, &negativeMax, row, 1, length)
+            var count32 = Int32(clamping: count)
+            vvexpf(row, row, &count32)
+            var sum: Float = 0
+            vDSP_sve(row, 1, &sum, length)
+            var inverse = sum > 0 ? 1 / sum : 0
+            vDSP_vsmul(row, 1, &inverse, row, 1, length)
+        }
+    }
+
+    /// Bidirectional attention over all patches, per head:
+    /// `softmax(q kᵀ * scale) v`.
+    ///
+    /// `q`, `k` and `v` are `[patchCount][hidden]`, already RoPE'd for q and k,
+    /// and `hidden == heads * headDim`. Two GEMMs per head per query tile, so
+    /// the quadratic term is BLAS-bound instead of a scalar Swift triple loop.
+    static func attentionBatched(
+        q: [[Float]], k: [[Float]], v: [[Float]],
+        heads: Int, headDim: Int, scale: Float
+    ) throws -> [[Float]] {
+        let tokens = q.count
+        let hidden = heads * headDim
+        guard tokens > 0, heads > 0, headDim > 0, k.count == tokens, v.count == tokens else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision attention: \(tokens) queries, \(k.count) keys, \(v.count) values"
+            )
+        }
+        guard tokens <= Int(Int32.max), headDim <= Int(Int32.max) else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision attention: \(tokens) patches x \(headDim) dimensions is past Int32"
+            )
+        }
+        for row in q + k + v where row.count != hidden {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision attention: a row is \(row.count) wide, expected \(hidden)"
+            )
+        }
+        let queryTile = 256
+        var output = [[Float]](
+            repeating: [Float](repeating: 0, count: hidden), count: tokens
+        )
+        var queries = [Float](repeating: 0, count: tokens * headDim)
+        var keys = [Float](repeating: 0, count: tokens * headDim)
+        var values = [Float](repeating: 0, count: tokens * headDim)
+        for head in 0..<heads {
+            let base = head * headDim
+            for token in 0..<tokens {
+                let target = token * headDim
+                for d in 0..<headDim {
+                    queries[target + d] = q[token][base + d]
+                    keys[target + d] = k[token][base + d]
+                    values[target + d] = v[token][base + d]
+                }
+            }
+            var queryStart = 0
+            while queryStart < tokens {
+                let rows = min(queryTile, tokens - queryStart)
+                var scores = [Float](repeating: 0, count: rows * tokens)
+                cblas_sgemm(
+                    CblasRowMajor, CblasNoTrans, CblasTrans,
+                    Int32(rows), Int32(tokens), Int32(headDim),
+                    scale, queries.withUnsafeBufferPointer { $0.baseAddress! + queryStart * headDim },
+                    Int32(headDim),
+                    keys, Int32(headDim),
+                    0, &scores, Int32(tokens)
+                )
+                for row in 0..<rows {
+                    Self.softmaxRow(&scores, offset: row * tokens, count: tokens)
+                }
+                var attended = [Float](repeating: 0, count: rows * headDim)
+                cblas_sgemm(
+                    CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    Int32(rows), Int32(headDim), Int32(tokens),
+                    1, scores, Int32(tokens),
+                    values, Int32(headDim),
+                    0, &attended, Int32(headDim)
+                )
+                for row in 0..<rows {
+                    for d in 0..<headDim {
+                        output[queryStart + row][base + d] = attended[row * headDim + d]
+                    }
+                }
+                queryStart += rows
+            }
+        }
+        return output
+    }
+
+    /// The scalar definition of `attentionBatched`, kept as the oracle the
+    /// batched form is tested against. Never called by `encode`.
+    static func attentionScalar(
+        q: [[Float]], k: [[Float]], v: [[Float]],
+        heads: Int, headDim: Int, scale: Float
+    ) -> [[Float]] {
+        let tokens = q.count
+        let hidden = heads * headDim
+        var attention = [[Float]](
+            repeating: [Float](repeating: 0, count: hidden), count: tokens
+        )
+        for h in 0..<heads {
+            let base = h * headDim
+            for n in 0..<tokens {
+                var logits = [Float](repeating: 0, count: tokens)
+                var maxLogit: Float = -Float.infinity
+                for m in 0..<tokens {
+                    var dot: Float = 0
+                    for d in 0..<headDim { dot += q[n][base + d] * k[m][base + d] }
+                    let value = dot * scale
+                    logits[m] = value
+                    maxLogit = max(maxLogit, value)
+                }
+                var sum: Float = 0
+                for m in 0..<tokens {
+                    logits[m] = expf(logits[m] - maxLogit)
+                    sum += logits[m]
+                }
+                let inverse = 1 / sum
+                for m in 0..<tokens {
+                    let weight = logits[m] * inverse
+                    for d in 0..<headDim {
+                        attention[n][base + d] += weight * v[m][base + d]
+                    }
+                }
+            }
+        }
+        return attention
+    }
+
+    /// A weight whose stored shape must be exactly `[rows, columns]`.
+    private func validatedMatrix(_ name: String, rows: Int, columns: Int) throws -> [Float] {
+        let shape = try weights.shape(name)
+        guard shape == [rows, columns] else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) is \(shape), expected [\(rows), \(columns)]"
+            )
+        }
+        let values = try weights.matrix(name)
+        guard values.count == rows * columns else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) decoded \(values.count) values, expected \(rows * columns)"
+            )
+        }
+        return values
+    }
+
+    /// A weight whose stored shape must be exactly `[count]`.
+    private func validatedVector(_ name: String, count: Int) throws -> [Float] {
+        let shape = try weights.shape(name)
+        guard shape == [count] else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) is \(shape), expected [\(count)]"
+            )
+        }
+        let values = try weights.vector(name)
+        guard values.count == count else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) decoded \(values.count) values, expected \(count)"
+            )
+        }
+        return values
+    }
+
     /// Encodes one image: `patches` is `[patchRows * patchColumns][588]`, the
     /// patch vectors in `(c, i, j)` order (the conv weight's own order).
     ///
@@ -666,26 +927,59 @@ nonisolated public final class NemoChonkVisionTower {
         let hidden = config.hiddenSize
         let layers = config.numHiddenLayers
         let heads = config.numAttentionHeads
-        let headDim = hidden / max(1, heads)
+        guard heads > 0, hidden % heads == 0 else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision tower: hidden size \(hidden) is not divisible by \(heads) heads"
+            )
+        }
+        let headDim = hidden / heads
+        guard headDim == Self.ropeHeadDim else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision tower: head width \(headDim) is not the \(Self.ropeHeadDim) the 2D RoPE implements"
+            )
+        }
         let intermediate = config.intermediateSize
-        let patchCount = grid.patchRows * grid.patchColumns
+        try NemoChonkVisionPixels.validate(grid)
+        let (patchCount, patchOverflow) = grid.patchRows.multipliedReportingOverflow(
+            by: grid.patchColumns
+        )
+        guard !patchOverflow else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision tower: \(grid.tokenRows)x\(grid.tokenColumns) patch count does not fit"
+            )
+        }
         guard patches.count == patchCount else {
             throw NemoChonkVisionError.spanLengthMismatch(
                 image: 0, expected: patchCount, actual: patches.count
             )
         }
+        let patchShape = try weights.shape("vision_encoder.patch_conv.weight")
+        let patchColumns = NemoChonkConfig.saturatingProduct([
+            config.numChannels, config.patchSize, config.patchSize,
+        ])
+        guard patchShape == [hidden, config.numChannels, config.patchSize, config.patchSize] else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision_encoder.patch_conv.weight is \(patchShape), expected "
+                    + "[\(hidden), \(config.numChannels), \(config.patchSize), \(config.patchSize)]"
+            )
+        }
+        for (index, row) in patches.enumerated() where row.count != patchColumns {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision tower: patch \(index) is \(row.count) wide, expected \(patchColumns)"
+            )
+        }
+        let patchWeight = try weights.matrix("vision_encoder.patch_conv.weight")
+        guard patchWeight.count == hidden * patchColumns else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision_encoder.patch_conv.weight decoded \(patchWeight.count) values, expected \(hidden * patchColumns)"
+            )
+        }
 
         // 1. Patch embedding: x0 = bf16(P . Wpatch^T), then ln_pre.
-        let patchWeight = try weights.matrix("vision_encoder.patch_conv.weight")
-        let patchColumns = patchWeight.count / max(1, hidden)
-        var x = [[Float]](repeating: [Float](repeating: 0, count: hidden), count: patchCount)
-        for n in 0..<patchCount {
-            let row = NemoChonkMath.matvec(
-                patchWeight, patches[n], rows: hidden, columns: patchColumns
-            )
-            for i in 0..<hidden { x[n][i] = NemoChonkElement.roundToBF16(row[i]) }
-        }
-        let lnPre = try weights.vector("vision_encoder.ln_pre.weight")
+        var x = try Self.linearBatched(
+            patches, weight: patchWeight, rows: hidden, columns: patchColumns
+        ).map { row in row.map { NemoChonkElement.roundToBF16($0) } }
+        let lnPre = try validatedVector("vision_encoder.ln_pre.weight", count: hidden)
         for n in 0..<patchCount {
             x[n] = Self.rmsNormVariantB(x[n], weight: lnPre, eps: textNormEps)
         }
@@ -701,30 +995,34 @@ nonisolated public final class NemoChonkVisionTower {
         }
         for layer in 0..<layers {
             let prefix = "vision_encoder.transformer.layers.\(layer)"
-            let attentionNorm = try weights.vector("\(prefix).attention_norm.weight")
-            let ffnNorm = try weights.vector("\(prefix).ffn_norm.weight")
-            let wq = try weights.matrix("\(prefix).attention.wq.weight")
-            let wk = try weights.matrix("\(prefix).attention.wk.weight")
-            let wv = try weights.matrix("\(prefix).attention.wv.weight")
-            let wo = try weights.matrix("\(prefix).attention.wo.weight")
-            let w1 = try weights.matrix("\(prefix).feed_forward.w1.weight")
-            let w3 = try weights.matrix("\(prefix).feed_forward.w3.weight")
-            let w2 = try weights.matrix("\(prefix).feed_forward.w2.weight")
+            let attentionNorm = try validatedVector(
+                "\(prefix).attention_norm.weight", count: hidden
+            )
+            let ffnNorm = try validatedVector("\(prefix).ffn_norm.weight", count: hidden)
+            let wq = try validatedMatrix("\(prefix).attention.wq.weight", rows: hidden, columns: hidden)
+            let wk = try validatedMatrix("\(prefix).attention.wk.weight", rows: hidden, columns: hidden)
+            let wv = try validatedMatrix("\(prefix).attention.wv.weight", rows: hidden, columns: hidden)
+            let wo = try validatedMatrix("\(prefix).attention.wo.weight", rows: hidden, columns: hidden)
+            let w1 = try validatedMatrix(
+                "\(prefix).feed_forward.w1.weight", rows: intermediate, columns: hidden
+            )
+            let w3 = try validatedMatrix(
+                "\(prefix).feed_forward.w3.weight", rows: intermediate, columns: hidden
+            )
+            let w2 = try validatedMatrix(
+                "\(prefix).feed_forward.w2.weight", rows: hidden, columns: intermediate
+            )
 
             // a = RMSNorm_attention_norm(x)
             let a = x.map { Self.rmsNormVariantB($0, weight: attentionNorm, eps: textNormEps) }
             // q, k, v = bf16(a . W^T), then RoPE on q and k.
-            var q = [[Float]](repeating: [Float](repeating: 0, count: hidden), count: patchCount)
-            var k = q
-            var v = q
+            var q = try Self.linearBatched(a, weight: wq, rows: hidden, columns: hidden)
+            var k = try Self.linearBatched(a, weight: wk, rows: hidden, columns: hidden)
+            let v = try Self.linearBatched(a, weight: wv, rows: hidden, columns: hidden)
             for n in 0..<patchCount {
-                let qRow = NemoChonkMath.matvec(wq, a[n], rows: hidden, columns: hidden)
-                let kRow = NemoChonkMath.matvec(wk, a[n], rows: hidden, columns: hidden)
-                let vRow = NemoChonkMath.matvec(wv, a[n], rows: hidden, columns: hidden)
                 for i in 0..<hidden {
-                    q[n][i] = NemoChonkElement.roundToBF16(qRow[i])
-                    k[n][i] = NemoChonkElement.roundToBF16(kRow[i])
-                    v[n][i] = NemoChonkElement.roundToBF16(vRow[i])
+                    q[n][i] = NemoChonkElement.roundToBF16(q[n][i])
+                    k[n][i] = NemoChonkElement.roundToBF16(k[n][i])
                 }
                 for h in 0..<heads {
                     let base = h * headDim
@@ -740,104 +1038,110 @@ nonisolated public final class NemoChonkVisionTower {
             }
             // Attention: bidirectional over all patches, per head.
             let scale = 1 / sqrtf(Float(headDim))
-            var attention = [[Float]](repeating: [Float](repeating: 0, count: hidden), count: patchCount)
-            for h in 0..<heads {
-                let base = h * headDim
-                for n in 0..<patchCount {
-                    var logits = [Float](repeating: 0, count: patchCount)
-                    var maxLogit: Float = -Float.infinity
-                    for m in 0..<patchCount {
-                        var dot: Float = 0
-                        for d in 0..<headDim { dot += q[n][base + d] * k[m][base + d] }
-                        let value = dot * scale
-                        logits[m] = value
-                        maxLogit = max(maxLogit, value)
-                    }
-                    var sum: Float = 0
-                    for m in 0..<patchCount {
-                        logits[m] = expf(logits[m] - maxLogit)
-                        sum += logits[m]
-                    }
-                    let inv = 1 / sum
-                    for m in 0..<patchCount {
-                        let weight = logits[m] * inv
-                        for d in 0..<headDim {
-                            attention[n][base + d] += weight * v[m][base + d]
-                        }
-                    }
-                }
-            }
+            let attention = try Self.attentionBatched(
+                q: q, k: k, v: v, heads: heads, headDim: headDim, scale: scale
+            )
             // out = bf16(o . Wo^T); h = bf16(x + Attention(a))
+            let outRows = try Self.linearBatched(
+                attention, weight: wo, rows: hidden, columns: hidden
+            )
             for n in 0..<patchCount {
-                let oRow = NemoChonkMath.matvec(wo, attention[n], rows: hidden, columns: hidden)
                 for i in 0..<hidden {
-                    let o = NemoChonkElement.roundToBF16(oRow[i])
+                    let o = NemoChonkElement.roundToBF16(outRows[n][i])
                     x[n][i] = NemoChonkElement.roundToBF16(x[n][i] + o)
                 }
             }
             // f = RMSNorm_ffn_norm(h); FFN; x' = bf16(h + FFN(f))
+            let f = x.map { Self.rmsNormVariantB($0, weight: ffnNorm, eps: textNormEps) }
+            let gateRows = try Self.linearBatched(
+                f, weight: w1, rows: intermediate, columns: hidden
+            )
+            let upRows = try Self.linearBatched(
+                f, weight: w3, rows: intermediate, columns: hidden
+            )
+            var mixed = [[Float]](repeating: [Float](repeating: 0, count: intermediate),
+                                   count: patchCount)
             for n in 0..<patchCount {
-                let f = Self.rmsNormVariantB(x[n], weight: ffnNorm, eps: textNormEps)
-                let gateRow = NemoChonkMath.matvec(w1, f, rows: intermediate, columns: hidden)
-                let upRow = NemoChonkMath.matvec(w3, f, rows: intermediate, columns: hidden)
-                var mixed = [Float](repeating: 0, count: intermediate)
                 for i in 0..<intermediate {
-                    let g = NemoChonkElement.roundToBF16(gateRow[i])
-                    let u = NemoChonkElement.roundToBF16(upRow[i])
+                    let g = NemoChonkElement.roundToBF16(gateRows[n][i])
+                    let u = NemoChonkElement.roundToBF16(upRows[n][i])
                     let s = NemoChonkElement.roundToBF16(g / (1 + expf(-g)))
-                    mixed[i] = NemoChonkElement.roundToBF16(s * u)
+                    mixed[n][i] = NemoChonkElement.roundToBF16(s * u)
                 }
-                let outRow = NemoChonkMath.matvec(w2, mixed, rows: hidden, columns: intermediate)
+            }
+            let outRow = try Self.linearBatched(
+                mixed, weight: w2, rows: hidden, columns: intermediate
+            )
+            for n in 0..<patchCount {
                 for i in 0..<hidden {
                     x[n][i] = NemoChonkElement.roundToBF16(
-                        x[n][i] + NemoChonkElement.roundToBF16(outRow[i])
+                        x[n][i] + NemoChonkElement.roundToBF16(outRow[n][i])
                     )
                 }
             }
         }
 
         // 3. pre_mm_projector_norm, then the 2x2 patch merger.
-        let preNorm = try weights.vector("pre_mm_projector_norm.weight")
+        let preNorm = try validatedVector("pre_mm_projector_norm.weight", count: hidden)
         for n in 0..<patchCount {
             x[n] = Self.rmsNormVariantB(x[n], weight: preNorm, eps: textNormEps)
         }
-        let mergeWeight = try weights.matrix("patch_merger.merging_layer.weight")
+        let (mergeColumns, mergeOverflow) = hidden.multipliedReportingOverflow(by: 4)
+        guard !mergeOverflow else {
+            throw NemoChonkForwardError.shapeMismatch("vision tower: 4x hidden does not fit")
+        }
+        let mergeWeight = try validatedMatrix(
+            "patch_merger.merging_layer.weight", rows: hidden, columns: mergeColumns
+        )
         let merged = grid.tokenRows * grid.tokenColumns
-        var y = [[Float]](repeating: [Float](repeating: 0, count: hidden), count: merged)
+        var mergeInputs = [[Float]](
+            repeating: [Float](repeating: 0, count: mergeColumns), count: merged
+        )
         for I in 0..<grid.tokenRows {
             for J in 0..<grid.tokenColumns {
                 // m[d*4 + di*2 + dj] = z[(2I+di)*Wp + (2J+dj)][d]
-                var m = [Float](repeating: 0, count: hidden * 4)
+                let index = I * grid.tokenColumns + J
                 for di in 0..<2 {
                     for dj in 0..<2 {
                         let patch = (2 * I + di) * grid.patchColumns + (2 * J + dj)
                         for d in 0..<hidden {
-                            m[d * 4 + di * 2 + dj] = x[patch][d]
+                            mergeInputs[index][d * 4 + di * 2 + dj] = x[patch][d]
                         }
                     }
                 }
-                let row = NemoChonkMath.matvec(mergeWeight, m, rows: hidden, columns: hidden * 4)
-                let index = I * grid.tokenColumns + J
-                for i in 0..<hidden { y[index][i] = NemoChonkElement.roundToBF16(row[i]) }
             }
         }
+        let y = try Self.linearBatched(
+            mergeInputs, weight: mergeWeight, rows: hidden, columns: mergeColumns
+        ).map { row in row.map { NemoChonkElement.roundToBF16($0) } }
 
-        // 4. The adapter: w_in -> GELU(tanh) -> w_out.
-        let wIn = try weights.matrix("vision_language_adapter.w_in.weight")
-        let wOut = try weights.matrix("vision_language_adapter.w_out.weight")
-        let adapterWidth = wIn.count / max(1, hidden)
-        let textWidth = wOut.count / max(1, adapterWidth)
-        var output = [[Float]](repeating: [Float](repeating: 0, count: textWidth), count: merged)
-        for index in 0..<merged {
-            let t = NemoChonkMath.matvec(wIn, y[index], rows: adapterWidth, columns: hidden)
-            var g = [Float](repeating: 0, count: adapterWidth)
-            for i in 0..<adapterWidth {
-                g[i] = NemoChonkElement.roundToBF16(Self.geluTanh(t[i]))
-            }
-            let e = NemoChonkMath.matvec(wOut, g, rows: textWidth, columns: adapterWidth)
-            for i in 0..<textWidth { output[index][i] = NemoChonkElement.roundToBF16(e[i]) }
+        // 4. The adapter: w_in -> GELU(tanh) -> w_out. Both widths come from
+        // the stored shapes, which were validated: w_in is [adapter][hidden]
+        // and w_out is [text][adapter].
+        let wInShape = try weights.shape("vision_language_adapter.w_in.weight")
+        guard wInShape.count == 2, wInShape[1] == hidden, wInShape[0] > 0 else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision_language_adapter.w_in.weight is \(wInShape), expected [adapter, \(hidden)]"
+            )
         }
-        return output
+        let adapterWidth = wInShape[0]
+        let wIn = try validatedMatrix(
+            "vision_language_adapter.w_in.weight", rows: adapterWidth, columns: hidden
+        )
+        let wOutShape = try weights.shape("vision_language_adapter.w_out.weight")
+        guard wOutShape.count == 2, wOutShape[1] == adapterWidth, wOutShape[0] > 0 else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "vision_language_adapter.w_out.weight is \(wOutShape), expected [text, \(adapterWidth)]"
+            )
+        }
+        let textWidth = wOutShape[0]
+        let wOut = try validatedMatrix(
+            "vision_language_adapter.w_out.weight", rows: textWidth, columns: adapterWidth
+        )
+        let t = try Self.linearBatched(y, weight: wIn, rows: adapterWidth, columns: hidden)
+        let g = t.map { row in row.map { NemoChonkElement.roundToBF16(Self.geluTanh($0)) } }
+        let e = try Self.linearBatched(g, weight: wOut, rows: textWidth, columns: adapterWidth)
+        return e.map { row in row.map { NemoChonkElement.roundToBF16($0) } }
     }
 }
 
@@ -882,4 +1186,96 @@ nonisolated public struct NemoChonkVisionMarkers: Sendable, Equatable {
         imageBreakToken: "[IMG_BREAK]",
         imageEndToken: "[IMG_END]"
     )
+}
+
+// MARK: - What a picture costs
+
+/// The host vision tower's measured cost as a function of the patch count.
+///
+/// Solves `fixed + perToken * t + perTokenSquared * t^2`, the same shape
+/// `DeepSeekV41VisionCostModel` uses. The constants are the least-squares fit
+/// over four measured points on the published checkpoint (`NEMOCHONK_SUPPORT_PLAN.md`,
+/// `testWhatTheVisionTowerCostsOnThePublishedCheckpoint`): 16 patches 0.197 s,
+/// 64 0.395 s, 1,444 7.642 s and 4,144 26.978 s. The fit predicts 7.64 s and
+/// 26.98 s at the last two and 123.8 s at the 12,100-patch maximum. The first
+/// image of a session additionally pays a one-time BF16->Float decode of the
+/// 3.3 GB tower (~0.73 s, measured as 0.865 s at 4 patches).
+///
+/// A model of a machine class, not a promise; the estimate is shown as an
+/// approximation and never used to refuse anything.
+nonisolated public struct NemoChonkVisionCostModel: Sendable, Equatable {
+    public let fixed: Double
+    public let perToken: Double
+    public let perTokenSquared: Double
+
+    public init(fixed: Double, perToken: Double, perTokenSquared: Double) {
+        self.fixed = fixed
+        self.perToken = perToken
+        self.perTokenSquared = perTokenSquared
+    }
+
+    public static let measured = NemoChonkVisionCostModel(
+        fixed: 0.114,
+        perToken: 0.00453,
+        perTokenSquared: 4.70e-7
+    )
+
+    public func seconds(patchTokens: Int) -> Double {
+        let tokens = Double(max(0, patchTokens))
+        return fixed + perToken * tokens + perTokenSquared * tokens * tokens
+    }
+}
+
+/// What an attachment will cost this family, priced from the grid rule alone
+/// (no weight is read).
+///
+/// The return types are the protocol-neutral `DeepSeekV41VisionPricing`
+/// shapes: they carry patch count, grid, span positions and seconds, and the
+/// same types reach the composer chip and `/v1/models`'s `vision_cost` block.
+nonisolated public enum NemoChonkVisionPricing {
+    public typealias Estimate = DeepSeekV41VisionPricing.Estimate
+    public typealias Bounds = DeepSeekV41VisionPricing.Bounds
+
+    /// What one image of this size is expected to cost.
+    public static func estimate(
+        width: Int,
+        height: Int,
+        costModel: NemoChonkVisionCostModel = .measured
+    ) -> Estimate? {
+        guard let grid = try? NemoChonkVisionPixels.grid(width: width, height: height) else {
+            return nil
+        }
+        let patchCount = grid.patchRows * grid.patchColumns
+        guard patchCount > 0 else { return nil }
+        return Estimate(
+            patchTokens: patchCount,
+            columns: grid.tokenColumns,
+            rows: grid.tokenRows,
+            spanPositions: grid.promptTokens,
+            seconds: costModel.seconds(patchTokens: patchCount)
+        )
+    }
+
+    /// What ONE attachment can cost, at either end of the images this
+    /// checkpoint accepts: a 1x1-cell grid (2x2 patches, 2 prompt positions)
+    /// up to the 55x55-cell maximum (110x110 patches, 3,080 positions).
+    public static func bounds(
+        costModel: NemoChonkVisionCostModel = .measured
+    ) -> Bounds {
+        let smallest = NemoChonkVisionGrid(tokenRows: 1, tokenColumns: 1)
+        let largest = NemoChonkVisionGrid(
+            tokenRows: NemoChonkVisionPixels.maxTokenSide,
+            tokenColumns: NemoChonkVisionPixels.maxTokenSide
+        )
+        let smallestPatches = smallest.patchRows * smallest.patchColumns
+        let largestPatches = largest.patchRows * largest.patchColumns
+        return Bounds(
+            minPatchTokens: smallestPatches,
+            maxPatchTokens: largestPatches,
+            minSpanPositions: smallest.promptTokens,
+            maxSpanPositions: largest.promptTokens,
+            minSeconds: costModel.seconds(patchTokens: smallestPatches),
+            maxSeconds: costModel.seconds(patchTokens: largestPatches)
+        )
+    }
 }

@@ -506,24 +506,48 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
     public var denseBlockIndices: [Int] { blocks.filter { $0.ffn == .dense }.map(\.index) }
     public var gdpBlockIndices: [Int] { blocks.filter { $0.mixer == .gdp }.map(\.index) }
 
+    /// Saturating product over `values`: validation refuses an overflowing
+    /// geometry first, so this only keeps a directly constructed config
+    /// (tests) from trapping in a derived byte formula.
+    static func saturatingProduct(_ values: [Int]) -> Int {
+        var total = 1
+        for value in values {
+            let (next, overflow) = total.multipliedReportingOverflow(by: value)
+            if overflow { return Int.max }
+            total = next
+        }
+        return total
+    }
+
+    static func saturatingSum(_ values: [Int]) -> Int {
+        var total = 0
+        for value in values {
+            let (next, overflow) = total.addingReportingOverflow(value)
+            if overflow { return Int.max }
+            total = next
+        }
+        return total
+    }
+
     /// K+V bytes one token costs across every sparse block: 1 KV head, 256-wide
     /// K and V, BF16. The growing part of the cache, which is what a context
     /// budget is spent on.
     public var kvBytesPerPosition: Int {
-        sparseBlockIndices.count * 2 * nKVHeads * headDim * 2
+        Self.saturatingProduct([sparseBlockIndices.count, 2, nKVHeads, headDim, 2])
     }
 
     /// The GDP recurrent state per block: `[nVHeads, vHeadDim, qkHeadDim]` fp32.
     public var gdpStateBytesPerBlock: Int {
-        gdp.nVHeads * gdp.vHeadDim * gdp.qkHeadDim * 4
+        Self.saturatingProduct([gdp.nVHeads, gdp.vHeadDim, gdp.qkHeadDim, 4])
     }
 
     /// The GDP convolution state per block: `(qDim + kDim + vDim) * (conv-1)` fp32.
     public var gdpConvStateBytesPerBlock: Int {
-        let qDim = gdp.nQKHeads * gdp.qkHeadDim
-        let kDim = gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim
-        let vDim = gdp.nVHeads * gdp.numHouseholder * gdp.vHeadDim
-        return (qDim + kDim + vDim) * (gdp.convKernelSize - 1) * 4
+        let qDim = Self.saturatingProduct([gdp.nQKHeads, gdp.qkHeadDim])
+        let kDim = Self.saturatingProduct([gdp.nQKHeads, gdp.numHouseholder, gdp.qkHeadDim])
+        let vDim = Self.saturatingProduct([gdp.nVHeads, gdp.numHouseholder, gdp.vHeadDim])
+        let total = Self.saturatingSum([qDim, kDim, vDim])
+        return Self.saturatingProduct([total, gdp.convKernelSize - 1, 4])
     }
 
     // MARK: Loading
@@ -645,7 +669,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         let moe = NemoChonkMoEConfig(
             numExperts: try requireInt(moeJSON, "num_experts", where: "moe"),
             numExpertsPerTok: try requireInt(moeJSON, "num_experts_per_tok", where: "moe"),
-            routedScale: moeJSON.float("routed_scale") ?? 1.0,
+            routedScale: moeJSON.float("routed_scale") ?? 3.16,
             expertHiddenDim: try requireInt(moeJSON, "expert_hidden_dim", where: "moe"),
             // Default 1, the published value: the graph always requires the
             // shared expert's tensors, so a file that omits the key means the
@@ -799,6 +823,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         var mtp: NemoChonkMTPConfig?
         if let m = root.object("mtp") {
             try refuseUnknownKeys(in: m, allowing: Self.mtpKeys, where: "params.json.mtp")
+            if let mtpDSA = m.object("dsa") {
+                try refuseUnknownKeys(
+                    in: mtpDSA, allowing: Self.dsaKeys, where: "params.json.mtp.dsa"
+                )
+            }
             mtp = NemoChonkMTPConfig(
                 nLayers: m.int("n_layers") ?? 1,
                 depth: m.int("depth") ?? 3,
@@ -874,6 +903,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                 throw NemoChonkConfigError.invalidField(field, "\(value): must be positive")
             }
         }
+        func requirePositiveFloat(_ value: Float, _ field: String) throws {
+            guard value.isFinite, value > 0 else {
+                throw NemoChonkConfigError.invalidField(field, "\(value): must be positive")
+            }
+        }
         func requireMultiple(_ value: Int, of divisor: Int, _ field: String) throws {
             guard value > 0, value % divisor == 0 else {
                 throw NemoChonkConfigError.invalidField(
@@ -889,7 +923,8 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         /// a downloaded `params.json` with `n_heads: 2^40` would crash the
         /// process instead of being refused. Every product the graph computes
         /// is checked here, by the fields that make it.
-        func requireProductFits(_ factors: [(value: Int, field: String)]) throws {
+        @discardableResult
+        func requireProductFits(_ factors: [(value: Int, field: String)]) throws -> Int {
             var total = 1
             for factor in factors {
                 let (next, overflow) = total.multipliedReportingOverflow(by: factor.value)
@@ -897,6 +932,22 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                     throw NemoChonkConfigError.invalidField(
                         factor.field,
                         "\(factor.value): the derived product does not fit in an Int"
+                    )
+                }
+                total = next
+            }
+            return total
+        }
+        /// A derived sum that must fit an `Int` (the byte formulas add their
+        /// terms after multiplying them).
+        func requireSumFits(_ terms: [(value: Int, field: String)]) throws {
+            var total = 0
+            for term in terms {
+                let (next, overflow) = total.addingReportingOverflow(term.value)
+                guard !overflow else {
+                    throw NemoChonkConfigError.invalidField(
+                        term.field,
+                        "\(term.value): the derived sum does not fit in an Int"
                     )
                 }
                 total = next
@@ -910,6 +961,13 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try requirePositive(nKVHeads, "n_kv_heads")
         try requirePositive(vocabSize, "vocab_size")
         try requirePositive(maxPositionEmbeddings, "max_position_embeddings")
+        try requirePositiveFloat(ropeTheta, "rope_theta")
+        try requirePositiveFloat(normEps, "norm_eps")
+        try requirePositiveFloat(dsa.normEps, "dsa.norm_eps")
+        try requirePositiveFloat(
+            squaredReluTanhClampScale, "squared_relu_tanh_clamp_scale"
+        )
+        try requirePositiveFloat(moe.routedScale, "moe.routed_scale")
         try requirePositive(blocks.count, "hybrid_layer_pattern")
         try requireMultiple(dim, of: 32, "dim")
         try requireMultiple(hiddenDim, of: 32, "hidden_dim")
@@ -1002,9 +1060,20 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             )
         }
         if let vision {
-            try requirePositive(vision.imageTokenID + 1, "vision_encoder.image_token_id")
-            try requirePositive(vision.imageBreakTokenID + 1, "vision_encoder.image_break_token_id")
-            try requirePositive(vision.imageEndTokenID + 1, "vision_encoder.image_end_token_id")
+            // Token ids are compared against the tokenizer's UInt32 ids, so
+            // negative values and values past UInt32 are refused by name. The
+            // old `imageTokenID + 1` also trapped at Int.max.
+            for (id, field) in [
+                (vision.imageTokenID, "vision_encoder.image_token_id"),
+                (vision.imageBreakTokenID, "vision_encoder.image_break_token_id"),
+                (vision.imageEndTokenID, "vision_encoder.image_end_token_id"),
+            ] {
+                guard id >= 0, id <= Int(UInt32.max) else {
+                    throw NemoChonkConfigError.invalidField(
+                        field, "\(id): must be a token id between 0 and \(UInt32.max)"
+                    )
+                }
+            }
             try requirePositive(vision.intermediateSize, "vision_encoder.intermediate_size")
             try requirePositive(vision.numHiddenLayers, "vision_encoder.num_hidden_layers")
             try requirePositive(vision.numAttentionHeads, "vision_encoder.num_attention_heads")
@@ -1015,23 +1084,33 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             try requirePositive(vision.maxImageSize, "vision_encoder.max_image_size")
             try requirePositive(vision.patchSize, "vision_encoder.patch_size")
         }
-        // Every product the byte formulas and the tensor shapes compute.
-        try requireProductFits([
-            (nKVHeads, "n_kv_heads"), (headDim, "head_dim"),
-            (sparseBlockIndices.count, "hybrid_layer_pattern"),
-        ])
-        try requireProductFits([
+        // Every product and sum the byte formulas and the tensor shapes
+        // compute.
+        let sparseCount = sparseBlockIndices.count
+        let gdpStateFactors = [
             (gdp.nVHeads, "gdp.n_v_heads"), (gdp.vHeadDim, "gdp.v_head_dim"),
-            (gdp.qkHeadDim, "gdp.qk_head_dim"),
+            (gdp.qkHeadDim, "gdp.qk_head_dim"), (4, "gdpStateBytesPerBlock"),
+        ]
+        let gdpConvQ = try requireProductFits([
+            (gdp.nQKHeads, "gdp.n_qk_heads"), (gdp.qkHeadDim, "gdp.qk_head_dim"),
         ])
-        try requireProductFits([
+        let gdpConvK = try requireProductFits([
             (gdp.nQKHeads, "gdp.n_qk_heads"), (gdp.numHouseholder, "gdp.num_householder"),
             (gdp.qkHeadDim, "gdp.qk_head_dim"),
         ])
-        try requireProductFits([
+        let gdpConvV = try requireProductFits([
             (gdp.nVHeads, "gdp.n_v_heads"), (gdp.numHouseholder, "gdp.num_householder"),
             (gdp.vHeadDim, "gdp.v_head_dim"),
         ])
+        try requireSumFits([
+            (gdpConvQ, "gdpConvStateBytesPerBlock"), (gdpConvK, "gdpConvStateBytesPerBlock"),
+            (gdpConvV, "gdpConvStateBytesPerBlock"),
+        ])
+        try requireProductFits([
+            (sparseCount, "hybrid_layer_pattern"), (nKVHeads, "n_kv_heads"),
+            (headDim, "head_dim"), (2, "kvBytesPerPosition"), (2, "kvBytesPerPosition"),
+        ])
+        try requireProductFits(gdpStateFactors)
         try requireProductFits([
             (moe.numExperts, "moe.num_experts"), (moe.expertHiddenDim, "moe.expert_hidden_dim"),
         ])
@@ -1040,6 +1119,48 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         ])
         try requireProductFits([
             (moe.numExperts, "moe.num_experts"), (moeBlockIndices.count, "hybrid_layer_pattern"),
+        ])
+        try requireProductFits([
+            (dsa.nHeads, "dsa.n_heads"), (dsa.headDim, "dsa.head_dim"),
+        ])
+        let hostKVFactors = try requireProductFits([
+            (sparseCount, "hybrid_layer_pattern"), (nKVHeads, "n_kv_heads"),
+            (headDim, "head_dim"), (4, "hostBytesPerPosition"),
+        ])
+        let hostIndexerFactors = try requireProductFits([
+            (sparseCount, "hybrid_layer_pattern"), (dsa.headDim, "dsa.head_dim"),
+            (4, "hostBytesPerPosition"),
+        ])
+        try requireSumFits([
+            (hostKVFactors, "hostBytesPerPosition"),
+            (hostIndexerFactors, "hostBytesPerPosition"),
+        ])
+        let stateFactors = [
+            (gdp.nVHeads, "gdp.n_v_heads"), (gdp.vHeadDim, "gdp.v_head_dim"),
+            (gdp.qkHeadDim, "gdp.qk_head_dim"), (4, "gdpStateBytesPerBlock"),
+        ]
+        let stateBytes = try requireProductFits(stateFactors)
+        let convSum = gdpConvQ.addingReportingOverflow(gdpConvK)
+        let convSum2 = convSum.partialValue.addingReportingOverflow(gdpConvV)
+        guard !convSum.overflow, !convSum2.overflow else {
+            throw NemoChonkConfigError.invalidField(
+                "gdpConvStateBytesPerBlock", "the derived sum does not fit in an Int"
+            )
+        }
+        let convBytes = try requireProductFits([
+            (convSum2.partialValue, "gdpConvStateBytesPerBlock"),
+            (gdp.convKernelSize - 1, "gdp.conv_kernel_size"),
+            (4, "gdpConvStateBytesPerBlock"),
+        ])
+        let fixedSum = stateBytes.addingReportingOverflow(convBytes)
+        guard !fixedSum.overflow else {
+            throw NemoChonkConfigError.invalidField(
+                "fixedStateBytes", "the derived sum does not fit in an Int"
+            )
+        }
+        try requireProductFits([
+            (gdpBlockIndices.count, "hybrid_layer_pattern"),
+            (fixedSum.partialValue, "fixedStateBytes"),
         ])
         try validateImplementedValues()
     }
@@ -1069,6 +1190,14 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                 try refuse(field, "\(value)", detail)
             }
         }
+
+        // --- wide residual: the stored init values are not read by the graph
+        // (the per-block logit tensors carry the trained values), so a file that
+        // changes them would run the published graph under a different declaration. ---
+        try requireEqual("residual.wide_residual.write_init_scale", wideResidual.writeInitScale, 0.01,
+                         "this decoder reads the trained per-block logits, not the init scale")
+        try requireEqual("residual.wide_residual.retention.init", wideResidual.retentionInit, 0.999,
+                         "this decoder reads the trained retention logits, not the init value")
 
         // --- quantization: the kernels hardcode block 32, E4M3, UE8M0 ---
         try requireEqual("quantization.block_size_in", quantization.blockSizeIn, 32,
@@ -1190,9 +1319,10 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
     /// Splits `hybrid_layer_pattern` into blocks, the way the reference's
     /// `parse_hybrid_layer_pattern` + `blocks_of_sublayers` do.
     ///
-    /// Returns the 40 blocks and a per-sublayer map: the block index for a
-    /// mixer sublayer or the FFN that belongs to it, and `-1` for a sublayer
-    /// that is a feed-forward (it belongs to the block before it).
+    /// Returns the 40 blocks and a per-sublayer map: one entry per pattern
+    /// character, holding the index of the block it belongs to. A mixer
+    /// sublayer maps to its own block; an FFN sublayer (`-`/`E`) maps to the
+    /// block of the mixer before it.
     static func parsePattern(
         _ pattern: String,
         sublayerCount: Int
@@ -1401,6 +1531,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "mtp.target_activation_layers": "string", "mtp.norm_strategy": "string",
         "mtp.dspark": "null", "mtp.is_moe": "boolean", "mtp.nope": "string",
         "mtp.shortcut_moe": "boolean", "mtp.dsa": "object",
+        "mtp.dsa.topk": "integer", "mtp.dsa.n_heads": "integer",
+        "mtp.dsa.head_dim": "integer", "mtp.dsa.rope_head_dim": "integer",
+        "mtp.dsa.match_nope": "boolean", "mtp.dsa.ssmax_scaling": "boolean",
+        "mtp.dsa.norm_eps": "number", "mtp.dsa.sharing": "null",
+        "mtp.dsa.fp8_indexer": "boolean", "mtp.dsa.fp8_kv_cache": "boolean",
         // --- converted ---
         "converted.PackMxfp4RoutedExperts": "boolean",
     ]
@@ -1473,6 +1608,9 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             guard let nested = root.object(block) else { continue }
             try check(nested, block)
             if let decay = nested.object("decay") { try check(decay, "\(block).decay") }
+            if block == "mtp", let mtpDSA = nested.object("dsa") {
+                try check(mtpDSA, "mtp.dsa")
+            }
             if let wide = nested.object("wide_residual") {
                 try check(wide, "\(block).wide_residual")
                 if let retention = wide.object("retention") {

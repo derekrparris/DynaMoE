@@ -1508,6 +1508,14 @@ public struct ModelConfig: Codable {
     }
 
     /// Combines the model's required system prompt with the user's custom system prompt in conjunction
+    ///
+    /// For Mistral 5 Nano (NemoChonk) the caller-supplied system text is
+    /// neutralized: the tekken tokenizer special-tokenizes `[INST]`,
+    /// `[TOOL_CALLS]`, `[IMG]`, `[THINK]` and the rest ANYWHERE in the
+    /// prompt, so a client system message carrying one would forge structure
+    /// -- or, for `[IMG]`, make every turn fail the placeholder-count check.
+    /// The harness's own NemoChonk instructions are added later and keep their
+    /// worked marker example; only this untrusted input is escaped.
     public static func buildEffectiveSystemPrompt(
         userPrompt: String,
         config: ModelConfig?,
@@ -1516,8 +1524,18 @@ public struct ModelConfig: Codable {
         modelPath: String? = nil,
         currentDate: Date? = nil
     ) -> String {
-        let required = resolveRequiredSystemPrompt(config: config, summary: summary, modelName: modelName, modelPath: modelPath).trimmingCharacters(in: .whitespacesAndNewlines)
-        let user = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNemoChonk = config?.isNemoChonkModel == true
+            || (config == nil && modelPath.map {
+                Self.isNemoChonkDirectory(URL(fileURLWithPath: $0))
+            } == true)
+        let requiredRaw = resolveRequiredSystemPrompt(config: config, summary: summary, modelName: modelName, modelPath: modelPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        let userRaw = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let required = isNemoChonk
+            ? NemoChonkPrompt().escaped(requiredRaw, includingImagePlaceholder: true)
+            : requiredRaw
+        let user = isNemoChonk
+            ? NemoChonkPrompt().escaped(userRaw, includingImagePlaceholder: true)
+            : userRaw
 
         var combined: String
         if !required.isEmpty && !user.isEmpty {
@@ -1785,17 +1803,23 @@ public struct ModelConfig: Codable {
     /// What an attachment of this pixel size is expected to cost the vision tower,
     /// from the resize plan alone.
     ///
-    /// The range across images the checkpoint accepts is wide (0.32 s for the
-    /// smallest, 6.95 s for the largest on the device encode, measured), so the
-    /// composer shows this before the encode rather than letting a large photo look
-    /// like a hang.
+    /// The range across images a checkpoint accepts is wide (DeepSeek V4.1's
+    /// device encode is 0.32 s for the smallest and 6.95 s for the largest,
+    /// measured; Mistral 5 Nano's host tower is 0.19 s at 16 patches to
+    /// 26.98 s at 4,144 and ~124 s at its 12,100-patch maximum, measured), so
+    /// the composer shows this before the encode rather than letting a large
+    /// photo look like a hang. Both families are priced from their own grid
+    /// rule; nil for a model with no vision tower.
     nonisolated public static func visionCostEstimate(
         modelPath: String?,
         width: Int,
         height: Int
     ) -> DeepSeekV41VisionPricing.Estimate? {
-        guard let spec = visionSpec(modelPath: modelPath) else { return nil }
-        return DeepSeekV41VisionPricing.estimate(width: width, height: height, spec: spec)
+        if let spec = visionSpec(modelPath: modelPath) {
+            return DeepSeekV41VisionPricing.estimate(width: width, height: height, spec: spec)
+        }
+        guard nemoChonkVisionCostModelApplies(modelPath: modelPath) else { return nil }
+        return NemoChonkVisionPricing.estimate(width: width, height: height)
     }
 
     /// What ONE attachment can cost, at either end of the images this checkpoint
@@ -1810,8 +1834,18 @@ public struct ModelConfig: Codable {
     nonisolated public static func visionCostBounds(
         modelPath: String?
     ) -> DeepSeekV41VisionPricing.Bounds? {
-        guard let spec = visionSpec(modelPath: modelPath) else { return nil }
-        return DeepSeekV41VisionPricing.bounds(spec: spec)
+        if let spec = visionSpec(modelPath: modelPath) {
+            return DeepSeekV41VisionPricing.bounds(spec: spec)
+        }
+        guard nemoChonkVisionCostModelApplies(modelPath: modelPath) else { return nil }
+        return NemoChonkVisionPricing.bounds()
+    }
+
+    /// Whether a path is a Mistral 5 Nano snapshot whose tower is really
+    /// present -- the same gate `supportsVision` uses.
+    nonisolated private static func nemoChonkVisionCostModelApplies(modelPath: String?) -> Bool {
+        guard let path = modelPath, !path.isEmpty else { return false }
+        return supportsVision(modelPath: path)
     }
 
     private final class VisionSpecBox: NSObject {

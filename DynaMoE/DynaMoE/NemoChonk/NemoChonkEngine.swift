@@ -54,18 +54,29 @@ nonisolated public enum NemoChonkContextBudget {
 
     /// Bytes the HOST forward holds per position: K and V as Float (4 bytes)
     /// across every sparse block, plus the indexer's own K row.
+    ///
+    /// `validate()` refuses a geometry whose products do not fit an `Int`; the
+    /// saturating helpers keep a directly constructed config from trapping
+    /// here anyway.
     public static func hostBytesPerPosition(_ config: NemoChonkConfig) -> Int {
         let sparse = config.sparseBlockIndices.count
-        let kv = sparse * 2 * config.nKVHeads * config.headDim * 4
-        let indexer = sparse * config.dsa.headDim * 4
-        return kv + indexer
+        let kv = NemoChonkConfig.saturatingProduct(
+            [sparse, 2, config.nKVHeads, config.headDim, 4]
+        )
+        let indexer = NemoChonkConfig.saturatingProduct(
+            [sparse, config.dsa.headDim, 4]
+        )
+        return NemoChonkConfig.saturatingSum([kv, indexer])
     }
 
     /// The fixed state every sequence carries whatever its length: the GDP
     /// recurrent state and the convolution history, per GDP block.
     public static func fixedStateBytes(_ config: NemoChonkConfig) -> Int {
         let gdpBlocks = config.gdpBlockIndices.count
-        return gdpBlocks * (config.gdpStateBytesPerBlock + config.gdpConvStateBytesPerBlock)
+        let perBlock = NemoChonkConfig.saturatingSum([
+            config.gdpStateBytesPerBlock, config.gdpConvStateBytesPerBlock,
+        ])
+        return NemoChonkConfig.saturatingProduct([gdpBlocks, perBlock])
     }
 
     /// The dense trunk's stored bytes: every required tensor that is not a

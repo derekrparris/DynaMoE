@@ -270,8 +270,17 @@ nonisolated public enum NemoChonkReply {
 
     // MARK: - Marker scanning
 
-    /// How many leading characters are framing (whitespace, a BOS the tokenizer
-    /// emitted as text).
+    /// How many leading characters are framing (leading whitespace).
+    ///
+    /// A leading `<s>` used to be stripped too, on the theory that the
+    /// tokenizer might emit a BOS as text. It is not framing: a generation
+    /// begins after `[/INST]`, and a turn that starts with an HTML `<s>` tag
+    /// (or the literal marker) lost it. Worse, while `<s` was still arriving,
+    /// stripping on completion made the streaming snapshot shrink
+    /// (`"<s"` -> `"<s>"` -> `"Hello"`), which stalls
+    /// `ServerController.safeStreamDelta` for the rest of the turn. With only
+    /// whitespace treated as framing, a leading `<s>` is ordinary content and
+    /// every prefix of it extends the previous frame.
     static func framingLength(_ text: String, markers: NemoChonkPromptMarkers) -> Int {
         var count = 0
         var index = text.startIndex
@@ -280,11 +289,6 @@ nonisolated public enum NemoChonkReply {
             if ch.isWhitespace {
                 index = text.index(after: index)
                 count += 1
-                continue
-            }
-            if text[index...].hasPrefix(markers.beginOfText) {
-                index = text.index(index, offsetBy: markers.beginOfText.count)
-                count += markers.beginOfText.count
                 continue
             }
             break
@@ -359,13 +363,135 @@ nonisolated public enum NemoChonkReply {
                     searchFrom = close.upperBound
                     continue
                 }
-                // An unterminated canonical block: nothing after it is
-                // structure.
-                return text.endIndex
+                // An unterminated `<tool_call>` is malformed, not an infinite
+                // opaque region. When its argument JSON has an end, keep THAT
+                // payload opaque and resume after it; when it never opened a
+                // JSON object, skip only the opener so a following real
+                // `[TOOL_CALLS]b[ARGS]` is still seen. An open, unterminated
+                // JSON object still holds to the end of the text, because a
+                // marker inside an open string is data.
+                if let argumentEnd = canonicalArgumentEnd(in: text, from: open.upperBound) {
+                    searchFrom = argumentEnd
+                    continue
+                }
+                searchFrom = open.upperBound
+                continue
             }
             return best
         }
         return text.endIndex
+    }
+
+    /// The end of an unterminated canonical block's JSON argument, if it has
+    /// one: find `<function=NAME>`, skip to its `>`, and scan the JSON object.
+    ///
+    /// `.ended` answers the index past the object, `.unterminated` answers
+    /// `text.endIndex` (an open payload is opaque to the end), and a body with
+    /// no JSON object answers nil so the caller can skip just the opener.
+    static func canonicalArgumentEnd(
+        in text: String, from start: String.Index
+    ) -> String.Index? {
+        guard let fn = text.range(of: "<function=", range: start..<text.endIndex),
+              let gt = text[fn.upperBound...].firstIndex(of: ">") else {
+            return nil
+        }
+        let scanStart = text.index(after: gt)
+        switch jsonObjectScan(in: text, from: scanStart) {
+        case .ended(let end):
+            return end
+        case .unterminated:
+            return text.endIndex
+        case .notStarted:
+            return nil
+        }
+    }
+
+    /// Neutralizes literal marker spellings inside a model-written assistant
+    /// generation while keeping the turn's own STRUCTURAL markers intact.
+    ///
+    /// A generation can contain a marker as ordinary text -- an answer about
+    /// this family's syntax, an HTML `<s>` tag, or a tool argument that writes
+    /// a file containing `[IMG]`. Replaying that text verbatim into the next
+    /// turn's prompt lets tekken special-tokenize it: a literal `[IMG]` becomes
+    /// token id 10 and the engine's placeholder-count check then refuses every
+    /// later turn; `[TOOL_CALLS]`/`[THINK]` become live structure. This walk
+    /// keeps the turn's own `[THINK]...[/THINK]`, `[TOOL_CALLS]name[ARGS]json`
+    /// and trailing `</s>` markers and neutralizes every marker inside the text
+    /// they frame (including a stray `[/THINK]` or a mid-text `</s>`).
+    ///
+    /// A generation with no literal marker is returned byte-for-byte unchanged,
+    /// so a pinned prefix is untouched unless it really carries a marker.
+    static func neutralizingLiteralMarkers(
+        in raw: String, markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> String {
+        let escaper = NemoChonkPrompt(markers: markers)
+        var out = ""
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            if let blockEnd = canonicalBlockEnd(in: raw, from: cursor) {
+                out += escaper.escapedImageMarkers(String(raw[cursor..<blockEnd]))
+                cursor = blockEnd
+                continue
+            }
+            let rest = raw[cursor...]
+            if rest.hasPrefix(markers.beginThink) {
+                out += markers.beginThink
+                let bodyStart = raw.index(cursor, offsetBy: markers.beginThink.count)
+                if let close = raw.range(of: markers.endThink, range: bodyStart..<raw.endIndex) {
+                    out += escaper.escaped(
+                        String(raw[bodyStart..<close.lowerBound]),
+                        includingImagePlaceholder: true
+                    )
+                    out += markers.endThink
+                    cursor = close.upperBound
+                } else {
+                    out += escaper.escaped(
+                        String(raw[bodyStart...]), includingImagePlaceholder: true
+                    )
+                    cursor = raw.endIndex
+                }
+                continue
+            }
+            if rest.hasPrefix(markers.toolCalls) {
+                let bodyStart = raw.index(cursor, offsetBy: markers.toolCalls.count)
+                let callEnd = callBoundary(in: raw, from: bodyStart, markers: markers)
+                let body = raw[bodyStart..<callEnd]
+                if let call = parseCall(body, markers: markers) {
+                    out += markers.toolCalls
+                    out += escaper.escaped(call.name, includingImagePlaceholder: true)
+                    out += markers.args
+                    out += escaper.escapedImageMarkers(call.argumentsJSON)
+                } else {
+                    // An unparseable call is prose, not structure: escape the
+                    // marker too so it cannot become a live special token.
+                    out += escaper.escaped(
+                        String(raw[cursor..<callEnd]), includingImagePlaceholder: true
+                    )
+                }
+                cursor = callEnd
+                continue
+            }
+            if rest.hasPrefix(markers.endOfText),
+               isTrailingEndOfText(in: raw, from: cursor, markers: markers) {
+                out += markers.endOfText
+                cursor = raw.index(cursor, offsetBy: markers.endOfText.count)
+                continue
+            }
+            let next = nextMarker(in: raw, from: cursor, markers: markers)
+            if next > cursor {
+                out += escaper.escaped(
+                    String(raw[cursor..<next]), includingImagePlaceholder: true
+                )
+                cursor = next
+            } else {
+                let nextChar = raw.index(after: cursor)
+                out += escaper.escaped(
+                    String(raw[cursor..<nextChar]), includingImagePlaceholder: true
+                )
+                cursor = nextChar
+            }
+        }
+        return out
     }
 
     /// The index just past a canonical `<tool_call>...</tool_call>` block that
@@ -522,11 +648,26 @@ nonisolated public enum NemoChonkReply {
     /// then saw `{"content": "<\/div>"}` instead of what it wrote).
     static func canonicalBlock(name: String, argumentsJSON: String) -> String {
         let escapedJSON = Self.applyingCanonicalEscape(argumentsJSON)
-        let safeName = name
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-        return "<tool_call><function=" + safeName + ">" + escapedJSON
+        return "<tool_call><function=" + escapedCallName(name) + ">" + escapedJSON
             + "</function></tool_call>"
+    }
+
+    /// The name half of `canonicalBlock`'s escape: `&` first so the entity
+    /// spelling is reversible, then the two angle brackets the block's
+    /// `<function=…>` framing is parsed with.
+    static func escapedCallName(_ name: String) -> String {
+        name.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// The inverse of `escapedCallName`. `&lt;`/`&gt;` are undone before
+    /// `&amp;` so an original literal `&lt;` (escaped as `&amp;lt;`) comes
+    /// back as `&lt;` rather than as `<`.
+    static func unescapedCallName(_ name: String) -> String {
+        name.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
     /// `</` -> `<\/` and a pre-existing `\/` -> `\\/`, in one left-to-right
@@ -680,9 +821,22 @@ nonisolated public enum NemoChonkReply {
     static func unescapedCalls(_ calls: [ParsedToolCall]) -> [ParsedToolCall] {
         calls.map { call in
             let unescaped = unescapedArgumentJSON(call.rawArguments)
-            guard unescaped != call.rawArguments else { return call }
+            let name = unescapedCallName(call.name)
+            // `arguments` has to be re-decoded from the UNESCAPED JSON, not
+            // carried over: `StreamingToolParser` decoded the escaped body, so
+            // a model-written JSON `\/` (which `canonicalBlock` escapes to
+            // `\\/` so the undo is reversible) came out with literal
+            // backslashes (`https:\/\/example.com`). `rawArguments` is fixed
+            // above; the tool executes `arguments`, so both have to be.
+            let arguments: [String: Any]
+            if let data = unescaped.data(using: .utf8),
+               let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                arguments = decoded
+            } else {
+                arguments = call.arguments
+            }
             return ParsedToolCall(
-                name: call.name, arguments: call.arguments,
+                name: name, arguments: arguments,
                 rawArguments: unescaped, rawText: call.rawText
             )
         }
@@ -697,13 +851,11 @@ nonisolated public enum NemoChonkReply {
     /// `rawArguments` is what the history rebuild writes back into the prompt,
     /// so a call whose argument holds a closing tag must carry the model's own
     /// bytes or the prefix pin is lost.
-    /// `@MainActor` because `StreamingToolParser.shared` is: this enum is
-    /// `nonisolated`, and the parser is not, so the call has to be made from
-    /// the actor the parser lives on. The engine's turn task is detached and
-    /// already made this call from there (it is the one warning this line has
-    /// always carried); keeping the parse inside this helper is what lets the
-    /// gate call the SAME function the engine calls.
-    @MainActor
+    ///
+    /// Not `@MainActor`: neither `StreamingToolParser` nor `ParsedToolCall` has
+    /// any isolated state, and this is called from the engine's detached turn
+    /// task. Marking it MainActor-isolated only produced a warning the Swift 6
+    /// language mode would turn into an error.
     static func parsedCalls(
         from content: String
     ) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
@@ -711,6 +863,34 @@ nonisolated public enum NemoChonkReply {
             from: content, format: .qwenXML
         )
         return (calls: unescapedCalls(parsed.calls), brokenFragments: parsed.brokenFragments)
+    }
+
+    /// `text` with every `[THINK]...[/THINK]` block removed.
+    ///
+    /// A thinking model reasons about the syntax it was shown -- the system
+    /// prompt's own worked example is a `[TOOL_CALLS]` block -- so a recovery
+    /// check that scans the raw text for call markers would turn an ordinary
+    /// answer that quoted the example into a "truncated call" turn. An
+    /// unterminated `[THINK]` hides everything after it: that part is still
+    /// reasoning.
+    static func textOutsideThinking(
+        in text: String, markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> String {
+        var out = ""
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            guard let open = text.range(of: markers.beginThink, range: cursor..<text.endIndex) else {
+                out += text[cursor...]
+                break
+            }
+            out += text[cursor..<open.lowerBound]
+            let bodyStart = open.upperBound
+            guard let close = text.range(of: markers.endThink, range: bodyStart..<text.endIndex) else {
+                break
+            }
+            cursor = close.upperBound
+        }
+        return out
     }
 
     /// The canonical call blocks in `content`, as tool calls with their
@@ -725,7 +905,7 @@ nonisolated public enum NemoChonkReply {
             let body = content[open.upperBound..<close.lowerBound]
             if let fn = body.range(of: "<function="),
                let gt = body[fn.upperBound...].firstIndex(of: ">") {
-                let name = String(body[fn.upperBound..<gt])
+                let name = unescapedCallName(String(body[fn.upperBound..<gt]))
                 var json = String(body[body.index(after: gt)..<body.endIndex])
                 if json.hasSuffix("</function>") {
                     json = String(json.dropLast("</function>".count))
@@ -744,7 +924,11 @@ nonisolated public enum NemoChonkReply {
         return calls
     }
 
-    /// `content` with every canonical call block removed.
+    /// `content` with every COMPLETE canonical call block removed.
+    ///
+    /// An unterminated `<tool_call>` opener is not a block: `split` keeps the
+    /// text from that opener onward as content, so this keeps it too rather
+    /// than dropping the trailing prose the model wrote.
     static func removingCanonicalBlocks(_ content: String) -> String {
         var kept = ""
         var cursor = content.startIndex
@@ -753,6 +937,7 @@ nonisolated public enum NemoChonkReply {
             guard let close = content.range(
                 of: canonicalClose, range: open.upperBound..<content.endIndex
             ) else {
+                kept += content[open.lowerBound...]
                 cursor = content.endIndex
                 break
             }

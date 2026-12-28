@@ -1683,7 +1683,7 @@ struct ContentView: View {
         let previousProfileKey = previousPath.flatMap {
             localModelManager.getModel(byId: $0)?.id ?? $0
         }
-        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?)? = {
+        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?, nemoChonkEffort: String?)? = {
             guard let sid = targetSessionId,
                   let idx = sessions.firstIndex(where: { $0.id == sid }) else { return nil }
             let session = sessions[idx]
@@ -1691,7 +1691,8 @@ struct ContentView: View {
                 session.selectedModelId,
                 session.selectedModelName,
                 session.selectedModelPath,
-                session.cloudReasoningEffort
+                session.cloudReasoningEffort,
+                session.nemoChonkEffort
             )
         }()
 
@@ -1718,6 +1719,7 @@ struct ContentView: View {
                 self.sessions[idx].selectedModelName = previousSessionModel.name
                 self.sessions[idx].selectedModelPath = previousSessionModel.path
                 self.sessions[idx].cloudReasoningEffort = previousSessionModel.cloudReasoningEffort
+                self.sessions[idx].nemoChonkEffort = previousSessionModel.nemoChonkEffort
             }
         }
         return loadTask
@@ -6017,7 +6019,13 @@ struct ContentView: View {
         // `effectiveSystem` verbatim, so appending here is the single injection
         // point for weights sessions.
         if let compactedContext = sessions[sessionIdx].compactionContextBlock {
-            effectiveSystem += "\n\n" + compactedContext
+            // The compaction digest is derived from conversation content; for
+            // Mistral 5 Nano it crosses the same marker neutralization as any
+            // other untrusted system text.
+            let safeCompacted = modelConfig?.isNemoChonkModel == true
+                ? NemoChonkPrompt().escaped(compactedContext, includingImagePlaceholder: true)
+                : compactedContext
+            effectiveSystem += "\n\n" + safeCompacted
         }
 
         let agentToolsEnabled = (sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled)
@@ -7281,7 +7289,10 @@ struct ContentView: View {
         sessionId: UUID?
     ) -> String {
         AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-            AgentHarness.shared.refreshingLoadedToolsSection(inPrompt: prompt, mode: mode)
+            AgentHarness.shared.refreshingLoadedToolsSection(
+                inPrompt: prompt, mode: mode,
+                isNemoChonkModel: modelConfig?.isNemoChonkModel == true
+            )
         }
     }
 
@@ -12020,7 +12031,10 @@ struct ContentView: View {
                     }
                 } else if AgentStepBudget.allowsAnotherStep(step: agentStep, cap: self.agentStepCap)
                     && gestureSplit.skipNotices.isEmpty
-                    && AgentHarness.shared.hasToolCallMarkup(in: finalDecoded) {
+                    && AgentHarness.shared.hasToolCallMarkup(
+                        in: finalDecoded,
+                        isNemoChonkModel: modelConfig?.isNemoChonkModel == true
+                    ) {
                     // The model attempted a tool call that the parser could not turn into
                     // a usable call: a call abandoned mid-stream (opener without a closer),
                     // a wrong dialect, or a body with no usable parameter. The parser drops

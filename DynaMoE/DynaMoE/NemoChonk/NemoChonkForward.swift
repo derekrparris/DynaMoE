@@ -179,7 +179,11 @@ nonisolated public final class NemoChonkSequenceState {
     /// holding two sequences with no error anywhere.
     ///
     /// The last prompt position is always run (its logits are the first draw's),
-    /// so a prompt that is exactly the stored sequence gets `stored - 1`.
+    /// so the answer is `stored` only when the stored sequence is a STRICT
+    /// prefix of the prompt (at least one new position follows). A prompt of
+    /// exactly the stored length returns 0: skipping all but its last position
+    /// would need an exact rewind to `stored - 1`, which `rollbackIsExact`
+    /// cannot provide.
     public func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
         let stored = positions
         guard stored > 0, tokenHistory.count == stored else { return 0 }
@@ -848,6 +852,7 @@ nonisolated public final class NemoChonkCPUForward {
         indexerSelections.removeAll()
         mixerOutputs.removeAll()
         ffnOutputs.removeAll()
+        lastHidden = []
     }
 
     /// Runs one position and returns its logits.
@@ -985,7 +990,40 @@ nonisolated public final class NemoChonkCPUForward {
 
     /// Runs the 40-block trunk for one position and returns the final hidden
     /// row (after the wide-residual readout and the final norm).
+    ///
+    /// `position` must equal the sequence tail and be inside the provisioned
+    /// limit -- the same guard the token entry points apply, so a direct call
+    /// cannot index `NemoChonkSparseMQA`'s row storage out of range. A throw
+    /// mid-trunk resets the sequence: the recurrent and cache state may be half
+    /// advanced while `positions`/`tokenHistory` still describe the old prefix,
+    /// and a later `reusablePrefix` must not certify that torn state.
     public func forwardHidden(position: Int) throws -> [Float] {
+        guard position == sequence.positions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(sequence.positions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        do {
+            return try forwardHiddenUnchecked(position: position)
+        } catch {
+            sequence.reset()
+            routerSelections.removeAll()
+            indexerSelections.removeAll()
+            mixerOutputs.removeAll()
+            ffnOutputs.removeAll()
+            lastHidden = []
+            throw error
+        }
+    }
+
+    /// The trunk loop itself, with the position already checked by
+    /// `forwardHidden(position:)`.
+    private func forwardHiddenUnchecked(position: Int) throws -> [Float] {
         let dim = config.dim
         let eps = config.normEps
         let maxForget = config.wideResidual.maxForget

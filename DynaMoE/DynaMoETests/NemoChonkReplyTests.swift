@@ -451,4 +451,103 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertEqual(calls[0].name, "write")
         XCTAssertEqual(calls[0].argumentsJSON, json)
     }
+
+    // MARK: - The review at 569ba23
+
+    /// A generation that starts with the literal characters `<s` streams
+    /// append-only and keeps its tag: `<s>` is not framing to strip, it is
+    /// content (an HTML `<s>` tag, or the model writing about BOS).
+    func testALeadingLiteralBOSIsContentAndStreamsAppendOnly() {
+        XCTAssertEqual(split("<s", isFinal: false).content, "<s")
+        XCTAssertEqual(split("<s>", isFinal: false).content, "<s>")
+        XCTAssertEqual(split("<s>Hello", isFinal: false).content, "<s>Hello")
+        XCTAssertEqual(split("<s>Hello", isFinal: true).content, "<s>Hello")
+
+        let full = "<s>Hello [THINK]plan[/THINK]!"
+        var previous = ""
+        var index = full.startIndex
+        while index < full.endIndex {
+            index = full.index(after: index)
+            let frame = split(String(full[..<index]), isFinal: false)
+            XCTAssertTrue(
+                frame.content.hasPrefix(previous),
+                "content shrank at \(full[..<index]): \(previous.debugDescription) -> \(frame.content.debugDescription)"
+            )
+            previous = frame.content
+        }
+    }
+
+    /// A `\/` the model wrote inside a JSON argument must decode to `/` in
+    /// `arguments`, not to literal backslashes. `canonicalBlock` escapes `\/`
+    /// to `\\/` so the escape is reversible, and the shared parser decoded that
+    /// escaped body; `unescapedCalls` now re-decodes from the unescaped JSON.
+    func testBackslashSlashArgumentsAreDecodedThroughParsedCalls() {
+        let json = #"{"url": "https:\/\/example.com"}"#
+        let raw = markers.toolCalls + "write" + markers.args + json + markers.endOfText
+        let parts = split(raw)
+        let parsed = NemoChonkReply.parsedCalls(from: parts.content)
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls[0].arguments["url"] as? String, "https://example.com")
+        XCTAssertEqual(parsed.calls[0].rawArguments, json)
+    }
+
+    /// An unterminated `<tool_call>` opener (no JSON body) must not swallow a
+    /// following real `[TOOL_CALLS]b[ARGS]` call.
+    func testAnUnterminatedCanonicalOpenerDoesNotSwallowTheNextCall() {
+        let raw = NemoChonkReply.canonicalOpen + " "
+            + markers.toolCalls + "b" + markers.args + "{\"x\": 1}"
+        let parts = split(raw, isFinal: true)
+        let calls = NemoChonkReply.canonicalCalls(in: parts.content)
+        XCTAssertEqual(calls.map(\.name), ["b"], parts.content.debugDescription)
+    }
+
+    /// `removingCanonicalBlocks` keeps an unterminated canonical opener and the
+    /// prose after it, matching `split` (which keeps the whole text as content
+    /// rather than treating it as a block).
+    func testRemovingCanonicalBlocksKeepsAnUnterminatedOpenerAndTrailingProse() {
+        let text = "Use " + NemoChonkReply.canonicalOpen + " to open a call."
+        let parts = split(text)
+        XCTAssertEqual(parts.content, text)
+        XCTAssertEqual(NemoChonkReply.removingCanonicalBlocks(parts.content), text)
+    }
+
+    /// A tool name carrying `<`/`>` is escaped in the canonical block and
+    /// unescaped on both extraction paths, so the name the executor matches is
+    /// the model's own.
+    func testAToolNameWithAngleBracketsRoundTripsThroughTheCanonicalBlock() {
+        let name = "write<file>"
+        let json = "{\"path\": \"/tmp/x\"}"
+        let block = NemoChonkReply.canonicalBlock(name: name, argumentsJSON: json)
+        XCTAssertTrue(block.contains("write&lt;file&gt;"), block)
+        let calls = NemoChonkReply.canonicalCalls(in: block)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].name, name)
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+            from: block, format: .qwenXML
+        )
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(NemoChonkReply.unescapedCalls(parsed.calls).first?.name, name)
+        // A literal `&lt;` in a name is distinct from an escaped `<`.
+        let literal = "write&lt;file"
+        XCTAssertEqual(
+            NemoChonkReply.unescapedCallName(NemoChonkReply.escapedCallName(literal)),
+            literal
+        )
+    }
+
+    /// The shared parameter-repair normalization runs over the canonical block
+    /// before its JSON body is parsed; it must not rewrite JSON string contents
+    /// that happen to spell parameter markup.
+    func testParameterNormalizationDoesNotRewriteJSONArgumentStrings() {
+        let json = #"{"content": "<parameter|command=\"x\">"}"#
+        let raw = markers.toolCalls + "write" + markers.args + json + markers.endOfText
+        let parts = split(raw)
+        let parsed = NemoChonkReply.parsedCalls(from: parts.content)
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(
+            parsed.calls[0].arguments["content"] as? String,
+            "<parameter|command=\"x\">"
+        )
+        XCTAssertEqual(parsed.calls[0].rawArguments, json)
+    }
 }

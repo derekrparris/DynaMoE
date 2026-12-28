@@ -247,8 +247,15 @@ nonisolated public struct NemoChonkToolDeclaration: Sendable, Equatable {
     public init(_ definition: ToolDefinition) {
         self.name = definition.function.name
         self.description = definition.function.description
-        let value = MCPJSONValue(any: definition.function.parameters)
-        self.parametersJSON = NemoChonkPrompt.pythonJSON(value)
+        // `parameters` is `[String: AnyCodable]`: the values have to be unwrapped
+        // before `MCPJSONValue` sees them, or every one of them falls through
+        // to `.string(String(describing:))` and the schema reads
+        // `"AnyCodable(value: ...)"` (the same rule Inkling 2's declaration
+        // applies).
+        let parameters = definition.function.parameters.mapValues {
+            MCPJSONValue(any: $0.value)
+        }
+        self.parametersJSON = NemoChonkPrompt.pythonJSON(.object(parameters))
     }
 
     /// From an OpenAI-route tool: the schema arrives as raw JSON text, which is
@@ -483,10 +490,21 @@ nonisolated public struct NemoChonkPrompt: Sendable {
     /// marker literals are neutralized by `escaped(_:)`: the tekken tokenizer
     /// special-tokenizes `[INST]`, `[TOOL_CALLS]`, `</s>` and the rest ANYWHERE
     /// in the prompt, so a user message or a file that spells one would
-    /// otherwise forge a turn boundary or a tool call. An assistant turn is the
-    /// model's own generation and is written verbatim (re-escaping it would
-    /// lose the pinned prefix); the system turn is the harness's own prompt,
-    /// whose worked tool example spells the markers on purpose.
+    /// otherwise forge a turn boundary or a tool call.
+    ///
+    /// An assistant turn keeps its own STRUCTURAL markers (`[THINK]`,
+    /// `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, a trailing `</s>`) but literal
+    /// marker spellings inside its text, reasoning or argument JSON are
+    /// neutralized too: history replay re-tokenizes the rendered string, so a
+    /// literal `[IMG]` in an earlier answer otherwise becomes token id 10 and
+    /// the engine's placeholder-count check refuses every later turn. A
+    /// generation with no literal marker is byte-for-byte unchanged.
+    ///
+    /// The system turn is the harness's own prompt, whose worked tool example
+    /// spells the markers on purpose, so it is written verbatim; untrusted
+    /// segments that enter it (client system text, tool metadata, skills,
+    /// compaction, a workspace path) are neutralized by their own producers
+    /// with `escaped(_:includingImagePlaceholder:)` before they are joined.
     public func render(turn: NemoChonkTurn) throws -> String {
         switch turn {
         case .system(let text):
@@ -496,22 +514,38 @@ nonisolated public struct NemoChonkPrompt: Sendable {
         case .assistant(let reasoning, let content, let calls):
             var output = ""
             if let reasoning, !reasoning.isEmpty {
-                output += markers.beginThink + reasoning + markers.endThink
+                output += markers.beginThink
+                    + escaped(reasoning, includingImagePlaceholder: true) + markers.endThink
             }
-            if let content, !content.isEmpty { output += content }
+            if let content, !content.isEmpty {
+                output += escaped(content, includingImagePlaceholder: true)
+            }
             for call in calls {
                 guard !call.name.isEmpty else { throw NemoChonkPromptError.emptyToolName }
-                output += markers.toolCalls + call.name + markers.args + call.argumentsJSON
+                output += markers.toolCalls
+                    + escaped(call.name, includingImagePlaceholder: true)
+                    + markers.args
+                    // The argument JSON is the model's own bytes (the history
+                    // replay contract): only the image markers are neutralized,
+                    // because those can never be structural in an assistant's
+                    // arguments and a literal one would trip the engine's
+                    // placeholder-count check on every later turn.
+                    + escapedImageMarkers(call.argumentsJSON)
             }
             // A completed assistant turn ends with EOS, with no space.
             return output + markers.endOfText
         case .assistantRaw(let raw):
-            // The model's own bytes, closed exactly once: the runner strips the
-            // EOS from the raw generation it returns, so the closer is added
-            // here; a caller that kept one already must not get a second.
-            return raw.hasSuffix(markers.endOfText)
-                ? raw
-                : raw + markers.endOfText
+            // The model's own bytes with its structural markers kept and any
+            // literal marker inside them neutralized, closed exactly once: the
+            // runner strips the EOS from the raw generation it returns, so the
+            // closer is added here; a caller that kept one already must not get
+            // a second.
+            let neutralized = NemoChonkReply.neutralizingLiteralMarkers(
+                in: raw, markers: markers
+            )
+            return neutralized.hasSuffix(markers.endOfText)
+                ? neutralized
+                : neutralized + markers.endOfText
         case .toolResult(let content, let imageCount):
             // The payload is somebody else's bytes, so every image marker in
             // it is neutralized: a `file_read` of a file that spells `[IMG]`
@@ -581,6 +615,32 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             literals.append(NemoChonkVisionMarkers.familyDefault.imagePlaceholder)
         }
         literals = literals.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        var out = text
+        for literal in literals {
+            guard let first = literal.first else { continue }
+            out = out.replacingOccurrences(
+                of: literal,
+                with: String(first) + "\u{FEFF}" + String(literal.dropFirst())
+            )
+        }
+        return out
+    }
+
+    /// Neutralizes only this family's image markers (`[IMG]`, `[IMG_BREAK]`,
+    /// `[IMG_END]`).
+    ///
+    /// Used for tool-call argument JSON, where the other markers are the
+    /// model's own bytes and must round-trip: a `[THINK]` inside a JSON
+    /// argument is data, while a literal `[IMG]` anywhere in the prompt is
+    /// counted by the engine's placeholder check and would make every later
+    /// turn refuse.
+    public func escapedImageMarkers(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let literals = [
+            NemoChonkVisionMarkers.familyDefault.imagePlaceholder,
+            NemoChonkVisionMarkers.familyDefault.imageBreakToken,
+            NemoChonkVisionMarkers.familyDefault.imageEndToken,
+        ].filter { !$0.isEmpty }.sorted { $0.count > $1.count }
         var out = text
         for literal in literals {
             guard let first = literal.first else { continue }

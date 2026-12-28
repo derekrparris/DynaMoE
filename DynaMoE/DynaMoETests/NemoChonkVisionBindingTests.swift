@@ -191,4 +191,97 @@ final class NemoChonkVisionBindingTests: XCTestCase {
         XCTAssertEqual(markers.imageBreakToken, "[IMG_BREAK]")
         XCTAssertEqual(markers.imageEndToken, "[IMG_END]")
     }
+
+    // MARK: - The review at 569ba23: invalid grids and spans
+
+    /// A zero or oversized grid is REFUSED by every throwing entry point, not
+    /// silently dropped (the old `promptTokens` returned an empty span for one,
+    /// and `gridTooLarge` compared token counts against 110 patches rather than
+    /// 55 cells).
+    func testAZeroOrOversizedGridIsRefusedNotDropped() throws {
+        let prompt = [1, imageToken, 4]
+        let badGrids = [
+            NemoChonkVisionGrid(tokenRows: 0, tokenColumns: 2),
+            NemoChonkVisionGrid(tokenRows: 2, tokenColumns: 0),
+            NemoChonkVisionGrid(tokenRows: 56, tokenColumns: 1),
+            NemoChonkVisionGrid(tokenRows: 1, tokenColumns: 56),
+        ]
+        for grid in badGrids {
+            XCTAssertThrowsError(try NemoChonkVisionPrompt.expand(
+                promptTokenIds: prompt, grids: [grid],
+                imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+            ), "expand accepted \(grid)")
+            XCTAssertThrowsError(try NemoChonkVisionBinder.pricedPromptTokens(
+                promptTokenIds: prompt.map { UInt32($0) }, grids: [grid],
+                imageTokenID: imageToken
+            ), "pricedPromptTokens accepted \(grid)")
+            XCTAssertThrowsError(try NemoChonkVisionBinder.bind(
+                promptTokenIds: prompt.map { UInt32($0) }, grids: [grid],
+                rows: [[]],
+                imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+            ), "bind accepted \(grid)")
+        }
+        // A negative image token id is refused by name rather than clamped to 0.
+        XCTAssertThrowsError(try NemoChonkVisionBinder.pricedPromptTokens(
+            promptTokenIds: prompt.map { UInt32($0) },
+            grids: [NemoChonkVisionGrid(tokenRows: 1, tokenColumns: 1)],
+            imageTokenID: -1
+        )) { error in
+            XCTAssertEqual(error as? NemoChonkVisionError, .invalidImageTokenID(-1))
+        }
+    }
+
+    /// `bind` runs the marker-outside-spans check that `validate`, `place` and
+    /// `placeMixed` already ran: a stray `[IMG_BREAK]` next to the expanded
+    /// placeholder must be refused.
+    func testBindRefusesAMarkerOutsideItsSpan() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let rows = [[Float]](repeating: [0], count: grid.imageTokens)
+        XCTAssertThrowsError(try NemoChonkVisionBinder.bind(
+            promptTokenIds: [1, UInt32(imageToken), UInt32(breakToken), 4],
+            grids: [grid], rows: [rows],
+            imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+        )) { error in
+            guard case NemoChonkVisionError.imageMarkerOutsideSpans = error else {
+                return XCTFail("expected imageMarkerOutsideSpans, got \(error)")
+            }
+        }
+    }
+
+    /// `validate` compares `span.grid` with the supplied grid, and `place`
+    /// refuses a span outside the embedding matrix instead of skipping it.
+    func testValidateChecksTheSpansGridAndPlaceRefusesARangeOutsideTheMatrix() throws {
+        let small = try NemoChonkVisionPixels.grid(width: 28, height: 28)
+        let large = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let rows = [[Float]](repeating: [0], count: large.imageTokens)
+        let span = NemoChonkVisionSpan(grid: large, range: 1..<7, rows: rows)
+        let prompt = [1, 10, 10, 12, 10, 10, 13, 4]
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.validate(
+            promptTokenIds: prompt, spans: [span], grids: [small],
+            imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+        )) { error in
+            XCTAssertEqual(error as? NemoChonkVisionError, .spanGridMismatch(image: 0))
+        }
+
+        let outOfRange = NemoChonkVisionSpan(
+            grid: small, range: 5..<7, rows: [[0], [0]]
+        )
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.place(
+            embeddings: [[0, 0], [0, 0]], spans: [outOfRange], imageTokenID: imageToken
+        )) { error in
+            guard case NemoChonkVisionError.spanRangeInvalid = error else {
+                return XCTFail("expected spanRangeInvalid, got \(error)")
+            }
+        }
+        let extraRows = NemoChonkVisionSpan(
+            grid: small, range: 0..<2, rows: [[0], [0], [0]]
+        )
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.place(
+            embeddings: [[0, 0], [0, 0]], spans: [extraRows], imageTokenID: imageToken
+        )) { error in
+            guard case NemoChonkVisionError.spanLengthMismatch = error else {
+                return XCTFail("expected spanLengthMismatch, got \(error)")
+            }
+        }
+    }
 }

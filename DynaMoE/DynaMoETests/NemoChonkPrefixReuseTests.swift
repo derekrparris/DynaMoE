@@ -147,4 +147,148 @@ final class NemoChonkPrefixReuseTests: XCTestCase {
         XCTAssertFalse(sequence.rollbackIsExact(to: 2))
         XCTAssertFalse(sequence.rollbackIsExact(to: 0))
     }
+
+    /// A prompt of EXACTLY the stored length gets nothing: the last prompt
+    /// position is always run, and skipping the rest would need an exact
+    /// rewind to `stored - 1` that the product state cannot provide.
+    func testAPromptEqualToTheStoredSequenceGetsNothing() throws {
+        let sequence = try state()
+        for (position, token) in [1, 36, 3745, 3].enumerated() {
+            sequence.tokenHistory.append(token)
+            sequence.positions = position + 1
+        }
+        XCTAssertEqual(
+            sequence.reusablePrefix(proposedPrefix: 4, promptTokenIds: [1, 36, 3745, 3]),
+            0,
+            "an equal-length prompt is not a strict prefix extension"
+        )
+    }
+
+    // MARK: - The host forward's guards
+
+    /// A tiny zero-valued weight source for the host forward's position guards:
+    /// enough to run one synthetic position, no checkpoint needed.
+    private final class TinyHostWeights: NemoChonkWeightSource {
+        let shapes: [String: [Int]]
+
+        init(config: NemoChonkConfig) {
+            var map: [String: [Int]] = [:]
+            for (name, shape) in NemoChonkWeightCatalog.requiredTensors(config: config) {
+                map[name] = shape
+            }
+            shapes = map
+        }
+
+        func vector(_ name: String) throws -> [Float] {
+            guard let shape = shapes[name] else {
+                throw NemoChonkForwardError.missingWeight(name)
+            }
+            return [Float](repeating: 1, count: max(0, shape.first ?? 0))
+        }
+
+        func matrix(_ name: String) throws -> [Float] {
+            guard let shape = shapes[name] else {
+                throw NemoChonkForwardError.missingWeight(name)
+            }
+            let count = shape.reduce(1, *)
+            return [Float](repeating: 0, count: count)
+        }
+
+        func shape(_ name: String) throws -> [Int] {
+            guard let shape = shapes[name] else {
+                throw NemoChonkForwardError.missingWeight(name)
+            }
+            return shape
+        }
+
+        func expertMatrix(_ name: String) throws -> [Float] {
+            throw NemoChonkForwardError.missingWeight(name)
+        }
+
+        func logits(_ hidden: [Float]) throws -> [Float] {
+            [Float](repeating: 0, count: hidden.count)
+        }
+
+        func embeddingRow(_ token: Int) throws -> [Float] {
+            throw NemoChonkForwardError.missingWeight("tok_embeddings.weight")
+        }
+    }
+
+    /// `forwardHidden(position:)` is public and must refuse a position that is
+    /// not the sequence tail or is past the provisioned limit instead of
+    /// trapping inside sparse attention.
+    func testForwardHiddenGuardsItsPosition() throws {
+        let config = try syntheticConfig()
+        let weights = TinyHostWeights(config: config)
+        let forward = NemoChonkCPUForward(
+            config: config, weights: weights,
+            options: NemoChonkForwardOptions(maxPositions: 8)
+        )
+        XCTAssertThrowsError(try forward.forwardHidden(position: 1)) { error in
+            guard case NemoChonkForwardError.unsupported(let detail) = error else {
+                return XCTFail("expected unsupported, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("not the sequence tail"), detail)
+        }
+        let limited = NemoChonkCPUForward(
+            config: config, weights: weights,
+            options: NemoChonkForwardOptions(maxPositions: 0)
+        )
+        XCTAssertThrowsError(try limited.forwardHidden(position: 0)) { error in
+            guard case NemoChonkForwardError.unsupported(let detail) = error else {
+                return XCTFail("expected unsupported, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("past the provisioned limit"), detail)
+        }
+    }
+
+    /// `reset()` clears `lastHidden` as well as the sequence, and a throw from
+    /// the middle of the trunk drops the sequence instead of leaving a torn
+    /// state `reusablePrefix` could certify.
+    func testResetClearsLastHiddenAndAMidTrunkThrowDropsTheSequence() throws {
+        let config = try syntheticConfig()
+        let weights = TinyHostWeights(config: config)
+        let forward = NemoChonkCPUForward(
+            config: config, weights: weights,
+            options: NemoChonkForwardOptions(maxPositions: 8)
+        )
+        try forward.forwardEmbeddingRowWithoutHead(
+            [Float](repeating: 0, count: config.dim), token: 1, position: 0
+        )
+        XCTAssertEqual(forward.storedPositions, 1)
+        XCTAssertEqual(forward.lastHidden.count, config.dim)
+        forward.reset()
+        XCTAssertEqual(forward.storedPositions, 0)
+        XCTAssertTrue(forward.lastHidden.isEmpty)
+
+        // Throw at the final norm, after every block has already mutated the
+        // streams and recurrent state.
+        final class ThrowingNormWeights: NemoChonkWeightSource {
+            let base: TinyHostWeights
+            init(_ base: TinyHostWeights) { self.base = base }
+            func vector(_ name: String) throws -> [Float] {
+                if name == "norm.weight" {
+                    throw NemoChonkForwardError.missingWeight(name)
+                }
+                return try base.vector(name)
+            }
+            func matrix(_ name: String) throws -> [Float] { try base.matrix(name) }
+            func shape(_ name: String) throws -> [Int] { try base.shape(name) }
+            func expertMatrix(_ name: String) throws -> [Float] { try base.expertMatrix(name) }
+            func logits(_ hidden: [Float]) throws -> [Float] { try base.logits(hidden) }
+            func embeddingRow(_ token: Int) throws -> [Float] { try base.embeddingRow(token) }
+        }
+        let broken = NemoChonkCPUForward(
+            config: config, weights: ThrowingNormWeights(weights),
+            options: NemoChonkForwardOptions(maxPositions: 8)
+        )
+        XCTAssertThrowsError(try broken.forwardEmbeddingRowWithoutHead(
+            [Float](repeating: 0, count: config.dim), token: 1, position: 0
+        ))
+        XCTAssertEqual(broken.storedPositions, 0, "a mid-trunk throw must drop the sequence")
+        XCTAssertEqual(
+            broken.reusablePrefix(proposedPrefix: 1, promptTokenIds: [1, 2]), 0,
+            "a torn sequence must not be certifiable as reusable"
+        )
+    }
 }

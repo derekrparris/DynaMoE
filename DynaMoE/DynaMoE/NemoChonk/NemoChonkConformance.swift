@@ -66,8 +66,9 @@ nonisolated public enum NemoChonkConformance {
         /// comparison runs on a clean checkout.
         case verifiedAgainstReference
         /// Matched against the checkpoint's own reference implementation, but
-        /// the vectors come from a dump `Tools/nemochonk_goldens.py` writes
-        /// beside the snapshot. The comparison is real and was run; it SKIPS on
+        /// the vectors come from a dump `Tools/nemochonk_goldens.py` writes to
+        /// `/tmp/nemochonk_host_goldens.json` (its default `--out`, not a file
+        /// beside the snapshot). The comparison is real and was run; it SKIPS on
         /// a machine without that dump, so nothing here re-proves it.
         case verifiedAgainstLocalDump
     }

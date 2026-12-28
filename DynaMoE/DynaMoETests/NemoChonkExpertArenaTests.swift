@@ -144,6 +144,67 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertNotNil(arena.resident(layer: 0, expert: 3))
     }
 
+    /// A `PendingFill` is one-shot and belongs to the arena that created it:
+    /// finishing it twice or against another arena must not unpin unrelated
+    /// slots, and an out-of-radix pair is refused rather than aliased.
+    func testAFillCannotBeFinishedTwiceOrByAnotherArena() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let first = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        let second = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 2).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        let fill = try XCTUnwrap(first.beginPrefill(
+            layer: 0, experts: [0, 1], offsets: { _ in offsets }, reader: reader
+        ))
+        XCTAssertThrowsError(try second.finishPrefill(fill)) { error in
+            XCTAssertEqual(error as? NemoChonkArenaError, .fillBelongsToAnotherArena)
+        }
+        // A foreign arena's attempt must not have consumed the fill: this arena
+        // can still finish it, and the slots become resident.
+        try first.finishPrefill(fill)
+        XCTAssertNotNil(first.resident(layer: 0, expert: 0))
+        XCTAssertNotNil(first.resident(layer: 0, expert: 1))
+        XCTAssertThrowsError(try first.finishPrefill(fill)) { error in
+            XCTAssertEqual(error as? NemoChonkArenaError, .fillAlreadyFinished)
+        }
+        XCTAssertNil(second.resident(layer: 0, expert: 0))
+        // An out-of-radix pair is refused by name, never aliased onto another
+        // pair's key.
+        XCTAssertNil(first.resident(layer: -1, expert: 0))
+        XCTAssertNil(first.resident(layer: 0, expert: 65_536))
+        XCTAssertThrowsError(try first.slot(
+            layer: -1, expert: 0, offsets: offsets, reader: reader
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkArenaError, .pairNotRepresentable(layer: -1, expert: 0)
+            )
+        }
+        XCTAssertThrowsError(try first.slot(
+            layer: 0, expert: 65_536, offsets: offsets, reader: reader
+        )) { error in
+            XCTAssertEqual(
+                error as? NemoChonkArenaError, .pairNotRepresentable(layer: 0, expert: 65_536)
+            )
+        }
+    }
+
     /// A slot a background fill has PINNED is not reported as resident until
     /// the bytes land: `resident` used to answer the slot as soon as `take`
     /// named it, so a concurrent lookup could read another expert's weights.
@@ -394,7 +455,7 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertEqual(arenaLogits.count, bareLogits.count, "arenaLogits and bareLogits differ in length")
         for i in 0..<min(arenaLogits.count, bareLogits.count) {
 
-            worst = max(worst, abs(arenaLogits[i] - bareLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(arenaLogits[i] - bareLogits[i]))
         }
         print("🔎 [nemochonk arena] arena vs bare logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the arena path and the mmap path must be the same bytes")

@@ -172,4 +172,33 @@ final class ServerHardeningLogicTests: XCTestCase {
             ServerController.resolvedThinkingEffort(requested: .low, thinkingEnabled: true, levelCapable: false)
         )
     }
+
+    /// A malformed client tool declaration (or a marker in a tool name) is the
+    /// client's request error: it used to escape as an unwrapped
+    /// `NemoChonkPromptError` and reach the router as HTTP 500.
+    func testAMalformedToolDeclarationIsAClientErrorNotAServerError() {
+        for error in [
+            NemoChonkPromptError.emptyToolName,
+            NemoChonkPromptError.invalidArgumentsJSON("[]"),
+            NemoChonkPromptError.markerInToolName("x[IMG]"),
+        ] {
+            let mapped = ServerController.wireLaunchError(error)
+            XCTAssertEqual(mapped.status, .badRequest, "\(error)")
+            XCTAssertEqual(mapped.wireType, .invalidRequest, "\(error)")
+            XCTAssertTrue(mapped.message.contains("Invalid tool declaration"), mapped.message)
+        }
+        let planning = ServerController.mappingPlanningError(
+            NemoChonkPromptError.invalidArgumentsJSON("[]")
+        )
+        XCTAssertTrue(planning is ServerAPIError)
+        XCTAssertEqual((planning as? ServerAPIError)?.status, .badRequest)
+
+        let vision = ServerController.wireLaunchError(
+            NemoChonkVisionError.gridTooLarge(rows: 56, columns: 1)
+        )
+        XCTAssertEqual(vision.status, .badRequest)
+        XCTAssertTrue(
+            vision.message.contains("could not be placed in the prompt"), vision.message
+        )
+    }
 }

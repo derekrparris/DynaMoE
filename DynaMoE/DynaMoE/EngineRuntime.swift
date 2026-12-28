@@ -740,7 +740,7 @@ enum MemoryBudgetMode: String, CaseIterable, Identifiable {
 /// budget clamp both derive their layout from `geometry(...)` here, so the
 /// bytes a turn provisions and the bytes the clamp believes it provisions can
 /// never drift apart.
-enum KVCacheProvisioning {
+nonisolated enum KVCacheProvisioning {
     struct Geometry {
         var totalSlots: Int
         /// Per-slot ring flags (nil/empty = uniform layout).

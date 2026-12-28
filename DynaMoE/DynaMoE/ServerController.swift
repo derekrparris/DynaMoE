@@ -1690,11 +1690,33 @@ final class ServerController: ObservableObject {
         modelID == info.servedID || modelID == info.displayName
     }
 
+    /// Maps the family-level refusals a request can provoke while its prompt is
+    /// being built onto the protocol-correct 400. They are not
+    /// `HTTPResponseError`s, so left unwrapped the router answers 500 with
+    /// the generic localized description.
+    nonisolated static func mappingPlanningError(_ error: Error) -> Error {
+        if let promptError = error as? NemoChonkPromptError {
+            return ServerAPIError.badRequest("Invalid tool declaration: \(promptError)")
+        }
+        if let visionError = error as? NemoChonkVisionError {
+            return ServerAPIError.badRequest(
+                "The attached image could not be placed in the prompt: \(visionError)"
+            )
+        }
+        if let bindingError = error as? NemoChonkVisionBindingError {
+            return ServerAPIError.badRequest(
+                "The attached image could not be placed in the prompt: \(bindingError)"
+            )
+        }
+        return error
+    }
+
     /// Maps synchronous launch failures onto the protocol-correct error:
     /// request-shape problems (prompt too long for this machine's KV budget)
     /// are 4xx, engine state problems are 503.
     nonisolated static func wireLaunchError(_ error: Error) -> ServerAPIError {
         if let apiError = error as? ServerAPIError { return apiError }
+        if let mapped = mappingPlanningError(error) as? ServerAPIError { return mapped }
         if let launchError = error as? CompletionLaunchError {
             let message = launchError.errorDescription ?? error.localizedDescription
             // A KV-capacity rejection is a context-length error, not a generic
@@ -2105,16 +2127,21 @@ final class ServerController: ObservableObject {
         let nemoChonkEffortLevel = NemoChonkEffort.chosen(
             selection: clientSelection, ladder: nemoChonkLadder
         )
-        let memorySystem = try ChatPromptFormatter.renderedSystemBody(
-            cleanSystem: cleanSystem,
-            thinkingEnabled: thinkingEnabled,
-            thinkingEffort: thinkingEffort,
-            modelConfig: engine.promptModelConfig,
-            promptDialect: engine.promptDialect,
-            inklingTools: inklingTools,
-            nemoChonkTools: nemoChonkTools,
-            nemoChonkEffortLevel: nemoChonkEffortLevel
-        )
+        let memorySystem: String
+        do {
+            memorySystem = try ChatPromptFormatter.renderedSystemBody(
+                cleanSystem: cleanSystem,
+                thinkingEnabled: thinkingEnabled,
+                thinkingEffort: thinkingEffort,
+                modelConfig: engine.promptModelConfig,
+                promptDialect: engine.promptDialect,
+                inklingTools: inklingTools,
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortLevel: nemoChonkEffortLevel
+            )
+        } catch {
+            throw mappingPlanningError(error)
+        }
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
         // prompt it was rendered against, plus every turn's pictures. Computed
@@ -2153,34 +2180,38 @@ final class ServerController: ObservableObject {
         // path takes a string, so a turn carrying Inkling 2's typed content
         // blocks -- or a leftover picture sentinel -- has to go through the
         // conversation renderer, which is the only one that places them.
-        if conversation.count == 1, conversation[0].role == .user,
-           conversation[0].imageGrids.isEmpty,
-           !conversation[0].text.contains(ServerImageParts.imagePlaceholder) {
-            formattedPrompt = ChatPromptFormatter.formatPrompt(
-                prompt: conversation[0].text,
-                cleanSystem: cleanSystem,
-                thinkingEnabled: thinkingEnabled,
-                modelSupportsThinking: info.supportsThinking,
-                modelConfig: engine.promptModelConfig,
-                thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect,
-                inklingTools: inklingTools,
-                nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortLevel: nemoChonkEffortLevel
-            )
-        } else {
-            formattedPrompt = ChatPromptFormatter.formatConversation(
-                turns: conversation,
-                cleanSystem: cleanSystem,
-                thinkingEnabled: thinkingEnabled,
-                modelSupportsThinking: info.supportsThinking,
-                modelConfig: engine.promptModelConfig,
-                thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect,
-                inklingTools: inklingTools,
-                nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortLevel: nemoChonkEffortLevel
-            )
+        do {
+            if conversation.count == 1, conversation[0].role == .user,
+               conversation[0].imageGrids.isEmpty,
+               !conversation[0].text.contains(ServerImageParts.imagePlaceholder) {
+                formattedPrompt = ChatPromptFormatter.formatPrompt(
+                    prompt: conversation[0].text,
+                    cleanSystem: cleanSystem,
+                    thinkingEnabled: thinkingEnabled,
+                    modelSupportsThinking: info.supportsThinking,
+                    modelConfig: engine.promptModelConfig,
+                    thinkingEffort: thinkingEffort,
+                    promptDialect: engine.promptDialect,
+                    inklingTools: inklingTools,
+                    nemoChonkTools: nemoChonkTools,
+                    nemoChonkEffortLevel: nemoChonkEffortLevel
+                )
+            } else {
+                formattedPrompt = ChatPromptFormatter.formatConversation(
+                    turns: conversation,
+                    cleanSystem: cleanSystem,
+                    thinkingEnabled: thinkingEnabled,
+                    modelSupportsThinking: info.supportsThinking,
+                    modelConfig: engine.promptModelConfig,
+                    thinkingEffort: thinkingEffort,
+                    promptDialect: engine.promptDialect,
+                    inklingTools: inklingTools,
+                    nemoChonkTools: nemoChonkTools,
+                    nemoChonkEffortLevel: nemoChonkEffortLevel
+                )
+            }
+        } catch {
+            throw mappingPlanningError(error)
         }
 
         let promptTokenIds: [UInt32]
@@ -2213,8 +2244,13 @@ final class ServerController: ObservableObject {
                       let visionSpec = config.vision else {
                     throw noVisionTower(info)
                 }
-                let grids = try vision.images.map { image in
-                    try NemoChonkVisionPixels.grid(width: image.width, height: image.height)
+                let grids: [NemoChonkVisionGrid]
+                do {
+                    grids = try vision.images.map { image in
+                        try NemoChonkVisionPixels.grid(width: image.width, height: image.height)
+                    }
+                } catch {
+                    throw mappingPlanningError(error)
                 }
                 do {
                     promptTokenCount = try NemoChonkVisionBinder.pricedPromptTokens(

@@ -54,6 +54,14 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
     /// not landed, so it is neither resident nor safe to reserve a second slot
     /// for.
     case pairPinned(layer: Int, expert: Int)
+    /// A `(layer, expert)` pair that the arena's `layer * 65_536 + expert`
+    /// key cannot represent (it would alias another pair).
+    case pairNotRepresentable(layer: Int, expert: Int)
+    /// A `PendingFill` was handed to an arena that did not create it.
+    case fillBelongsToAnotherArena
+    /// A `PendingFill` was finished twice (which would unpin another fill's
+    /// slots).
+    case fillAlreadyFinished
 
     public var description: String {
         switch self {
@@ -71,7 +79,28 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
             return "NemoChonk expert arena has every slot pinned by an in-flight fill"
         case .pairPinned(let layer, let expert):
             return "NemoChonk expert arena: expert \(expert) in layer \(layer) is being filled right now"
+        case .pairNotRepresentable(let layer, let expert):
+            return "NemoChonk expert arena: pair (\(layer), \(expert)) cannot be keyed"
+        case .fillBelongsToAnotherArena:
+            return "NemoChonk expert arena: that fill was created by another arena"
+        case .fillAlreadyFinished:
+            return "NemoChonk expert arena: that fill has already finished"
         }
+    }
+}
+
+/// One-shot latch shared by every copy of a `PendingFill` value: a fill's
+/// ranges and pins may be claimed once and only once.
+nonisolated final class NemoChonkFillLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
 
@@ -207,6 +236,13 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
 
         public var base: UnsafeRawPointer { UnsafeRawPointer(buffer.contents()) }
 
+        /// Whether the declared window actually lies inside the buffer. A
+        /// mapping whose `length` or `fileOffset` runs past its own
+        /// `MTLBuffer` must never be `memcpy`'d from.
+        public var isUsable: Bool {
+            fileOffset >= 0 && length >= 0 && length <= buffer.length
+        }
+
         public init(buffer: MTLBuffer, fileOffset: Int, length: Int) {
             self.buffer = buffer
             self.fileOffset = fileOffset
@@ -269,6 +305,7 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         var accepted: [Int: MappedShard] = [:]
         for (shard, mapped) in mappedShards
         where shard >= 0 && shard < sizes.count
+            && mapped.isUsable
             && mapped.fileOffset == 0 && mapped.length == sizes[shard] {
             accepted[shard] = mapped
         }
@@ -319,7 +356,8 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
             // A shard the process already has mapped: the bytes are at
             // `base + fileOffset` and the range was validated against the
             // file size, which the mapping covers in full.
-            if usesMappedRead, let mapped = mappedShards[range.shard] {
+            if usesMappedRead, let mapped = mappedShards[range.shard], mapped.isUsable,
+               range.length <= mapped.length - range.fileOffset {
                 memcpy(
                     range.destination,
                     mapped.base.advanced(by: range.fileOffset),
@@ -578,7 +616,27 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// Measured SLOWER (0.995x, `testTheExpertFillCoalescesIntoOneRead`): the
     /// four-range form's `concurrentPerform` is worth more than the syscalls
     /// it costs. Off in every production path.
-    public var usesCoalescedExpertRead = false
+    ///
+    /// Lock-guarded (like `usesLinearLookup`): these diagnostic flags are read
+    /// from the arena's own methods and set from tests, and a bare stored var
+    /// on an `@unchecked Sendable` type is a data race.
+    private let flagsLock = NSLock()
+    private var coalescedExpertReadEnabled = false
+    private var skipsExpertFillEnabled = false
+    private var recordsMissCompositionEnabled = false
+
+    public var usesCoalescedExpertRead: Bool {
+        get {
+            flagsLock.lock()
+            defer { flagsLock.unlock() }
+            return coalescedExpertReadEnabled
+        }
+        set {
+            flagsLock.lock()
+            coalescedExpertReadEnabled = newValue
+            flagsLock.unlock()
+        }
+    }
 
     /// Diagnostic seam: take the slot on a miss but do NOT `pread` the bytes.
     ///
@@ -587,11 +645,33 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// beside a GPU queue that may or may not be idle. The slot bookkeeping is
     /// unchanged, so the hit/miss pattern is the same and the only difference
     /// is the disk read.
-    public var skipsExpertFill = false
+    public var skipsExpertFill: Bool {
+        get {
+            flagsLock.lock()
+            defer { flagsLock.unlock() }
+            return skipsExpertFillEnabled
+        }
+        set {
+            flagsLock.lock()
+            skipsExpertFillEnabled = newValue
+            flagsLock.unlock()
+        }
+    }
 
     /// Whether a miss is classified as a first touch or a re-fetch. Off in
     /// production: the `Set` only grows while it is on.
-    public var recordsMissComposition = false
+    public var recordsMissComposition: Bool {
+        get {
+            flagsLock.lock()
+            defer { flagsLock.unlock() }
+            return recordsMissCompositionEnabled
+        }
+        set {
+            flagsLock.lock()
+            recordsMissCompositionEnabled = newValue
+            flagsLock.unlock()
+        }
+    }
     private var touchedPairs: Set<Int> = []
     /// Distinct (layer, expert) pairs touched since the last `resetCounters`.
     public var distinctPairs: Int {
@@ -630,11 +710,10 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// is refused by name rather than silently aliased.
     private func pairKey(_ layer: Int, _ expert: Int) -> Int {
         let radix = 65_536
-        if expert >= radix || expert < 0 || layer < 0 {
-            assertionFailure(
-                "NemoChonk arena pair (\(layer), \(expert)) aliases at radix \(radix)"
-            )
-        }
+        precondition(
+            Self.pairKeyIsRepresentable(layer: layer, expert: expert),
+            "NemoChonk arena pair (\(layer), \(expert)) aliases at radix \(radix)"
+        )
         return layer * radix + expert
     }
 
@@ -697,6 +776,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// the grouped encode that follows looks the same slots up again. Counting
     /// those second lookups too reported a cold block as 50% hit rate.
     public func resident(layer: Int, expert: Int, countingHit: Bool) -> Int? {
+        guard Self.pairKeyIsRepresentable(layer: layer, expert: expert) else { return nil }
         lock.lock()
         defer { lock.unlock() }
         if linearLookupEnabled {
@@ -724,6 +804,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
 
     /// Whether (layer, expert) is resident, without counting a hit.
     public func isResident(layer: Int, expert: Int) -> Bool {
+        guard Self.pairKeyIsRepresentable(layer: layer, expert: expert) else { return false }
         lock.lock()
         defer { lock.unlock() }
         if linearLookupEnabled {
@@ -838,6 +919,9 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         reader: NemoChonkArenaShardReader,
         countingHit: Bool = true
     ) throws -> Int {
+        guard Self.pairKeyIsRepresentable(layer: layer, expert: expert) else {
+            throw NemoChonkArenaError.pairNotRepresentable(layer: layer, expert: expert)
+        }
         lock.lock()
         defer { lock.unlock() }
         if let hit = resident(layer: layer, expert: expert, countingHit: countingHit) { return hit }
@@ -928,6 +1012,11 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         /// The slots this fill reserved and pinned. `finishPrefill` unpins them
         /// when the read has landed (or failed).
         let slots: [Int]
+        /// The arena that created this fill: a fill handed to another arena
+        /// must not unpin that arena's slots.
+        let arenaIdentity: ObjectIdentifier
+        /// One-shot latch: a second `finishPrefill` must not unpin twice.
+        let latch: NemoChonkFillLatch
         /// (layer, expert) -> slot for the pairs THIS fill reserved.
         ///
         /// `resident` answers nil for a pinned slot on purpose: its bytes have
@@ -966,6 +1055,8 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func reservedSlot(
         _ fill: PendingFill, layer: Int, expert: Int
     ) -> Int? {
+        guard fill.arenaIdentity == ObjectIdentifier(self),
+              Self.pairKeyIsRepresentable(layer: layer, expert: expert) else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard let slot = fill.reserved[pairKey(layer, expert)] else { return nil }
@@ -1002,7 +1093,9 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         var pending: [(slot: Int, expert: Int, offsets: NemoChonkExpertOffsets)] = []
         var truncated = false
         var seen = Set<Int>()
-        for expert in experts where seen.insert(expert).inserted {
+        let uniqueExperts = experts.filter { seen.insert($0).inserted }
+        for expert in uniqueExperts {
+            guard Self.pairKeyIsRepresentable(layer: layer, expert: expert) else { continue }
             guard let resolved = offsets(expert) else { continue }
             // Already resident: a hit, counted once here (the encode that
             // follows looks the slot up again without counting).
@@ -1085,12 +1178,24 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             reserved[pairKey(layer, entry.expert)] = entry.slot
         }
         return PendingFill(
-            ranges: ranges, reader: reader, slots: pending.map(\.slot), reserved: reserved
+            ranges: ranges, reader: reader, slots: pending.map(\.slot),
+            arenaIdentity: ObjectIdentifier(self), latch: NemoChonkFillLatch(),
+            reserved: reserved
         )
     }
 
     /// Reads a pending fill's ranges and updates the arena's counters.
+    ///
+    /// A fill belongs to exactly one arena and finishes exactly once: finishing
+    /// it against another arena used to unpin that arena's slots at the same
+    /// indices, and finishing it twice unpinned twice.
     public func finishPrefill(_ fill: PendingFill) throws {
+        guard fill.arenaIdentity == ObjectIdentifier(self) else {
+            throw NemoChonkArenaError.fillBelongsToAnotherArena
+        }
+        guard fill.latch.claim() else {
+            throw NemoChonkArenaError.fillAlreadyFinished
+        }
         let started = DispatchTime.now().uptimeNanoseconds
         let read: Int
         do {

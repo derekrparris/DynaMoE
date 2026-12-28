@@ -122,11 +122,13 @@ nonisolated public enum NemoChonkElement {
     }()
 
     /// Encodes a Float32 to its E4M3 code (round-to-nearest-even, saturating at
-    /// ±448). The inverse of `e4m3Table`.
+    /// ±448). The inverse of `e4m3Table`, with NaN encoded as the format's
+    /// canonical NaN code (0x7F), not as zero.
     public static func encodeE4M3(_ value: Float) -> UInt8 {
+        if value.isNaN { return 0x7F }
         let sign: UInt8 = value.sign == .minus ? 0x80 : 0
         let a = abs(value)
-        if a == 0 || a.isNaN { return sign }
+        if a == 0 { return sign }
         if a >= e4m3Max { return sign | 0x7E }
         if a < 0.015625 {
             let m = Int((a / 0.001953125).rounded(.toNearestOrEven))
@@ -161,7 +163,11 @@ nonisolated public enum NemoChonkElement {
         var e = Int(ceil(log))
         e = max(-127, min(127, e))
         let e8m0 = UInt8(e + 127)
-        return (e8m0, exp2f(Float(e)))
+        // Byte 0 is the table's own zero (an underflow with no exponent),
+        // so its scale is zero too: returning 2^-127 here disagreed with
+        // `e8m0ToFloat(0) == 0` and made a caller that compared the pair
+        // read one value for the byte and another for the scale.
+        return (e8m0, e8m0 == 0 ? 0 : exp2f(Float(e)))
     }
 
     /// The 256 e8m0 values, indexed by their byte: `2^(byte - 127)`, with
@@ -199,10 +205,12 @@ nonisolated public enum NemoChonkElement {
 
     // MARK: E2M1 (MXFP4 value format)
 
-    /// The 16 E2M1 values, indexed by nibble.
+    /// The 16 E2M1 values, indexed by nibble. The negative zero at index 8
+    /// is written as a Float literal: `-0` is an integer expression in
+    /// Swift, so the table used to hold +0.0 there.
     public static let e2m1Table: [Float] = [
         0, 0.5, 1, 1.5, 2, 3, 4, 6,
-        -0, -0.5, -1, -1.5, -2, -3, -4, -6,
+        -0.0, -0.5, -1, -1.5, -2, -3, -4, -6,
     ]
 
     /// Decodes one packed byte into its two E2M1 values: the LOW nibble is the
@@ -212,11 +220,14 @@ nonisolated public enum NemoChonkElement {
         (e2m1Table[Int(byte & 0x0F)], e2m1Table[Int(byte >> 4)])
     }
 
-    /// Dequantizes one packed MXFP4 row: `bytes` holds `logicalColumns / 2`
-    /// bytes, `scales` holds one e8m0 byte per 32 logical elements.
+    /// Dequantizes one packed MXFP4 row: `bytes` holds
+    /// `(logicalColumns + 1) / 2` bytes, `scales` holds one e8m0 byte per 32
+    /// logical elements. For an odd `logicalColumns` the low nibble of the
+    /// last byte is the last value; the high nibble is padding.
     public static func dequantizeMXFP4Row(
         bytes: UnsafePointer<UInt8>, scales: UnsafePointer<UInt8>, logicalColumns: Int
     ) -> [Float] {
+        guard logicalColumns > 0 else { return [] }
         var out = [Float](repeating: 0, count: logicalColumns)
         let blocks = (logicalColumns + 31) / 32
         for b in 0..<blocks {

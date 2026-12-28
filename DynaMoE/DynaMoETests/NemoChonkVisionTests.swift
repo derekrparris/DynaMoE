@@ -15,6 +15,7 @@
 //
 
 import XCTest
+import Metal
 @testable import DynaMoE
 
 final class NemoChonkVisionTests: XCTestCase {
@@ -288,5 +289,414 @@ final class NemoChonkVisionTests: XCTestCase {
         let atColumn = NemoChonkVisionTower.rope(row: 0, column: 1, freqs: freqs)
         XCTAssertEqual(atColumn.sin[0], 0.0, accuracy: 1e-6)
         XCTAssertNotEqual(atColumn.sin[32], 0.0)
+    }
+
+    // MARK: The batched tower primitives
+
+    /// `linearBatched` (the GEMM the tower now runs) is the same product as
+    /// the scalar `matvec` definition it replaced.
+    func testTheBatchedLinearMatchesTheScalarMatvec() throws {
+        let rows = 3, columns = 5, tokens = 4
+        let weight = (0..<(rows * columns)).map { Float($0) * 0.125 - 0.5 }
+        let inputs = (0..<tokens).map { token in
+            (0..<columns).map { column in Float(token) * 0.25 + Float(column) * 0.125 }
+        }
+        let batched = try NemoChonkVisionTower.linearBatched(
+            inputs, weight: weight, rows: rows, columns: columns
+        )
+        XCTAssertEqual(batched.count, tokens)
+        for token in 0..<tokens {
+            let scalar = NemoChonkMath.matvec(
+                weight, inputs[token], rows: rows, columns: columns
+            )
+            XCTAssertEqual(batched[token].count, rows)
+            for row in 0..<rows {
+                XCTAssertEqual(batched[token][row], scalar[row], accuracy: 1e-5)
+            }
+        }
+    }
+
+    /// The tiled GEMM attention is the same as the scalar definition over a
+    /// block of queries, including a head count above one.
+    func testTheBatchedAttentionMatchesTheScalarDefinition() throws {
+        let tokens = 7, heads = 2, headDim = 4
+        let hidden = heads * headDim
+        func rows(_ seed: Int) -> [[Float]] {
+            (0..<tokens).map { token in
+                (0..<hidden).map { column in
+                    Float(sin(Double(token * 31 + column * 17 + seed))) * 0.5
+                }
+            }
+        }
+        let q = rows(1), k = rows(2), v = rows(3)
+        let scale = 1 / sqrtf(Float(headDim))
+        let batched = try NemoChonkVisionTower.attentionBatched(
+            q: q, k: k, v: v, heads: heads, headDim: headDim, scale: scale
+        )
+        let scalar = NemoChonkVisionTower.attentionScalar(
+            q: q, k: k, v: v, heads: heads, headDim: headDim, scale: scale
+        )
+        for token in 0..<tokens {
+            for column in 0..<hidden {
+                XCTAssertEqual(
+                    batched[token][column], scalar[token][column], accuracy: 1e-5,
+                    "token \(token) column \(column)"
+                )
+            }
+        }
+    }
+
+    // MARK: The tower itself
+
+    /// The tower end to end on a tiny synthetic checkpoint: 128-wide hidden, one
+    /// head of 128, one layer, a 2x2 token grid (4x4 patches). The vision tower
+    /// had no unit test at all -- only the opt-in real-checkpoint gates ran it.
+    ///
+    /// Also pins the shape validation: a mis-shaped weight is refused by name
+    /// before any BLAS call, which is what replaces the out-of-bounds read a
+    /// malformed vision shard used to reach.
+    func testTheTinyTowerRunsAndRefusesAWrongShapedWeight() throws {
+        let (tower, source) = try tinyTower()
+        let grid = NemoChonkVisionGrid(tokenRows: 2, tokenColumns: 2)
+        let patches = [[Float]](
+            repeating: [Float](repeating: 0.1, count: 3 * 14 * 14),
+            count: grid.patchRows * grid.patchColumns
+        )
+        let rows = try tower.encode(patches: patches, grid: grid)
+        XCTAssertEqual(rows.count, 4, "2x2 token grid = 4 merged rows")
+        XCTAssertEqual(rows.first?.count, 128)
+        XCTAssertTrue(rows.allSatisfy { row in row.allSatisfy(\.isFinite) })
+        XCTAssertTrue(rows.contains { row in row.contains { $0 != 0 } }, "the tower must compute")
+
+        // A mis-shaped weight: the tower must refuse it rather than slice a
+        // wrong width out of its flat array.
+        source.shapes["vision_encoder.transformer.layers.0.attention.wq.weight"] = [128, 127]
+        XCTAssertThrowsError(try tower.encode(patches: patches, grid: grid)) { error in
+            guard case NemoChonkForwardError.shapeMismatch(let detail) = error else {
+                XCTFail("expected shapeMismatch, got \(error)")
+                return
+            }
+            XCTAssertTrue(detail.contains("attention.wq.weight"), detail)
+        }
+
+        // A crafted oversized grid is refused before the patch count multiply.
+        let huge = NemoChonkVisionGrid(tokenRows: 56, tokenColumns: 1)
+        XCTAssertThrowsError(try tower.encode(patches: patches, grid: huge)) { error in
+            XCTAssertEqual(
+                error as? NemoChonkVisionError,
+                .gridTooLarge(rows: 56, columns: 1)
+            )
+        }
+    }
+
+    /// The catalog validates the vision tower's shapes, dtypes and byte
+    /// lengths. `NemoChonkPreflight.visionTowerIsPresent` only checks names, so
+    /// a mis-shaped or wrong-dtype vision tensor used to pass `validate` and
+    /// reach `cblas_sgemv` out of bounds.
+    func testTheCatalogValidatesVisionShapesDTypesAndBytes() throws {
+        let json = """
+        {
+          "dim": 64, "n_layers": 2, "head_dim": 16, "hidden_dim": 128,
+          "n_heads": 2, "n_kv_heads": 1, "vocab_size": 128,
+          "max_position_embeddings": 256, "rope_theta": 10000.0, "norm_eps": 1e-5,
+          "nope": "nope", "ffn_type": "squared_relu",
+          "hybrid_layer_pattern": "M*",
+          "dsa": {"topk": 4, "n_heads": 2, "head_dim": 8},
+          "moe": {"num_experts": 4, "num_experts_per_tok": 2,
+                  "num_shared_experts": 1,
+                  "expert_hidden_dim": 32, "expert_latent_dim": 32},
+          "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 8,
+                  "v_head_dim": 4, "conv_kernel_size": 4, "num_householder": 2},
+          "residual": {"wide_residual": {"num_residuals": 3}},
+          "quantization": {},
+          "vision_encoder": {
+            "image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+            "intermediate_size": 6144, "num_hidden_layers": 30,
+            "num_attention_heads": 16, "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2, "hidden_size": 2048, "num_channels": 3,
+            "image_size": 1540, "max_image_size": 1540, "patch_size": 14,
+            "rope_theta": 10000.0, "add_pre_mm_projector_layer_norm": true,
+            "adapter_bias": false, "projector_gelu_tanh_approximate": true
+          }
+        }
+        """
+        let config = try NemoChonkConfig.decode(jsonData: Data(json.utf8))
+        let required = NemoChonkWeightCatalog.requiredVisionTensors(config: config)
+        XCTAssertEqual(required.count, 276)
+        func ref(
+            _ name: String, _ shape: [Int], dtype: String = "BF16",
+            byteLength: UInt64? = nil
+        ) -> NemoChonkTensorRef {
+            let elements = shape.reduce(1, *)
+            let width = dtype == "F32" ? 4 : 2
+            return NemoChonkTensorRef(
+                name: name, shardIndex: 0, byteOffset: 0,
+                byteLength: byteLength ?? UInt64(elements * width),
+                dtype: dtype, shape: shape
+            )
+        }
+        let good = NemoChonkWeightCatalog(mainFile: required.map { ref($0.name, $0.shape) })
+        XCTAssertEqual(good.visionProblems(config: config), [])
+
+        let wqName = "vision_encoder.transformer.layers.0.attention.wq.weight"
+        let index = try XCTUnwrap(required.firstIndex { $0.name == wqName })
+
+        var wrongShape = required.map { ref($0.name, $0.shape) }
+        wrongShape[index] = ref(wqName, [2048, 1024])
+        let shapeProblems = NemoChonkWeightCatalog(mainFile: wrongShape)
+            .visionProblems(config: config)
+        XCTAssertTrue(
+            shapeProblems.contains {
+                $0.contains("\(wqName) is [2048, 1024], expected [2048, 2048]")
+            },
+            "\(shapeProblems)"
+        )
+
+        var wrongType = required.map { ref($0.name, $0.shape) }
+        wrongType[index] = ref(wqName, [2048, 2048], dtype: "F32")
+        let typeProblems = NemoChonkWeightCatalog(mainFile: wrongType)
+            .visionProblems(config: config)
+        XCTAssertTrue(typeProblems.contains { $0.contains("expected BF16") }, "\(typeProblems)")
+
+        var missing = required.map { ref($0.name, $0.shape) }
+        missing.remove(at: index)
+        let missingProblems = NemoChonkWeightCatalog(mainFile: missing)
+            .visionProblems(config: config)
+        XCTAssertTrue(
+            missingProblems.contains { $0.contains("missing \(wqName)") }, "\(missingProblems)"
+        )
+
+        var short = required.map { ref($0.name, $0.shape) }
+        short[index] = ref(wqName, [2048, 2048], byteLength: 2)
+        let byteProblems = NemoChonkWeightCatalog(mainFile: short)
+            .visionProblems(config: config)
+        XCTAssertTrue(byteProblems.contains { $0.contains("declares 2") }, "\(byteProblems)")
+    }
+
+    /// A tiny but complete tower and its weight source.
+    private func tinyTower() throws -> (NemoChonkVisionTower, TinyVisionWeightSource) {
+        let hidden = 128, intermediate = 8, textWidth = 128
+        let config = NemoChonkVisionConfig(
+            imageTokenID: 10, imageBreakTokenID: 12, imageEndTokenID: 13,
+            intermediateSize: intermediate, numHiddenLayers: 1, numAttentionHeads: 1,
+            mmProjectorID: "patch_merge", spatialMergeSize: 2, hiddenSize: hidden,
+            numChannels: 3, imageSize: 1540, maxImageSize: 1540, patchSize: 14,
+            ropeTheta: 10000, addPreMMProjectorLayerNorm: true, adapterBias: false,
+            projectorGeluTanhApproximate: true
+        )
+        let source = TinyVisionWeightSource()
+        func fill(_ name: String, _ shape: [Int], scale: Float = 0.05, offset: Int = 0) {
+            let count = shape.reduce(1, *)
+            source.shapes[name] = shape
+            source.values[name] = (0..<count).map { index in
+                Float(sin(Double(index + offset) * 0.37)) * scale
+            }
+        }
+        fill("vision_encoder.patch_conv.weight", [hidden, 3, 14, 14], scale: 0.01)
+        fill("vision_encoder.ln_pre.weight", [hidden], scale: 0.1, offset: 1)
+        let prefix = "vision_encoder.transformer.layers.0"
+        fill("\(prefix).attention_norm.weight", [hidden], scale: 0.1, offset: 2)
+        fill("\(prefix).ffn_norm.weight", [hidden], scale: 0.1, offset: 3)
+        for (name, shape) in [
+            ("attention.wq.weight", [hidden, hidden]),
+            ("attention.wk.weight", [hidden, hidden]),
+            ("attention.wv.weight", [hidden, hidden]),
+            ("attention.wo.weight", [hidden, hidden]),
+            ("feed_forward.w1.weight", [intermediate, hidden]),
+            ("feed_forward.w3.weight", [intermediate, hidden]),
+            ("feed_forward.w2.weight", [hidden, intermediate]),
+        ] {
+            fill("\(prefix).\(name)", shape, scale: 0.02, offset: 4)
+        }
+        fill("pre_mm_projector_norm.weight", [hidden], scale: 0.1, offset: 5)
+        fill("patch_merger.merging_layer.weight", [hidden, hidden * 4], scale: 0.01, offset: 6)
+        fill("vision_language_adapter.w_in.weight", [textWidth, hidden], scale: 0.02, offset: 7)
+        fill("vision_language_adapter.w_out.weight", [textWidth, textWidth], scale: 0.02, offset: 8)
+        let tower = NemoChonkVisionTower(config: config, weights: source, textNormEps: 1e-5)
+        return (tower, source)
+    }
+
+    // MARK: The published tower's cost
+
+    /// The cost model prices the grid rule's output and its range, and a
+    /// malformed image has no estimate.
+    func testTheVisionCostModelPricesTheGridAndBounds() throws {
+        let estimate = try XCTUnwrap(NemoChonkVisionPricing.estimate(width: 56, height: 56))
+        XCTAssertEqual(estimate.columns, 2)
+        XCTAssertEqual(estimate.rows, 2)
+        XCTAssertEqual(estimate.patchTokens, 16)
+        XCTAssertEqual(estimate.spanPositions, 6)
+        let bounds = NemoChonkVisionPricing.bounds()
+        XCTAssertEqual(bounds.minPatchTokens, 4)
+        XCTAssertEqual(bounds.maxPatchTokens, 110 * 110)
+        XCTAssertEqual(bounds.minSpanPositions, 2)
+        XCTAssertEqual(bounds.maxSpanPositions, 55 * 56)
+        XCTAssertLessThan(bounds.minSeconds, estimate.seconds)
+        XCTAssertLessThan(estimate.seconds, bounds.maxSeconds)
+        XCTAssertNil(NemoChonkVisionPricing.estimate(width: 0, height: 10))
+        let medium = try XCTUnwrap(NemoChonkVisionPricing.estimate(width: 512, height: 512))
+        XCTAssertGreaterThan(medium.seconds, estimate.seconds)
+    }
+
+    /// `ModelConfig.visionCostEstimate` / `visionCostBounds` answer for a
+    /// Mistral 5 Nano snapshot too, not only for DeepSeek V4.1's `config.json`.
+    /// The vision tower's tensor names in the index are what `supportsVision`
+    /// checks, so a temp snapshot with `params.json` plus the index is enough
+    /// (no weights are read).
+    func testTheModelConfigVisionCostAnswersForNemoChonk() throws {
+        let snapshot = try publishedSnapshot()
+        let params = try Data(contentsOf: snapshot.appendingPathComponent("params.json"))
+        let config = try NemoChonkConfig.decode(jsonData: params)
+        let required = NemoChonkWeightCatalog.requiredVisionTensors(config: config)
+        XCTAssertEqual(required.count, 276)
+
+        func makeSnapshot(withVision: Bool) throws -> URL {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("NemoChonkVisionCost-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true
+            )
+            addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+            try params.write(to: directory.appendingPathComponent("params.json"))
+            var weightMap: [String: String] = [:]
+            if withVision {
+                for entry in required { weightMap[entry.name] = "model.safetensors" }
+            }
+            try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
+                .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+            return directory
+        }
+
+        let withTower = try makeSnapshot(withVision: true)
+        XCTAssertTrue(ModelConfig.supportsVision(modelPath: withTower.path))
+        let estimate = try XCTUnwrap(
+            ModelConfig.visionCostEstimate(modelPath: withTower.path, width: 56, height: 56)
+        )
+        XCTAssertEqual(estimate.patchTokens, 16)
+        let bounds = try XCTUnwrap(ModelConfig.visionCostBounds(modelPath: withTower.path))
+        XCTAssertEqual(bounds.maxPatchTokens, 110 * 110)
+
+        let withoutTower = try makeSnapshot(withVision: false)
+        XCTAssertFalse(ModelConfig.supportsVision(modelPath: withoutTower.path))
+        XCTAssertNil(
+            ModelConfig.visionCostEstimate(modelPath: withoutTower.path, width: 56, height: 56)
+        )
+        XCTAssertNil(ModelConfig.visionCostBounds(modelPath: withoutTower.path))
+    }
+
+    /// OPT-IN: times the host vision tower on the published weights at a few
+    /// grid sizes, so the composer's estimate has a measured cost model.
+    /// Touch `/tmp/dynamoe_nemochonk_vision_measure` to run it.
+    func testWhatTheVisionTowerCostsOnThePublishedCheckpoint() throws {
+        guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_vision_measure") else {
+            throw XCTSkip("opt-in: touch /tmp/dynamoe_nemochonk_vision_measure")
+        }
+        let directory = try publishedSnapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        defer { withExtendedLifetime(engine) {} }
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let vision = try XCTUnwrap(config.vision)
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let source = NemoChonkSnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: buffers
+        )
+        let tower = NemoChonkVisionTower(
+            config: vision, weights: source, textNormEps: config.normEps
+        )
+        for (width, height) in [(28, 28), (56, 56), (112, 112), (512, 512), (1024, 768)] {
+            let grid = try NemoChonkVisionPixels.grid(width: width, height: height)
+            let patchCount = grid.patchRows * grid.patchColumns
+            let patches = [[Float]](
+                repeating: [Float](repeating: 0.1, count: 3 * 14 * 14),
+                count: patchCount
+            )
+            let started = CFAbsoluteTimeGetCurrent()
+            let rows = try tower.encode(patches: patches, grid: grid)
+            let seconds = CFAbsoluteTimeGetCurrent() - started
+            print(
+                String(
+                    format: "🔎 [nemochonk vision] %dx%d: %d patches, %d rows, %.3f s",
+                    width, height, patchCount, rows.count, seconds
+                )
+            )
+            XCTAssertEqual(rows.count, grid.tokenRows * grid.tokenColumns)
+            XCTAssertEqual(rows.first?.count, config.dim)
+        }
+    }
+
+    private func publishedSnapshot() throws -> URL {
+        let hub = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                ".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
+            )
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: hub, includingPropertiesForKeys: nil
+        ) else {
+            throw XCTSkip("the NemoChonk hub directory is missing")
+        }
+        guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+            }) else {
+            throw XCTSkip("the NemoChonk snapshot is not downloaded")
+        }
+        return snapshot
+    }
+}
+
+/// A minimal in-memory weight source for the tiny vision tower test.
+private nonisolated final class TinyVisionWeightSource: NemoChonkWeightSource {
+    var values: [String: [Float]] = [:]
+    var shapes: [String: [Int]] = [:]
+
+    func vector(_ name: String) throws -> [Float] {
+        guard let value = values[name] else {
+            throw NemoChonkForwardError.missingWeight(name)
+        }
+        return value
+    }
+
+    func matrix(_ name: String) throws -> [Float] {
+        guard let value = values[name] else {
+            throw NemoChonkForwardError.missingWeight(name)
+        }
+        return value
+    }
+
+    func shape(_ name: String) throws -> [Int] {
+        guard let shape = shapes[name] else {
+            throw NemoChonkForwardError.missingWeight(name)
+        }
+        return shape
+    }
+
+    func expertMatrix(_ name: String) throws -> [Float] {
+        throw NemoChonkForwardError.missingWeight(name)
+    }
+
+    func logits(_ hidden: [Float]) throws -> [Float] {
+        hidden
+    }
+
+    func embeddingRow(_ token: Int) throws -> [Float] {
+        throw NemoChonkForwardError.missingWeight("embedding")
     }
 }

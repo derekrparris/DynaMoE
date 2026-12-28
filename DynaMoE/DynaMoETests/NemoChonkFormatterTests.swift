@@ -632,4 +632,62 @@ final class NemoChonkFormatterTests: XCTestCase {
             rendered
         )
     }
+
+    // MARK: - The review at 569ba23
+
+    /// The subagent renderer forwards the operator's NemoChonk effort override
+    /// (subagent turns used to have no `nemoChonkEffortLevel` at all).
+    @MainActor
+    func testTheSubagentRendererForwardsTheNemoChonkEffortLevel() throws {
+        let model = try config("mistral_large5")
+        let prompt = LocalAgentBackend.renderPrompt(
+            systemPrompt: "",
+            messages: [.user("Hi")],
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkEffortLevel: .max
+        )
+        XCTAssertTrue(
+            prompt.contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS]"),
+            prompt
+        )
+    }
+
+    /// A subagent's NemoChonk assistant turn is already rendered in the family's
+    /// own shape, so it is marked verbatim and the formatter must not split and
+    /// re-render it a second time -- that second pass could reorder a `[THINK]`
+    /// written as prose inside the answer and appended a second turn closer.
+    @MainActor
+    func testTheSubagentAssistantTurnIsNotRenderedTwiceOrReordered() throws {
+        let model = try config("mistral_large5")
+        let messages: [AgentBackendMessage] = [
+            .user("Question"),
+            .assistant(
+                text: "The token [THINK] opens reasoning.",
+                thinking: "plan", calls: [], rawText: nil
+            ),
+            .user("Next"),
+        ]
+        let turns = LocalAgentBackend.conversationTurns(from: messages, isNemoChonk: true)
+        XCTAssertEqual(turns.count, 3)
+        XCTAssertTrue(
+            turns[1].verbatimAssistantRendering,
+            "the already-rendered family turn must not be split again"
+        )
+        let prompt = ChatPromptFormatter.formatConversation(
+            turns: turns, cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertEqual(
+            prompt.components(separatedBy: "</s>").count - 1, 1,
+            "exactly one turn closer: \(prompt)"
+        )
+        XCTAssertTrue(prompt.contains("[THINK]plan[/THINK]"), prompt)
+        XCTAssertTrue(
+            prompt.contains("The token [\u{FEFF}THINK] opens reasoning."),
+            "a [THINK] written as prose stays in the answer: \(prompt)"
+        )
+        XCTAssertTrue(prompt.contains("[INST]Next[/INST]"), prompt)
+    }
 }

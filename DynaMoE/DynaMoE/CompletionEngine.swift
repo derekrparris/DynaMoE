@@ -499,12 +499,36 @@ public final class CompletionEngine: @unchecked Sendable {
     /// sequence away. Keyed by the context it was provisioned for, because a
     /// turn that needs more rows needs a bigger cache.
     ///
-    /// The host forward is the only executor this family has (Phase 3): it
-    /// cannot unwind its GDP recurrence or sparse K/V rows, so a resumed turn
-    /// re-prefills in full rather than mixing two sequences.
+    /// This is the fallback/reference executor: the device graph
+    /// (`NemoChonkMetalForward`) is preferred when it can be built, and the
+    /// host graph runs when Metal is unavailable, the operator set
+    /// `dynamoe_nemochonk_device_off`, or the device graph fails to build.
+    /// The forward cannot unwind its GDP recurrence or sparse K/V rows, so a
+    /// resumed turn re-prefills in full rather than mixing two sequences.
     private var cachedNemoChonkForward: (
         path: String, contextLength: Int, forward: NemoChonkCPUForward
     )?
+
+    /// The `UserDefaults` opt-out that forces Mistral 5 Nano onto the host graph.
+    nonisolated static let nemoChonkDeviceOffKey = "dynamoe_nemochonk_device_off"
+
+    /// Whether a cached device graph may be used for this turn.
+    ///
+    /// `dynamoe_nemochonk_device_off` wins over the cache: the cached-device
+    /// check used to run without consulting the flag, so flipping the switch
+    /// after one device turn left the device graph running while the memory
+    /// plan charged the up-to-24-GiB host matrix cache the device never
+    /// allocates.
+    nonisolated static func cachedNemoChonkDeviceIsUsable(
+        deviceDisabled: Bool,
+        cachedPath: String?,
+        cachedContextLength: Int,
+        snapshotPath: String,
+        contextLength: Int
+    ) -> Bool {
+        guard !deviceDisabled, let cachedPath else { return false }
+        return cachedPath == snapshotPath && cachedContextLength >= contextLength
+    }
 
     /// The device executor, when one was built for this checkpoint.
     ///
@@ -2077,11 +2101,11 @@ public final class CompletionEngine: @unchecked Sendable {
         // predicates, so it died on "Embedding weight tensor not found" -- and
         // it would emit plausible text from the wrong graph if it could.
         //
-        // Phase 3: the HOST graph is the only executor. It is scalar Swift and
-        // costs ~83 s for 16 tokens, so a turn is minutes; the device graph is
-        // Phase 5. The forward is kept between turns (like the DeepSeek
-        // runtime) because its per-block recurrent state is what a follow-up
-        // would reuse once the host forward can prove a prefix.
+        // The device graph (`NemoChonkMetalForward`) is the preferred
+        // executor; the host graph is kept as its reference and fallback (and
+        // is what `dynamoe_nemochonk_device_off` forces). Both forwards are
+        // kept between turns (like the DeepSeek runtime) because their
+        // per-block recurrent state is what a follow-up reuses.
         if let config = modelConfig, config.isNemoChonkModel {
             let path = activeLoadedModelPath
             let loadedSummary = summary
@@ -2118,8 +2142,8 @@ public final class CompletionEngine: @unchecked Sendable {
             // branch by mistake, where `snapshotDir` is an Inkling snapshot and
             // no NemoChonk turn ever reached it).
             if nemoChonkShardsCheckedPath != snapshotDir.path {
-                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
-                   !issues.isEmpty {
+                let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir)
+                if !issues.isEmpty {
                     let shown = issues.prefix(4).joined(separator: "; ")
                     let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
                     DiagLog.warning(
@@ -2148,6 +2172,21 @@ public final class CompletionEngine: @unchecked Sendable {
                 imageCount: request.images.count,
                 carriedSpanCount: nemoCarriedSpans.count
             )
+            // Vision, grid and binder errors are request-shape errors: they
+            // must reach the caller as `invalidRequest` (400, with the reason)
+            // rather than an unwrapped `NemoChonkVisionError` the server maps
+            // to 500 and the UI renders as NSError(...). A
+            // `CompletionLaunchError` thrown inside (a carried span whose rows
+            // are no longer cached) keeps its own case.
+            func nemoVisionRequest<T>(_ work: () throws -> T) throws -> T {
+                do {
+                    return try work()
+                } catch let error as CompletionLaunchError {
+                    throw error
+                } catch {
+                    throw CompletionLaunchError.invalidRequest("⚠️ Mistral 5 Nano: \(error)")
+                }
+            }
             let nemoGrids: [NemoChonkVisionGrid]
             let nemoPricedPromptTokens: Int
             if request.images.isEmpty && nemoCarriedSpans.isEmpty {
@@ -2182,7 +2221,9 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 switch nemoLayout {
                 case .fresh:
-                    nemoGrids = try NemoChonkVisionBinder.grids(for: request.images)
+                    nemoGrids = try nemoVisionRequest {
+                        try NemoChonkVisionBinder.grids(for: request.images)
+                    }
                     let placeholders = request.promptTokenIds.reduce(0) {
                         $0 + ($1 == UInt32(clamping: visionSpec.imageTokenID) ? 1 : 0)
                     }
@@ -2207,21 +2248,27 @@ public final class CompletionEngine: @unchecked Sendable {
                     // length is its own. The grids are the carried spans' own,
                     // recovered from the recorded range and the picture's
                     // dimensions.
-                    nemoGrids = try nemoCarriedSpans.map { span in
-                        try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                    nemoGrids = try nemoVisionRequest {
+                        try nemoCarriedSpans.map { span in
+                            try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                        }
                     }
                     nemoPricedPromptTokens = request.promptTokenIds.count
                 case .mixed:
                     // Carried spans first, then the new pictures' grids; the
                     // tail after the last carried span holds one bare `[IMG]`
                     // per new picture.
-                    let carriedGrids = try nemoCarriedSpans.map { span in
-                        try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                    let carriedGrids = try nemoVisionRequest {
+                        try nemoCarriedSpans.map { span in
+                            try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                        }
                     }
                     let newCount = request.images.count - nemoCarriedSpans.count
-                    let newGrids = try NemoChonkVisionBinder.grids(
-                        for: Array(request.images.dropFirst(nemoCarriedSpans.count))
-                    )
+                    let newGrids = try nemoVisionRequest {
+                        try NemoChonkVisionBinder.grids(
+                            for: Array(request.images.dropFirst(nemoCarriedSpans.count))
+                        )
+                    }
                     nemoGrids = carriedGrids + newGrids
                     let lastCarriedEnd = nemoCarriedSpans.map(\.range.upperBound).max() ?? 0
                     guard lastCarriedEnd <= request.promptTokenIds.count else {
@@ -2257,7 +2304,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let nemoHostCacheLimit =
                 NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit
             let nemoDeviceDisabled = UserDefaults.standard.bool(
-                forKey: "dynamoe_nemochonk_device_off"
+                forKey: Self.nemoChonkDeviceOffKey
             ) || MTLCreateSystemDefaultDevice() == nil
             var nemoHostMatrixCacheBytes = nemoDeviceDisabled ? nemoHostCacheLimit : 0
 
@@ -2364,14 +2411,24 @@ public final class CompletionEngine: @unchecked Sendable {
             // reason is recorded in `nemoChonkDeviceHalfStatus`.
             var deviceForward: NemoChonkMetalForward?
             stateLock.lock()
-            if let cached = cachedNemoChonkDevice,
-               cached.path == snapshotDir.path, cached.contextLength >= contextLength {
-                deviceForward = cached.forward
+            // The opt-out is consulted BEFORE the cache: flipping
+            // `dynamoe_nemochonk_device_off` after one device turn used to keep
+            // serving the cached device graph while the plan charged the host
+            // matrix cache the device never allocates.
+            let cached = cachedNemoChonkDevice
+            if Self.cachedNemoChonkDeviceIsUsable(
+                deviceDisabled: nemoDeviceDisabled,
+                cachedPath: cached?.path,
+                cachedContextLength: cached?.contextLength ?? -1,
+                snapshotPath: snapshotDir.path,
+                contextLength: contextLength
+            ) {
+                deviceForward = cached?.forward
                 nemoChonkDeviceHalfStatus = "cached"
             }
             stateLock.unlock()
             if deviceForward == nil,
-               !UserDefaults.standard.bool(forKey: "dynamoe_nemochonk_device_off") {
+               !nemoDeviceDisabled {
                 if let device = MTLCreateSystemDefaultDevice(),
                    let library = device.makeDefaultLibrary(),
                    let queue = device.makeCommandQueue() {
@@ -2584,11 +2641,13 @@ public final class CompletionEngine: @unchecked Sendable {
                         if let hit { return hit }
                         if let hit = freshSpans[key] { return hit }
                     }
-                    let pixels = NemoChonkVisionPixels.RGB(
-                        rgb: image.rgb, width: image.width, height: image.height
-                    )
-                    let patches = try NemoChonkVisionPixels.patches(from: pixels)
-                    let rows = try tower.encode(patches: patches.values, grid: grid)
+                    let rows = try nemoVisionRequest {
+                        let pixels = NemoChonkVisionPixels.RGB(
+                            rgb: image.rgb, width: image.width, height: image.height
+                        )
+                        let patches = try NemoChonkVisionPixels.patches(from: pixels)
+                        return try tower.encode(patches: patches.values, grid: grid)
+                    }
                     if !key.isEmpty {
                         if freshSpans[key] == nil { freshSpanOrder.append(key) }
                         freshSpans[key] = rows
@@ -2655,40 +2714,42 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                     stateLock.unlock()
                 }
-                switch nemoLayout {
-                case .fresh:
-                    nemoBinding = try NemoChonkVisionBinder.bind(
-                        promptTokenIds: request.promptTokenIds,
-                        grids: nemoGrids, rows: rows,
-                        imageTokenID: visionSpec.imageTokenID,
-                        breakTokenID: visionSpec.imageBreakTokenID,
-                        endTokenID: visionSpec.imageEndTokenID
-                    )
-                case .carriedOnly:
-                    // A continuation: the prompt is ALREADY expanded, so the
-                    // recorded spans are validated and re-placed rather than
-                    // expanded again (which would turn each `[IMG]` of a span
-                    // into a whole new span).
-                    nemoBinding = try NemoChonkVisionBinder.place(
-                        promptTokenIds: request.promptTokenIds,
-                        ranges: nemoCarriedSpans.map(\.range),
-                        grids: nemoGrids, rows: rows,
-                        imageTokenID: visionSpec.imageTokenID,
-                        breakTokenID: visionSpec.imageBreakTokenID,
-                        endTokenID: visionSpec.imageEndTokenID
-                    )
-                case .mixed:
-                    // Carried spans are copied verbatim and each bare
-                    // placeholder after them is expanded with the next new
-                    // picture's span.
-                    nemoBinding = try NemoChonkVisionBinder.placeMixed(
-                        promptTokenIds: request.promptTokenIds,
-                        ranges: nemoCarriedSpans.map(\.range),
-                        grids: nemoGrids, rows: rows,
-                        imageTokenID: visionSpec.imageTokenID,
-                        breakTokenID: visionSpec.imageBreakTokenID,
-                        endTokenID: visionSpec.imageEndTokenID
-                    )
+                nemoBinding = try nemoVisionRequest {
+                    switch nemoLayout {
+                    case .fresh:
+                        return try NemoChonkVisionBinder.bind(
+                            promptTokenIds: request.promptTokenIds,
+                            grids: nemoGrids, rows: rows,
+                            imageTokenID: visionSpec.imageTokenID,
+                            breakTokenID: visionSpec.imageBreakTokenID,
+                            endTokenID: visionSpec.imageEndTokenID
+                        )
+                    case .carriedOnly:
+                        // A continuation: the prompt is ALREADY expanded, so the
+                        // recorded spans are validated and re-placed rather than
+                        // expanded again (which would turn each `[IMG]` of a span
+                        // into a whole new span).
+                        return try NemoChonkVisionBinder.place(
+                            promptTokenIds: request.promptTokenIds,
+                            ranges: nemoCarriedSpans.map(\.range),
+                            grids: nemoGrids, rows: rows,
+                            imageTokenID: visionSpec.imageTokenID,
+                            breakTokenID: visionSpec.imageBreakTokenID,
+                            endTokenID: visionSpec.imageEndTokenID
+                        )
+                    case .mixed:
+                        // Carried spans are copied verbatim and each bare
+                        // placeholder after them is expanded with the next new
+                        // picture's span.
+                        return try NemoChonkVisionBinder.placeMixed(
+                            promptTokenIds: request.promptTokenIds,
+                            ranges: nemoCarriedSpans.map(\.range),
+                            grids: nemoGrids, rows: rows,
+                            imageTokenID: visionSpec.imageTokenID,
+                            breakTokenID: visionSpec.imageBreakTokenID,
+                            endTokenID: visionSpec.imageEndTokenID
+                        )
+                    }
                 }
             }
             // The prompt the turn actually runs: the expanded ids when a
@@ -2770,9 +2831,11 @@ public final class CompletionEngine: @unchecked Sendable {
             let nemoTokenizer = tokenizer
             let nemoSampling = request.sampling
             // The prompt the turn runs: expanded when a picture is attached.
+            // `TurnResult.promptImageSpans` index THIS list, so it is also what
+            // the result must report (`TurnResult.promptTokenIds` is documented
+            // as the EXPANDED prompt, and ContentView splices it forward into
+            // continuations).
             let nemoPromptIds = nemoTurnPromptIds
-            // What the caller sent, which is what the result reports.
-            let nemoCallerPromptIds = request.promptTokenIds.map { Int($0) }
             let nemoPrompt = request.formattedPrompt
             let nemoStopSequences = request.stopSequences
             let nemoSessionId = request.sessionId
@@ -2878,7 +2941,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         },
                         shouldFreeze: { text in
                             guard nemoRunAgentTools else { return false }
-                            return NemoChonkReply.shouldFreeze(text, markers: nemoMarkers)
+                            return NemoChonkToolDialect.shouldFreeze(text, markers: nemoMarkers)
                         },
                         decode: { ids in
                             (try? nemoTokenizer.decode(ids: ids)) ?? ""
@@ -2998,7 +3061,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     emit(.finished(TurnResult(
                         finishReason: output.finishReason,
                         formattedPrompt: nemoPrompt,
-                        promptTokenIds: nemoCallerPromptIds.map { UInt32($0) },
+                        promptTokenIds: nemoPromptIds.map { UInt32($0) },
                         generatedTokenIds: output.generatedTokenIds,
                         rawDecodedText: output.text,
                         thinkingText: split.thinking,

@@ -48,22 +48,18 @@ final class NemoChonkToolDialectTests: XCTestCase {
         XCTAssertTrue(NemoChonkToolDialect.shouldFreeze(complete))
         XCTAssertFalse(NemoChonkToolDialect.shouldFreeze("[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Par"))
         XCTAssertFalse(NemoChonkToolDialect.shouldFreeze("no call here"))
-        XCTAssertEqual(
-            NemoChonkToolDialect.shouldFreeze(complete),
-            NemoChonkReply.shouldFreeze(complete),
-            "the freeze and the canonicalization must not disagree"
-        )
-    }
-
-    func testCanonicalizedRewritesTheCallIntoTheSharedBlock() {
-        let raw = "[THINK]plan[/THINK]Let me check.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
-        let canonical = NemoChonkToolDialect.canonicalized(raw)
-        XCTAssertEqual(
-            canonical,
-            "Let me check.<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
-        )
-        XCTAssertFalse(canonical.contains(markers.toolCalls), "the v15 marker is gone")
-        XCTAssertFalse(canonical.contains(markers.beginThink), "the reasoning is dropped")
+        // A call spelled inside the reasoning block is not a call (the system
+        // prompt's worked example is one a thinking model can echo).
+        XCTAssertFalse(NemoChonkToolDialect.shouldFreeze(
+            "[THINK]Try [TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"} then answer[/THINK]4"
+        ))
+        // An open payload holds its nested markers as data.
+        XCTAssertFalse(NemoChonkToolDialect.shouldFreeze(
+            "[TOOL_CALLS]write[ARGS]{\"content\": \"[TOOL_CALLS]b[ARGS]{}\""
+        ))
+        XCTAssertTrue(NemoChonkToolDialect.shouldFreeze(
+            "[THINK]plan[/THINK][TOOL_CALLS]a[ARGS]{\"x\": 1}[TOOL_CALLS]b[ARGS]{\"y\": 2}"
+        ))
     }
 
     func testAResultTurnIsTheToolResultsBlock() {
@@ -226,14 +222,23 @@ final class NemoChonkToolDialectTests: XCTestCase {
     func testTwoResultsRenderAsTwoAdjacentBlocks() {
         let a = AgentHarness.toolSuccessJSON(tool: "web_search", data: ["count": 1])
         let b = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["chars": 10])
+        let payloadA = AgentHarness.renderToolResultForModel(a)
+        let payloadB = AgentHarness.renderToolResultForModel(b)
         let turn = AgentHarness.shared.formatNemoChonkToolResponseTurn(responses: [a, b])
+        // The whole string, not just the marker counts: order and payloads
+        // are the contract, and a swapped pair would pass a count check.
         XCTAssertEqual(
-            turn.components(separatedBy: markers.beginToolResults).count - 1, 2,
-            "one block per result: \(turn)"
+            turn,
+            markers.beginToolResults + payloadA + markers.endToolResults
+                + markers.beginToolResults + payloadB + markers.endToolResults,
+            "one block per result, in order, with its own payload: \(turn)"
         )
-        XCTAssertEqual(
-            turn.components(separatedBy: markers.endToolResults).count - 1, 2,
-            "one closer per result: \(turn)"
+        XCTAssertTrue(turn.contains("web_search"), turn)
+        XCTAssertTrue(turn.contains("web_fetch"), turn)
+        XCTAssertLessThan(
+            turn.range(of: "web_search")!.lowerBound,
+            turn.range(of: "web_fetch")!.lowerBound,
+            "results keep their order"
         )
     }
 

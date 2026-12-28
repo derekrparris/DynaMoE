@@ -104,7 +104,7 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
         XCTAssertEqual(actual.count, expected.count, "actual and expected differ in length")
         for i in 0..<min(actual.count, expected.count) {
 
-            worst = max(worst, abs(actual[i] - expected[i]))
+            worst = nemoWorstMagnitude(worst, abs(actual[i] - expected[i]))
         }
         return worst
     }

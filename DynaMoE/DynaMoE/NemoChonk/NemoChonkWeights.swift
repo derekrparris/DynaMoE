@@ -117,20 +117,28 @@ nonisolated public struct NemoChonkTensorRef: Sendable, Equatable {
         }
     }
 
-    /// Number of elements the shape describes, or 0 when the product overflows
-    /// or the shape is not a positive one.
+    /// Number of elements the shape describes, or nil when the shape has a
+    /// negative dimension or its product does not fit an `Int`.
     ///
     /// Checked rather than a plain multiply: the shape comes from a downloaded
-    /// shard header, and `Int` overflow traps the process.
-    public var elementCount: Int {
+    /// shard header, and `Int` overflow traps the process. Validation uses
+    /// this to refuse an overflowed shape; `elementCount` below is the
+    /// convenience form that reads an overflow as 0.
+    public var elementCountChecked: Int? {
         var total = 1
         for factor in shape {
-            guard factor >= 0 else { return 0 }
+            guard factor >= 0 else { return nil }
             let (next, overflow) = total.multipliedReportingOverflow(by: factor)
-            guard !overflow else { return 0 }
+            guard !overflow else { return nil }
             total = next
         }
         return total
+    }
+
+    /// Number of elements the shape describes, or 0 when the product overflows
+    /// or the shape is not a positive one.
+    public var elementCount: Int {
+        elementCountChecked ?? 0
     }
 }
 
@@ -298,6 +306,99 @@ nonisolated extension NemoChonkWeightCatalog {
         return "BF16"
     }
 
+    /// The vision tower's required tensors and the shapes
+    /// `NemoChonkVisionTower.encode` reads. Empty when the config publishes no
+    /// `vision_encoder`.
+    ///
+    /// The vision sidecar used to be skipped by `validate` ("validated by its
+    /// own preflight"), while `NemoChonkPreflight.visionTowerIsPresent` only
+    /// checked that the NAMES were in the index: a mis-shaped or wrong-dtype
+    /// vision tensor passed both and then reached `cblas_sgemv` out of bounds.
+    public static func requiredVisionTensors(
+        config: NemoChonkConfig
+    ) -> [(name: String, shape: [Int])] {
+        guard let vision = config.vision else { return [] }
+        let hidden = vision.hiddenSize
+        let intermediate = vision.intermediateSize
+        let text = config.dim
+        var required: [(name: String, shape: [Int])] = [
+            ("vision_encoder.patch_conv.weight",
+             [hidden, vision.numChannels, vision.patchSize, vision.patchSize]),
+            ("vision_encoder.ln_pre.weight", [hidden]),
+            ("pre_mm_projector_norm.weight", [hidden]),
+            ("patch_merger.merging_layer.weight",
+             [hidden, NemoChonkConfig.saturatingProduct([hidden, 4])]),
+            ("vision_language_adapter.w_in.weight", [text, hidden]),
+            ("vision_language_adapter.w_out.weight", [text, text]),
+        ]
+        for layer in 0..<vision.numHiddenLayers {
+            let prefix = "vision_encoder.transformer.layers.\(layer)"
+            required.append(("\(prefix).attention_norm.weight", [hidden]))
+            required.append(("\(prefix).ffn_norm.weight", [hidden]))
+            for projection in ["wq", "wk", "wv", "wo"] {
+                required.append(("\(prefix).attention.\(projection).weight", [hidden, hidden]))
+            }
+            required.append(("\(prefix).feed_forward.w1.weight", [intermediate, hidden]))
+            required.append(("\(prefix).feed_forward.w3.weight", [intermediate, hidden]))
+            required.append(("\(prefix).feed_forward.w2.weight", [hidden, intermediate]))
+        }
+        return required
+    }
+
+    /// Every problem the vision tensors have against `config`: a required one
+    /// that is missing, one whose shape disagrees with the tower's, one whose
+    /// dtype is not BF16, or whose declared bytes do not cover its shape.
+    public func visionProblems(config: NemoChonkConfig) -> [String] {
+        var problems: [String] = []
+        for (name, shape) in Self.requiredVisionTensors(config: config) {
+            problems.append(contentsOf: Self.problems(for: name, expectedShape: shape,
+                                                      expectedDType: "BF16", in: tensors))
+        }
+        return problems
+    }
+
+    /// The checks one required tensor gets, shared by the text catalog and the
+    /// vision sidecar.
+    static func problems(
+        for name: String, expectedShape: [Int], expectedDType: String?,
+        in tensors: [String: NemoChonkTensorRef]
+    ) -> [String] {
+        var problems: [String] = []
+        guard let ref = tensors[name] else {
+            return ["missing \(name)"]
+        }
+        if ref.shape != expectedShape {
+            problems.append("\(name) is \(ref.shape), expected \(expectedShape)")
+        }
+        if !ref.isSupportedDType {
+            problems.append("unsupported dtype \(name) (\(ref.dtype))")
+        } else if let elements = ref.elementCountChecked, ref.elementWidth > 0 {
+            let (bytes, overflow) = elements.multipliedReportingOverflow(by: ref.elementWidth)
+            if overflow || bytes < 0 {
+                problems.append("\(name) shape \(ref.shape) does not fit in memory")
+            } else if UInt64(bytes) > ref.byteLength {
+                // The shape says how many bytes the tensor IS; the header says
+                // how many the shard reserves for it. A shard that reserves
+                // fewer is a truncated or misdeclared tensor, and the
+                // device/arena paths read the declared bytes as packed MXFP4
+                // regardless -- a plausible number, not an error.
+                problems.append(
+                    "\(name) shape \(ref.shape) needs \(bytes) bytes but the shard "
+                        + "declares \(ref.byteLength)"
+                )
+            }
+        } else {
+            problems.append("\(name) shape \(ref.shape) does not fit in memory")
+        }
+        if let expectedDType, ref.dtype.uppercased() != expectedDType {
+            problems.append(
+                "\(name) is \(ref.dtype), expected \(expectedDType): the kernels read this "
+                    + "role's bytes as \(expectedDType)"
+            )
+        }
+        return problems
+    }
+
     /// Every problem this catalog has against `config`: a required tensor that
     /// is missing, a required tensor whose shape disagrees, or a tensor in the
     /// checkpoint that the catalog does not know.
@@ -311,43 +412,20 @@ nonisolated extension NemoChonkWeightCatalog {
         var known = Set<String>()
         for (name, shape) in required {
             known.insert(name)
-            guard let ref = tensors[name] else {
-                problems.append("missing \(name)")
-                continue
-            }
-            if ref.shape != shape {
-                problems.append("\(name) is \(ref.shape), expected \(shape)")
-            }
-            if !ref.isSupportedDType {
-                problems.append("unsupported dtype \(name) (\(ref.dtype))")
-            } else if ref.elementWidth > 0 {
-                let (bytes, overflow) = ref.elementCount.multipliedReportingOverflow(
-                    by: ref.elementWidth
-                )
-                if overflow || bytes < 0 {
-                    problems.append("\(name) shape \(ref.shape) does not fit in memory")
-                } else if UInt64(bytes) > ref.byteLength {
-                    // The shape says how many bytes the tensor IS; the header
-                    // says how many the shard reserves for it. A shard that
-                    // reserves fewer is a truncated or misdeclared tensor, and
-                    // the device/arena paths read the declared bytes as packed
-                    // MXFP4 regardless -- a plausible number, not an error.
-                    problems.append(
-                        "\(name) shape \(ref.shape) needs \(bytes) bytes but the shard "
-                            + "declares \(ref.byteLength)"
-                    )
-                }
-            }
-            if let expected = Self.expectedDType(for: name), ref.dtype.uppercased() != expected {
-                problems.append(
-                    "\(name) is \(ref.dtype), expected \(expected): the kernels read this "
-                        + "role's bytes as \(expected)"
-                )
-            }
+            problems.append(contentsOf: Self.problems(
+                for: name, expectedShape: shape,
+                expectedDType: Self.expectedDType(for: name), in: tensors
+            ))
         }
-        // The vision tower and the MTP head are optional sidecars: they are
-        // allowed to be present without being required, and are validated by
-        // their own preflight.
+        // The vision tower is an optional sidecar, but when the config
+        // publishes one its tensors are checked the same way: a mis-shaped or
+        // wrong-dtype vision tensor used to pass the name-only preflight and
+        // reach a BLAS call out of bounds.
+        if config.vision != nil {
+            problems.append(contentsOf: visionProblems(config: config))
+        }
+        // The MTP head is an optional sidecar: allowed to be present without
+        // being required, and not validated here.
         for name in tensors.keys.sorted() where !known.contains(name) {
             if name.hasPrefix("vision_encoder.") || name.hasPrefix("vision_language_adapter.")
                 || name.hasPrefix("patch_merger.") || name.hasPrefix("pre_mm_projector_norm.")

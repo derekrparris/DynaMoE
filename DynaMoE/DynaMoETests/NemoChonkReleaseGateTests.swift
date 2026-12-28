@@ -544,17 +544,16 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         XCTAssertEqual(stop.kind, .cancelled)
         XCTAssertTrue(stop.cancelled)
         XCTAssertLessThan(stop.tokensGenerated, budget, "the turn ran to completion instead of being stopped")
-        if watchdogState.didFire && frames == 0 {
-            XCTAssertNil(firstFrameAt, "no frame arrived, so none could be timed")
+        if frames == 0 {
+            XCTAssertTrue(
+                watchdogState.didFire,
+                "no frame arrived and the watchdog did not fire, so nothing stopped the turn"
+            )
             print(
                 "🔎 [nemochonk dogfood] the watchdog stopped this during prefill, so the "
                     + "post-frame cancellation path was not exercised"
             )
         } else {
-            XCTAssertGreaterThan(
-                frames, 0,
-                "no frame arrived and the watchdog did not fire, so nothing stopped the turn"
-            )
             XCTAssertNotNil(firstFrameAt, "a post-frame stop must have timed its first frame")
         }
         let idle = await CompletionEngine.shared.awaitIdle(boundedBy: 15)

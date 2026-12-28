@@ -2900,6 +2900,232 @@ opt-in measurement table; no kernel changed in this round).
 `CloudAgentBackendLogicTests`' real-cloud runs were not run (no cloud opt-in
 marker).
 
+### The PR #144 review at `569ba23`: the mangled tool schemas, the unexpanded prompt ids, and the vision tower
+
+Reviewed at HEAD `569ba23` (working tree clean). Every P1, every P2, the P3/robustness list
+and the test/coverage observations were addressed. The two P1s were real and both were
+invisible to the pure unit tests the port already had: in-app/subagent tool declarations
+encoded every schema value as `"AnyCodable(value: ...)"`, and an image turn reported its
+UNEXPANDED prompt while `imageSpans` indexed the expanded one, so no image-bearing turn
+could continue.
+
+**P1-1 — `NemoChonkToolDeclaration.init(_ definition:)` unwrapped `AnyCodable`.**
+`ToolDefinition.function.parameters` is `[String: AnyCodable]`; `MCPJSONValue(any:)` has no
+`AnyCodable` case, so every value fell through to `.string(String(describing:))`. The
+initializer now maps `$0.value` before `MCPJSONValue(any:)` (the rule Inkling 2's
+declaration already followed), and encodes the resulting `.object`. Gate:
+`NemoChonkPromptTests.testAToolDefinitionDeclarationEncodesItsSchemaValues` parses the
+produced `parametersJSON` back into an object, checks
+`type`/`required`/`properties.path`, and asserts `"AnyCodable"` never appears.
+
+**P1-2 — `TurnResult.promptTokenIds` is the EXPANDED prompt.**
+`CompletionEngine` reported `nemoCallerPromptIds` (the placeholder prompt) while
+`imageSpans` indexed `nemoTurnPromptIds` (the expanded one), violating `TurnResult`'s
+documented contract and making `NemoChonkVisionBinder.place` throw `spanTokenMismatch` on
+every continuation path. It now reports `nemoPromptIds` (`nemoTurnPromptIds`), the list
+the spans index. `NemoChonkToolTurnTests`'s no-image assertion was re-commented, and the
+new real-checkpoint gate `NemoChonkVisionGateTests.testAnImageTurnContinuesFromItsExpandedPrompt`
+ran: **`prompt ids 32 (caller 27), spans ["14..<20"]`**, continuation succeeded (8.4 s).
+
+**P2-3 — `\/` in tool arguments.** `NemoChonkReply.unescapedCalls` only repaired
+`rawArguments`; `arguments` kept the shared parser's decode of the ESCAPED body, which
+left literal backslashes (`https:\/\/example.com`). It now re-decodes `arguments` from
+`unescapedArgumentJSON(rawArguments)`. Gate:
+`NemoChonkReplyTests.testBackslashSlashArgumentsAreDecodedThroughParsedCalls`.
+
+**P2-4 — system and assistant text escaping.** Untrusted system segments are neutralized
+at their source and assistant text is neutralized on replay:
+- client/user system text: `ModelConfig.buildEffectiveSystemPrompt` escapes it for
+  NemoChonk (`escaped(..., includingImagePlaceholder: true)`);
+- harness system prompt: `AgentHarness.buildToolsSection(mode:isNemoChonkModel:)` (also
+  `refreshingLoadedToolsSection` and `buildWorkerSystemPrompt`) escapes the JSON tool
+  metadata; skills sections, workspace paths, base systems and ContentView's compaction
+  block are escaped too. `NemoChonkToolDialect.instructions()`'s worked example is
+  appended afterwards and stays verbatim;
+- assistant turns: `NemoChonkPrompt.render` escapes reasoning and prose, and the new
+  `NemoChonkReply.neutralizingLiteralMarkers` keeps a raw turn's structural `[THINK]`,
+  `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]` and trailing `</s>` but escapes literal markers
+  inside them (an unparseable call marker is escaped too);
+- tool-call argument JSON keeps the model's own `[THINK]`/`[TOOL_CALLS]` bytes (the
+  history-replay contract `testACanonicalCloserInsideAStringReRendersToTheModelsBytes`
+  pins) but the image markers are escaped, so a literal `[IMG]` cannot trip the
+  placeholder count.
+
+Gates: `NemoChonkPromptTests.testClientSystemTextIsNeutralizedForNemoChonk`,
+`testHarnessToolMetadataIsNeutralizedWhileTheWorkedExampleSurvives`,
+`testAnAssistantTurnsLiteralMarkersAreNeutralizedButItsStructureKept`,
+`testALiteralImageMarkerInAssistantHistoryDoesNotBecomeAnImageToken`.
+
+**P2-5 — a leading `<s` is content, and streams append-only.**
+`NemoChonkReply.framingLength` no longer strips `<s>`: a generation's leading `<s>` is an
+HTML strikethrough tag or literal text, and stripping on completion made the streaming
+snapshot shrink (`"<s"` -> `"<s>"` -> `"Hello"`), which stalls
+`ServerController.safeStreamDelta`. Gate:
+`NemoChonkReplyTests.testALeadingLiteralBOSIsContentAndStreamsAppendOnly` (the three
+measured frames plus prefix monotonicity over every frame).
+
+**P2-6 — `moe.routed_scale`.** The default is now the published **3.16** (it was 1.0,
+silently scaling every routed expert by 1 instead of 3.16) and `validate()` refuses
+non-positive values by name (`moe.routed_scale`). Gate:
+`NemoChonkPromptTests.testRoutedScaleDefaultsToThePublishedValueAndMustBePositive`.
+
+**P2-7 — `hasToolCallMarkup` does not scan `[THINK]` reasoning.**
+`AgentHarness.hasToolCallMarkup(in:isNemoChonkModel:)` (ContentView passes the flag)
+scans `NemoChonkReply.textOutsideThinking(in:)`: a `[TOOL_CALLS]` example quoted in
+reasoning is not a call attempt, an unterminated `[THINK]` hides everything after it, and
+a marker outside reasoning still triggers the recovery turn. Gate:
+`NemoChonkEngineTests.testHasToolCallMarkupIgnoresNemoChonkThinking`.
+
+**P2-8 — vision tensor validation.**
+`NemoChonkWeightCatalog.requiredVisionTensors(config:)` lists all 276 vision tensors with
+the shapes `NemoChonkVisionTower` reads; `visionProblems(config:)` checks presence,
+shape, BF16 dtype and declared byte length, and `validate(config:)` appends them.
+`NemoChonkTensorRef.elementCountChecked` distinguishes overflow from zero, and the shared
+`problems(for:expectedShape:expectedDType:in:)` helper runs the same checks for the text
+catalog and the vision sidecar. `NemoChonkVisionTower.encode` re-validates every shape at
+read time and checks the patch-count multiply, so even a catalog that skipped validation
+cannot reach BLAS out of bounds. (`ModelConfig.supportsVision` stays the cheap index-only
+name probe; a mis-shaped tensor is refused at launch by the catalog and by the tower's
+own shape checks before any BLAS call.) Gates:
+`NemoChonkVisionTests.testTheCatalogValidatesVisionShapesDTypesAndBytes` (missing, wrong
+shape, wrong dtype, short bytes) and `testTheTinyTowerRunsAndRefusesAWrongShapedWeight`.
+
+**P2-9 — the vision tower runs on BLAS.** `NemoChonkVisionTower.encode` now uses
+`cblas_sgemm` for every projection (patch embed, q/k/v, wo, FFN, merger, adapter), a
+256-query-tile `attentionBatched` (two GEMMs per head per tile, `vvexpf` softmax,
+`vDSP` reductions), and keeps the scalar `attentionScalar` as the oracle. Measured on the
+published checkpoint (`testWhatTheVisionTowerCostsOnThePublishedCheckpoint`, opt-in):
+
+| grid | patches | seconds |
+|---|---:|---:|
+| 28x28 (first encode; includes 3.3 GB BF16->Float decode) | 4 | 0.865 |
+| 56x56 | 16 | 0.197 |
+| 112x112 | 64 | 0.395 |
+| 512x512 | 1,444 | 7.642 |
+| 1024x768 | 4,144 | 26.978 |
+
+The review's scalar triple loop was estimated at ~0.02 s at 16 patches, ~0.3 s at 64,
+~77 s at 1,024 and ~21 minutes at 4,144, so this is the quadratic term moving from scalar
+Swift to BLAS. `NemoChonkVisionCostModel.measured` is the least-squares fit
+`0.114 + 0.00453*t + 4.70e-7*t^2` over four measured points, predicting 26.98 s at 4,144
+and 123.8 s at 12,100; `NemoChonkVisionPricing` and `ModelConfig.visionCostEstimate` /
+`visionCostBounds` now answer for NemoChonk too (they were nil because `visionSpec` only
+read DeepSeek's `config.json`). The encode remains synchronous inside `launchTurn`, as
+DeepSeek V4.1's does (`#38`): the fix removes the two orders of magnitude of scalar work,
+not the actor placement. Gates:
+`testTheBatchedLinearMatchesTheScalarMatvec`,
+`testTheBatchedAttentionMatchesTheScalarDefinition`,
+`testTheTinyTowerRunsAndRefusesAWrongShapedWeight`,
+`testTheVisionCostModelPricesTheGridAndBounds`,
+`testTheModelConfigVisionCostAnswersForNemoChonk`.
+
+**P2-10 — malformed client tool declarations are 400, not 500.**
+`ServerController.mappingPlanningError` maps `NemoChonkPromptError`, `NemoChonkVisionError`
+and `NemoChonkVisionBindingError` to `ServerAPIError.badRequest`; it is applied to both
+render calls in `buildTurnPlan`, to the NemoChonk grid/pricing calls and in
+`wireLaunchError`. Gate:
+`ServerHardeningLogicTests.testAMalformedToolDeclarationIsAClientErrorNotAServerError`.
+
+**P2-11 — `dynamoe_nemochonk_device_off` wins over the cached device graph.**
+`CompletionEngine.cachedNemoChonkDeviceIsUsable(deviceDisabled:cachedPath:cachedContextLength:snapshotPath:contextLength:)`
+is consulted before the cache, and the flag is read before the memory plan. Flipping the
+flag now switches to the host graph and charges the host matrix cache only when the host
+graph will actually run. Gate:
+`NemoChonkEngineTests.testTheDeviceOptOutWinsOverACachedDeviceGraph`.
+
+**P2-12 — vision/grid/binder errors are `CompletionLaunchError.invalidRequest`.**
+Every grid/tower-encode/bind/place/placeMixed call in the NemoChonk launch branch is
+wrapped by `nemoVisionRequest`; the server maps the underlying errors to 400 (P2-10).
+
+**P3 / robustness list.**
+- `NemoChonkReply.removingCanonicalBlocks` keeps an unterminated `<tool_call>` and the
+  prose after it; `nextMarker`/`callBoundary` skip an unterminated opener that has no open
+  JSON body (`canonicalArgumentEnd`) so a following `[TOOL_CALLS]` is still parsed;
+  `canonicalBlock` escapes `&`/`<`/`>` in call names reversibly and both extraction paths
+  undo it; `NemoChonkToolDialect.canonicalized` was removed as dead production code and
+  `CompletionEngine` now calls `NemoChonkToolDialect.shouldFreeze`.
+- `StreamingToolParser` masks JSON payloads inside `<function=...>` / `[ARGS]` /
+  `<tool_call>` before its parameter-repair passes, so `"content": "<parameter|command=\"x\">"`
+  stays byte-identical (`NemoChonkReplyTests.testParameterNormalizationDoesNotRewriteJSONArgumentStrings`).
+- `NemoChonkConfig`: `mtp.dsa` is unknown-key and type checked; `rope_theta`, `norm_eps`,
+  `dsa.norm_eps`, `squared_relu_tanh_clamp_scale` and `moe.routed_scale` must be
+  positive; `write_init_scale` and `retention.init` are pinned to 0.01 / 0.999 (decoded but
+  unread, so a different value described a graph that does not run); every derived product
+  and sum the byte formulas and `requiredTensors` compute is checked for `Int` overflow;
+  `parsePattern`'s doc matches the code (every sublayer maps to its owning block).
+- `NemoChonkPreflight.shardIssues` returns `[String]` (never nil), reports malformed /
+  missing / non-numeric / negative / inverted `data_offsets` by tensor name, checks
+  `offsets[0]` as well as `offsets[1]`, and its doc says a missing index is an issue.
+  `NemoChonkPreflight.check` reserves one position (prompt 99 of context 100 generates 1
+  token) and no longer traps on `Int.min`; gates
+  `testShardIssuesRefusesMalformedTensorEntries` and
+  `testThePreflightLeavesTheLastPositionUsable`.
+- `NemoChonkSnapshotWeights` checks MXFP8 and expert element counts with checked
+  multiplication; `NemoChonkDeviceWeights.convertedBuffer` now range-checks both weight and
+  scale buffers, validates the scale shape, and refuses counts past `UInt32`.
+  `NemoChonkMetalForward.init` refuses router staging past
+  `device.maxThreadgroupMemoryLength` (4,065 experts is 32,768 bytes) and
+  `testTheRouterStagingIsRoundedForAnyExpertCount` pins the 4,064/4,065 boundary.
+- `NemoChonkExpertArena`: `pairKey` uses `precondition` plus public guards returning
+  `pairNotRepresentable` (no Release aliasing; `pairKeyIsRepresentable` has callers);
+  `MappedShard.isUsable` refuses windows past the buffer; a `PendingFill` carries its
+  arena's identity and a one-shot latch, so a foreign or repeated `finishPrefill` throws
+  instead of unpinning unrelated slots (`testAFillCannotBeFinishedTwiceOrByAnotherArena`);
+  the three diagnostic flags are lock-guarded.
+- `NemoChonkMetalForward`: sequence entry points and `storedPositions`/`tokenHistory` are
+  guarded by a recursive lock, backing the `@unchecked Sendable` conformance.
+- `NemoChonkCPUForward`: `reset()` clears `lastHidden`; public `forwardHidden(position:)`
+  checks the sequence tail and position limit; a throw mid-trunk resets the sequence so
+  `reusablePrefix` cannot certify torn state. Gates
+  `testForwardHiddenGuardsItsPosition`,
+  `testResetClearsLastHiddenAndAMidTrunkThrowDropsTheSequence`,
+  `testAPromptEqualToTheStoredSequenceGetsNothing`.
+- `NemoChonkElement`: `e2m1Table[8]` is a real `-0.0` (was `-0`, integer zero);
+  `e8m0Scale` answers zero for byte 0 so it agrees with `e8m0ToFloat(0)`;
+  `encodeE4M3(NaN)` is `0x7F`; `dequantizeMXFP4Row` documents the
+  `(logicalColumns + 1) / 2` packed bytes and returns `[]` for a non-positive count;
+  `testNaNEncodesToTheE4M3NaNAndNotToZero` and `testAnOddPackedRowAndANonPositiveCount`
+  pin it.
+- Subagents: `LocalAgentBackend` passes the operator's `nemoChonkEffort` override into
+  `renderPrompt` (`testTheSubagentRendererForwardsTheNemoChonkEffortLevel`), and marks its
+  already-rendered NemoChonk assistant turns verbatim so the formatter does not split and
+  re-render them a second time (`testTheSubagentAssistantTurnIsNotRenderedTwiceOrReordered`);
+  ContentView's failed-model-switch rollback carries `nemoChonkEffort`.
+- Rust (`core/src/tekken.rs`): all `<SPECIAL_n>` specials are scanned so
+  `encode(decode([20])) == [20]`; the unreachable filler loop is gone; `decode_base64`
+  counts significant characters (whitespace between groups no longer fails the
+  multiple-of-4 check) and refuses an empty token; `is_digit_run` asks the pattern's own
+  `\p{N}` class (Rust's `char::is_numeric` disagrees on U+11DE0..=U+11DE9 and
+  U+16FF4..=U+16FF6). `core/src/lib.rs` adds tests for the `mtp_*` / `vision_encoder.*`
+  classification branches and for `build_engram_token_map` refusing tekken; the published
+  tekken tests now print when the snapshot is absent instead of passing silently.
+- `NemoChonkHostForwardTests` now asserts all 40 blocks (relative RMS <= 0.10; measured
+  worst 3.4% at block 35), not only block 0, and the shared NaN-safe `nemoWorstMagnitude`
+  helper makes a NaN in either arm fail the parity/bit-identity comparisons instead of
+  passing as zero. `testTheGroupedExpertsWithTheArenaAreBitIdentical`,
+  `testTheGroupReduceSumsInTheSlotsSelectionOrder` and the S-templated kernels now have
+  value coverage for every slot count 1...8 and for a group-reduce width of 5
+  (`testTheSlotCountTemplatesComputeEverySlot`,
+  `testTheGroupReduceHandlesWidthsAboveOne`).
+
+**Tally.**
+
+| Check | Result |
+|---|---|
+| `cd core && cargo test` | **42 passed, 0 failed** (was 38; four new Rust cases) |
+| `xcodebuild build-for-testing … SWIFT_OPTIMIZATION_LEVEL=-O` | **TEST BUILD SUCCEEDED** |
+| Final affected-suite run after the last edit (NemoChonk fast classes + MCP/LocalAgent/Subagent/Cloud/Server + selected DynaMoE parser/Gemma cases) | **572 tests, 4 skipped, 0 failures** (157.7 s); skips are the two real-cloud `CloudAgentBackendLogicTests` cases and the two opt-in NemoChonk cases (`NemoChonkEngineTests/testARealTurnRunsThroughTheEngine`, `NemoChonkVisionTests/testWhatTheVisionTowerCostsOnThePublishedCheckpoint`) |
+| `NemoChonkHostForwardTests.testTheHostForwardMatchesTheReference` | **passed** (25.9 s, all 40 blocks) |
+| Opt-in `NemoChonkVisionGateTests` + `NemoChonkReleaseGateTests` | **17 tests, 0 failures** (127.7 s), including the new image-continuation gate |
+| Opt-in `NemoChonkToolTurnTests` + `NemoChonkStageTimingTests` | **39 tests, 0 failures** (ToolTurn 12/12 in 437.9 s, StageTiming 27/27 in 746.0 s; 1,183.9 s total) |
+| `Tools/plan_lint.py` / `Tools/nemochonk_goldens.py --selftest` | **0 findings** / **selftest ok** |
+
+Not run: `NemoChonkKernelThroughputTests` (the opt-in measurement table; no kernel code
+changed). `NemoChonkEngineTests/testARealTurnRunsThroughTheEngine` skipped because its
+opt-in marker `/tmp/dynamoe_nemochonk_turn` is absent; the real-checkpoint vision gate,
+release gates, tool-turn gates and stage-timing suite above cover the same turn path with
+their own markers.
+
 ### What is left
 
 The GPU is ~97% busy; ~46 ms of idle remains in a ~1.56 s wall

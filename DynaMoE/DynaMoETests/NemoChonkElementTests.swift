@@ -134,6 +134,19 @@ final class NemoChonkElementTests: XCTestCase {
         XCTAssertEqual(scale2, 2)
         XCTAssertEqual(NemoChonkElement.e8m0Scale(amax: 0).scale, 0)
         XCTAssertEqual(NemoChonkElement.e8m0Scale(amax: 0).e8m0, 0)
+        // A positive amax that underflows the exponent still agrees with the
+        // table: byte 0 is the table's zero, so its scale is zero too.
+        let tiny = NemoChonkElement.e8m0Scale(amax: 1e-38)
+        XCTAssertEqual(tiny.e8m0, 0)
+        XCTAssertEqual(tiny.scale, 0)
+        XCTAssertEqual(tiny.scale, NemoChonkElement.e8m0ToFloat(tiny.e8m0))
+        for amax in [Float(1e-38), 0.001, 1, 448, 449, 1e9] {
+            let pair = NemoChonkElement.e8m0Scale(amax: amax)
+            XCTAssertEqual(
+                pair.scale, NemoChonkElement.e8m0ToFloat(pair.e8m0),
+                "amax \(amax)"
+            )
+        }
     }
 
     // MARK: E2M1
@@ -144,13 +157,18 @@ final class NemoChonkElementTests: XCTestCase {
         XCTAssertEqual(lo, 0.5, "low nibble 1 is 0.5")
         XCTAssertEqual(hi, 1.0, "high nibble 2 is 1.0")
         let (lo2, hi2) = NemoChonkElement.decodeE2M1Pair(0xF8)
-        XCTAssertEqual(lo2, -0, "low nibble 8 is -0")
+        XCTAssertEqual(lo2, -0.0, "low nibble 8 is -0")
+        XCTAssertEqual(lo2.sign, .minus, "low nibble 8 is negative zero, not +0")
         XCTAssertEqual(hi2, -6, "high nibble 15 is -6")
     }
 
     func testTheE2M1TableIsTheSixteenCodes() {
-        let expected: [Float] = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6]
+        let expected: [Float] = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
         XCTAssertEqual(NemoChonkElement.e2m1Table, expected)
+        XCTAssertEqual(
+            NemoChonkElement.e2m1Table[8].sign, .minus,
+            "index 8 is -0.0; Swift's integer `-0` was +0.0"
+        )
     }
 
     /// A packed row dequantizes to the nibble values times the block's e8m0
@@ -179,6 +197,39 @@ final class NemoChonkElementTests: XCTestCase {
         }
         XCTAssertEqual(doubled[0], 1.0)
         XCTAssertEqual(doubled[1], 2.0)
+    }
+
+    /// An odd logical column count takes `(n + 1) / 2` packed bytes (the low
+    /// nibble of the last byte is the last value); non-positive counts return
+    /// an empty row rather than trapping.
+    func testAnOddPackedRowAndANonPositiveCount() {
+        let bytes: [UInt8] = [0x21, 0x03] // 0.5, 1.0, 1.5
+        let scales: [UInt8] = [127]
+        let row = bytes.withUnsafeBufferPointer { b in
+            scales.withUnsafeBufferPointer { s in
+                NemoChonkElement.dequantizeMXFP4Row(
+                    bytes: b.baseAddress!, scales: s.baseAddress!, logicalColumns: 3
+                )
+            }
+        }
+        XCTAssertEqual(row, [0.5, 1.0, 1.5])
+        XCTAssertEqual(
+            bytes.withUnsafeBufferPointer { b in
+                scales.withUnsafeBufferPointer { s in
+                    NemoChonkElement.dequantizeMXFP4Row(
+                        bytes: b.baseAddress!, scales: s.baseAddress!, logicalColumns: 0
+                    )
+                }
+            },
+            []
+        )
+    }
+
+    /// NaN encodes to the format's canonical NaN code, not to zero.
+    func testNaNEncodesToTheE4M3NaNAndNotToZero() {
+        XCTAssertEqual(NemoChonkElement.encodeE4M3(.nan), 0x7F)
+        XCTAssertEqual(NemoChonkElement.encodeE4M3(-.nan), 0x7F)
+        XCTAssertEqual(NemoChonkElement.encodeE4M3(0), 0x00)
     }
 }
 

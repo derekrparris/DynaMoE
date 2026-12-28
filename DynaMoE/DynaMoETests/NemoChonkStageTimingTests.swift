@@ -347,7 +347,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(fullLogits.count, skipLogits.count, "fullLogits and skipLogits differ in length")
         for i in 0..<min(fullLogits.count, skipLogits.count) {
 
-            worst = max(worst, abs(fullLogits[i] - skipLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(fullLogits[i] - skipLogits[i]))
         }
         print("🔎 [nemochonk headskip] logits max abs \(worst), "
             + "stored \(full.storedPositions) vs \(skip.storedPositions)")
@@ -720,7 +720,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(perPositionLogits.count, bySlotLogits.count, "perPositionLogits and bySlotLogits differ in length")
         for i in 0..<min(perPositionLogits.count, bySlotLogits.count) {
 
-            worst = max(worst, abs(perPositionLogits[i] - bySlotLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(perPositionLogits[i] - bySlotLogits[i]))
         }
         print("🔎 [nemochonk slot schedule] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the slot schedule must be bit-identical")
@@ -1134,7 +1134,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(perGroupLogits.count, groupedLogits.count, "perGroupLogits and groupedLogits differ in length")
         for i in 0..<min(perGroupLogits.count, groupedLogits.count) {
 
-            worst = max(worst, abs(perGroupLogits[i] - groupedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(perGroupLogits[i] - groupedLogits[i]))
         }
         print("🔎 [nemochonk grouped experts] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the grouped schedule must be bit-identical")
@@ -1400,7 +1400,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(perPositionLogits.count, batchedLogits.count, "perPositionLogits and batchedLogits differ in length")
         for i in 0..<min(perPositionLogits.count, batchedLogits.count) {
 
-            worst = max(worst, abs(perPositionLogits[i] - batchedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(perPositionLogits[i] - batchedLogits[i]))
         }
         print("🔎 [nemochonk wide residual] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the batched schedule must be bit-identical")
@@ -2086,7 +2086,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(serialLogits.count, hoistedLogits.count, "serialLogits and hoistedLogits differ in length")
         for i in 0..<min(serialLogits.count, hoistedLogits.count) {
 
-            worst = max(worst, abs(serialLogits[i] - hoistedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(serialLogits[i] - hoistedLogits[i]))
         }
         print("🔎 [nemochonk router order] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the hoisted router must be bit-identical")
@@ -2227,7 +2227,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(serialLogits.count, earlyLogits.count, "serialLogits and earlyLogits differ in length")
         for i in 0..<min(serialLogits.count, earlyLogits.count) {
 
-            worst = max(worst, abs(serialLogits[i] - earlyLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(serialLogits[i] - earlyLogits[i]))
         }
         print("🔎 [nemochonk expert commit] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the early commit must be bit-identical")
@@ -2524,7 +2524,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(preadLogits.count, mappedLogits.count, "preadLogits and mappedLogits differ in length")
         for i in 0..<min(preadLogits.count, mappedLogits.count) {
 
-            worst = max(worst, abs(preadLogits[i] - mappedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(preadLogits[i] - mappedLogits[i]))
         }
         print("🔎 [nemochonk mapped fill] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the mapped fill must be bit-identical")
@@ -2652,7 +2652,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(wideLogits.count, narrowLogits.count, "wideLogits and narrowLogits differ in length")
         for i in 0..<min(wideLogits.count, narrowLogits.count) {
 
-            worst = max(worst, abs(wideLogits[i] - narrowLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(wideLogits[i] - narrowLogits[i]))
         }
         print("🔎 [nemochonk householder lanes] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the threadgroup width must not change the arithmetic")
@@ -2805,7 +2805,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(singleLogits.count, pairLogits.count, "singleLogits and pairLogits differ in length")
         for i in 0..<min(singleLogits.count, pairLogits.count) {
 
-            worst = max(worst, abs(singleLogits[i] - pairLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(singleLogits[i] - pairLogits[i]))
         }
         print("🔎 [nemochonk two-row gemv] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the two-row GEMV must be bit-identical")
@@ -2940,7 +2940,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(scalarLogits.count, vectorizedLogits.count, "scalarLogits and vectorizedLogits differ in length")
         for i in 0..<min(scalarLogits.count, vectorizedLogits.count) {
 
-            worst = max(worst, abs(scalarLogits[i] - vectorizedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(scalarLogits[i] - vectorizedLogits[i]))
         }
         print("🔎 [nemochonk householder vec4] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the float4 Householder must be bit-identical")
@@ -3067,7 +3067,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(logits256.count, logits1024.count, "logits256 and logits1024 differ in length")
         for i in 0..<min(logits256.count, logits1024.count) {
 
-            worst = max(worst, abs(logits256[i] - logits1024[i]))
+            worst = nemoWorstMagnitude(worst, abs(logits256[i] - logits1024[i]))
         }
         print("🔎 [nemochonk wide residual lanes] logits max abs \(worst)")
         forward.wideResidualThreadsPerGroup = 256
@@ -3201,7 +3201,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(serialLogits.count, overlappedLogits.count, "serialLogits and overlappedLogits differ in length")
         for i in 0..<min(serialLogits.count, overlappedLogits.count) {
 
-            worst = max(worst, abs(serialLogits[i] - overlappedLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(serialLogits[i] - overlappedLogits[i]))
         }
         print("🔎 [nemochonk fill overlap] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the overlapped fill must be bit-identical")
@@ -3334,7 +3334,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(float4Logits.count, registerLogits.count, "float4Logits and registerLogits differ in length")
         for i in 0..<min(float4Logits.count, registerLogits.count) {
 
-            worst = max(worst, abs(float4Logits[i] - registerLogits[i]))
+            worst = nemoWorstMagnitude(worst, abs(float4Logits[i] - registerLogits[i]))
         }
         print("🔎 [nemochonk householder registers] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the register-resident Householder must be bit-identical")

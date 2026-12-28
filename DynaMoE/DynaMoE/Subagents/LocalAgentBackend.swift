@@ -324,6 +324,16 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         // one is only the backend's default. Ignoring it made a run that asked
         // for thinking off think anyway, and pay for it.
         let thinking = request.thinking && thinkingEnabled && info.supportsThinking
+        // Mistral 5 Nano's effort word: a subagent has no per-conversation menu,
+        // so the operator's `dynamoe_nemochonk_effort` override (held to the
+        // checkpoint's own ladder) is the only source -- the same choice the
+        // server makes for a client that named no `reasoning_effort`.
+        let nemoChonkEffortLevel: NemoChonkEffort? = config.isNemoChonkModel
+            ? NemoChonkEffort.chosen(
+                selection: nil,
+                ladder: ModelConfig.nemoChonkEffortLadder(modelPath: info.path) ?? []
+            )
+            : nil
         let prompt = renderPrompt(
             systemPrompt: request.systemPrompt,
             messages: request.messages,
@@ -343,7 +353,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             // prompt shape the checkpoint was never trained on.
             nemoChonkTools: config.isNemoChonkModel
                 ? request.tools.map { NemoChonkToolDeclaration($0) }
-                : []
+                : [],
+            nemoChonkEffortLevel: nemoChonkEffortLevel
         )
         let promptTokenIds: [UInt32]
         do {
@@ -629,7 +640,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
-        nemoChonkTools: [NemoChonkToolDeclaration] = []
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         let isInkling2 = modelConfig?.isInkling2Model == true
         let isNemoChonk = modelConfig?.isNemoChonkModel == true
@@ -651,7 +663,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                 modelConfig: modelConfig,
                 promptDialect: promptDialect,
                 inklingTools: inkling,
-                nemoChonkTools: nemoChonk
+                nemoChonkTools: nemoChonk,
+                nemoChonkEffortLevel: nemoChonkEffortLevel
             )
         }
         return ChatPromptFormatter.formatPrompt(
@@ -662,7 +675,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             modelConfig: modelConfig,
             promptDialect: promptDialect,
             inklingTools: inkling,
-            nemoChonkTools: nemoChonk
+            nemoChonkTools: nemoChonk,
+            nemoChonkEffortLevel: nemoChonkEffortLevel
         )
     }
 
@@ -745,7 +759,15 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                             )
                         }
                     ))) ?? text
-                    return ChatPromptFormatter.ConversationTurn(role: .assistant, text: rendered)
+                    // The turn is rendered HERE in the family's own shape, and
+                    // flagged as verbatim so `ChatPromptFormatter`'s NemoChonk
+                    // branch does NOT split and re-render it a second time:
+                    // that second pass could reorder a `[THINK]` written as
+                    // prose inside the answer, and it appended a second turn
+                    // closer when the rendering ended with one.
+                    return ChatPromptFormatter.ConversationTurn(
+                        role: .assistant, text: rendered, verbatimAssistantRendering: true
+                    )
                 }
                 var lines: [String] = []
                 if !reasoning.isEmpty {

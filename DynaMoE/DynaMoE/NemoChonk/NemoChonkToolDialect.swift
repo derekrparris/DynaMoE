@@ -92,20 +92,6 @@ nonisolated public enum NemoChonkToolDialect {
         NemoChonkReply.shouldFreeze(text, markers: markers)
     }
 
-    /// Rewrites the model's `[TOOL_CALLS]name[ARGS]{json}` blocks into the
-    /// canonical block the shared parser reads, leaving everything else
-    /// untouched.
-    ///
-    /// `NemoChonkReply.split` already does this reduction (it is what the
-    /// streaming path shows a client), so this is the same walk with the
-    /// reasoning block dropped: the executor reads `content`, and the prose
-    /// around a call is what the user sees.
-    public static func canonicalized(
-        _ text: String, markers: NemoChonkPromptMarkers = .familyDefault
-    ) -> String {
-        NemoChonkReply.split(text, markers: markers, isFinal: true).content
-    }
-
     // MARK: - Results
 
     /// A tool result as the next turn sees it: `[TOOL_RESULTS]payload[/TOOL_RESULTS]`.

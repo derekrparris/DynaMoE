@@ -40,19 +40,22 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
     /// The reply budget a prompt leaves, or a refusal naming the prompt.
     ///
     /// `contextLength` is what the KV cache was provisioned for (the memory
-    /// plan's answer, not the checkpoint's 1M declaration). One position is
-    /// always reserved for the first sampled token: a prompt that exactly fills
-    /// the cache has nowhere to put its first draw.
+    /// plan's answer, not the checkpoint's 1M declaration). The last prompt
+    /// position's logits are the first draw, so a prompt that exactly fills the
+    /// cache has nowhere to put its first sampled token, and a prompt one
+    /// position short can generate exactly one token (the runner refuses only
+    /// when `promptTokenIds.count + generated.count >= limit`, so it does not
+    /// reserve a second position beyond that).
     public static func check(
         promptTokens: Int,
         contextLength: Int,
         requestedReplyTokens: Int
     ) throws -> Int {
         guard promptTokens > 0 else { throw NemoChonkPreflightError.emptyPrompt }
-        // Overflow-guarded: `contextLength - promptTokens - 1` traps on an
+        // Overflow-guarded: `contextLength - promptTokens` traps on an
         // `Int.min` prompt or a huge context, and these are request numbers.
         let (afterPrompt, underflow) = contextLength.subtractingReportingOverflow(promptTokens)
-        let available = underflow ? Int.min : afterPrompt - 1
+        let available = underflow ? Int.min : afterPrompt
         guard available > 0 else {
             throw NemoChonkPreflightError.promptTooLong(
                 promptTokens: promptTokens, available: contextLength
@@ -121,12 +124,14 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
     }
 
     /// Shard-level problems a truncated download leaves behind: a shard whose
-    /// file is shorter than its own header's data offsets declare.
+    /// file is shorter than its own header's data offsets declare, or a header
+    /// entry that is not a well-formed tensor record.
     ///
-    /// Returns one sentence per problem, empty when every shard is complete.
-    /// `nil` (no index, no shards) is reported as a problem rather than an
-    /// empty list, because "nothing to check" is not "everything is fine".
-    public static func shardIssues(snapshotDir: URL) -> [String]? {
+    /// Returns one sentence per problem and an empty array when every shard is
+    /// complete. There is no nil: a missing index or a malformed header is
+    /// itself reported as an issue, because "nothing to check" is not
+    /// "everything is fine".
+    public static func shardIssues(snapshotDir: URL) -> [String] {
         guard let indexUrl = indexURL(in: snapshotDir),
               let data = try? Data(contentsOf: indexUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -224,23 +229,55 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
             }
             var maxEnd: Int64 = 0
             for (name, value) in header where name != "__metadata__" {
-                guard let info = value as? [String: Any],
-                      let offsets = info["data_offsets"] as? [NSNumber],
-                      offsets.count == 2 else { continue }
-                // `NSNumber.int64Value` WRAPS an out-of-range double (2^64-1
-                // becomes -1, which the `end >= 0` guard then SKIPS, and a
-                // fractional 1.5 truncates to 1). A header offset is a
-                // downloaded number: read it as an exact integer or refuse the
-                // shard by name.
-                let raw = offsets[1].doubleValue
-                guard raw.isFinite, raw >= 0, raw <= Double(Int64.max),
-                      let end = Int64(exactly: raw) else {
+                guard let info = value as? [String: Any] else {
+                    issues.append("\(shard) tensor '\(name)' is not a JSON object")
+                    continue
+                }
+                guard let rawOffsets = info["data_offsets"] else {
+                    issues.append("\(shard) tensor '\(name)' has no data_offsets")
+                    continue
+                }
+                guard let offsets = rawOffsets as? [Any], offsets.count == 2 else {
+                    issues.append("\(shard) tensor '\(name)' has malformed data_offsets")
+                    continue
+                }
+                // BOTH ends are checked, and each must be an exact,
+                // non-negative integer: `NSNumber.int64Value` WRAPS an
+                // out-of-range double (2^64-1 becomes -1) and truncates a
+                // fractional 1.5, while a missing/non-numeric entry or a
+                // negative start used to be skipped silently and the shard
+                // reported complete. A boolean bridges to NSNumber too and is
+                // rejected by its CF type.
+                var bounds: [Int64] = []
+                var malformed = false
+                for (index, element) in offsets.enumerated() {
+                    guard let number = element as? NSNumber,
+                          CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                        issues.append(
+                            "\(shard) tensor '\(name)' declares a non-numeric data offset at index \(index)"
+                        )
+                        malformed = true
+                        break
+                    }
+                    let raw = number.doubleValue
+                    guard raw.isFinite, raw >= 0, raw <= Double(Int64.max),
+                          let exact = Int64(exactly: raw) else {
+                        issues.append(
+                            "\(shard) tensor '\(name)' declares an unrepresentable data offset \(raw)"
+                        )
+                        malformed = true
+                        break
+                    }
+                    bounds.append(exact)
+                }
+                if malformed { continue }
+                guard bounds[0] <= bounds[1] else {
                     issues.append(
-                        "\(shard) header declares an unrepresentable data offset \(raw)"
+                        "\(shard) tensor '\(name)' has inverted data_offsets [\(bounds[0]), \(bounds[1])]"
                     )
                     continue
                 }
-                maxEnd = max(maxEnd, end)
+                maxEnd = max(maxEnd, bounds[1])
             }
             let (headerEnd, headerOverflow) = Int64(headerLength).addingReportingOverflow(8)
             let (declared, declaredOverflow) = headerEnd.addingReportingOverflow(maxEnd)

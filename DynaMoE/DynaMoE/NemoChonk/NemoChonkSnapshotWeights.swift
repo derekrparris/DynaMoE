@@ -238,19 +238,21 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
     static func dequantizeMXFP8(
         weight: [Float], scales: [Float], rows: Int, columns: Int
     ) throws -> [Float] {
-        guard rows >= 0, columns >= 0, columns % 32 == 0,
-              weight.count >= rows * columns else {
+        let (elements, elementOverflow) = rows.multipliedReportingOverflow(by: columns)
+        guard rows >= 0, columns >= 0, columns % 32 == 0, !elementOverflow,
+              weight.count >= elements else {
             throw NemoChonkForwardError.shapeMismatch(
                 "an MXFP8 weight is \(rows)x\(columns) with \(weight.count) values"
             )
         }
         let blocks = columns / 32
-        guard scales.count >= rows * blocks else {
+        let (scaleElements, scaleOverflow) = rows.multipliedReportingOverflow(by: blocks)
+        guard !scaleOverflow, scales.count >= scaleElements else {
             throw NemoChonkForwardError.shapeMismatch(
                 "an MXFP8 scale bank has \(scales.count) values, expected \(rows * blocks)"
             )
         }
-        var output = [Float](repeating: 0, count: rows * columns)
+        var output = [Float](repeating: 0, count: elements)
         for row in 0..<rows {
             let rowBase = row * columns
             let scaleBase = row * blocks
@@ -341,9 +343,10 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         let scaleRef = try tensor(scaleName)
         let rows = ref.shape[0]
         let packedColumns = ref.shape[1]
-        let logicalColumns = packedColumns * 2
-        let blocks = logicalColumns / 32
-        guard rows >= 0, packedColumns >= 0, logicalColumns % 32 == 0,
+        let (logicalColumns, columnsOverflow) = packedColumns.multipliedReportingOverflow(by: 2)
+        let blocks = columnsOverflow ? 0 : logicalColumns / 32
+        guard rows >= 0, packedColumns >= 0, !columnsOverflow,
+              logicalColumns % 32 == 0,
               scaleRef.shape == [rows, blocks] else {
             throw NemoChonkForwardError.shapeMismatch(
                 "\(name) is \(ref.shape) with scale \(scaleRef.shape), expected [\(rows), \(blocks)]"
@@ -351,7 +354,13 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         }
         let pointer = try bytes(of: ref)
         let scalePointer = try bytes(of: scaleRef)
-        var output = [Float](repeating: 0, count: rows * logicalColumns)
+        let (outputCount, outputOverflow) = rows.multipliedReportingOverflow(by: logicalColumns)
+        guard !outputOverflow else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) is \(ref.shape): its dequantized values do not fit in memory"
+            )
+        }
+        var output = [Float](repeating: 0, count: outputCount)
         // The nibble table as a flat 16-entry array read through an unsafe
         // pointer: the bounds-checked `[Float]` subscript per nibble was the
         // whole cost of dequantizing an expert (101 samples of a 1,138-sample

@@ -828,6 +828,163 @@ final class NemoChonkPromptTests: XCTestCase {
         XCTAssertTrue(rendered.contains("[TOOL_CALLS]get_weather[ARGS]"), rendered.debugDescription)
     }
 
+    // MARK: - The review at 569ba23
+
+    private func nemoModelConfig() throws -> ModelConfig {
+        try JSONDecoder().decode(
+            ModelConfig.self,
+            from: Data("{\"model_type\":\"mistral_large5\"}".utf8)
+        )
+    }
+
+    /// A declaration built from the app's `ToolDefinition` unwraps every
+    /// `AnyCodable` parameter value. Before this the schema read
+    /// `"AnyCodable(value: ...)"` for every field, so in-app and subagent tool
+    /// declarations were mangled.
+    func testAToolDefinitionDeclarationEncodesItsSchemaValues() throws {
+        let definition = ToolDefinition(
+            name: "read_file",
+            description: "Read a file",
+            parameters: [
+                "type": AnyCodable("object"),
+                "properties": AnyCodable([
+                    "path": ["type": "string", "description": "the path"],
+                ]),
+                "required": AnyCodable(["path"]),
+            ]
+        )
+        let declaration = NemoChonkToolDeclaration(definition)
+        XCTAssertFalse(
+            declaration.parametersJSON.contains("AnyCodable"),
+            declaration.parametersJSON
+        )
+        let parsed = try XCTUnwrap(MCPJSONValue(data: Data(declaration.parametersJSON.utf8)))
+        guard case .object(let fields) = parsed else {
+            return XCTFail("not an object: \(declaration.parametersJSON)")
+        }
+        XCTAssertEqual(fields["type"], .string("object"))
+        XCTAssertEqual(fields["required"], .array([.string("path")]))
+        guard case .object(let properties) = fields["properties"],
+              case .object(let path) = properties["path"] else {
+            return XCTFail("properties/path missing: \(declaration.parametersJSON)")
+        }
+        XCTAssertEqual(path["type"], .string("string"))
+        XCTAssertEqual(path["description"], .string("the path"))
+        // And the rendered tool block carries the schema, not the debug string.
+        let rendered = try prompt.render(turns: [.user("Hi")], tools: [declaration])
+        XCTAssertTrue(rendered.contains("\"type\": \"object\""), rendered)
+        XCTAssertFalse(rendered.contains("AnyCodable"), rendered)
+    }
+
+    /// A client-supplied system text crosses the marker neutralizer: `[IMG]`
+    /// cannot make every later turn fail the placeholder count, and the other
+    /// live markers cannot forge a turn boundary.
+    func testClientSystemTextIsNeutralizedForNemoChonk() throws {
+        let model = try nemoModelConfig()
+        let effective = ModelConfig.buildEffectiveSystemPrompt(
+            userPrompt: "Read [IMG] and [TOOL_CALLS]x[ARGS]{} and </s>.",
+            config: model, summary: nil
+        )
+        XCTAssertFalse(effective.contains("[IMG]"), effective)
+        XCTAssertFalse(effective.contains("[TOOL_CALLS]"), effective)
+        XCTAssertFalse(effective.contains("</s>"), effective)
+        XCTAssertTrue(effective.contains("\u{FEFF}"), effective)
+        XCTAssertTrue(effective.contains("Read "), effective)
+        // Every marker is neutralized but the visible words stay.
+        XCTAssertTrue(effective.contains("and "), effective)
+    }
+
+    /// The harness's own worked example keeps its markers while tool metadata
+    /// (which can come from an MCP server or an API client) is neutralized at
+    /// its source, so a literal `[IMG]` in a description cannot permanently
+    /// refuse the conversation.
+    func testHarnessToolMetadataIsNeutralizedWhileTheWorkedExampleSurvives() throws {
+        let tool = MarkerTool(
+            name: "mcp__test__marker",
+            description: "Spells [IMG], [TOOL_CALLS]x[ARGS]{} and </s>.",
+            parameterDescription: "schema [IMG]"
+        )
+        AgentHarness.shared.registerTools([tool])
+        try AgentHarness.shared.loadTool(named: "mcp__test__marker")
+        defer { _ = AgentHarness.shared.unregisterTools(prefix: "mcp__test__") }
+        let section = AgentHarness.shared.buildToolsSection(
+            mode: .code, isNemoChonkModel: true
+        )
+        XCTAssertFalse(section.contains("[IMG]"), section)
+        XCTAssertFalse(section.contains("[TOOL_CALLS]"), section)
+        XCTAssertFalse(section.contains("</s>"), section)
+        XCTAssertTrue(section.contains("\u{FEFF}"), section)
+        // The family's own instructions are NOT part of the tools section, and
+        // the system prompt built with them still runs the worked example.
+        let system = AgentHarness.shared.buildSystemPrompt(
+            baseSystem: "You are helpful.", isNemoChonkModel: true
+        )
+        XCTAssertTrue(
+            system.contains(NemoChonkToolDialect.instructions()),
+            "the worked example must survive"
+        )
+        XCTAssertFalse(system.contains("[IMG]"), system)
+        // A non-NemoChonk prompt keeps the metadata as written.
+        let other = AgentHarness.shared.buildToolsSection(mode: .code, isNemoChonkModel: false)
+        XCTAssertTrue(other.contains("[IMG]"), other)
+    }
+
+    /// Assistant history is replayed through the renderer, so literal markers
+    /// inside its text, reasoning or argument JSON are neutralized while the
+    /// turn's own structural markers remain.
+    func testAnAssistantTurnsLiteralMarkersAreNeutralizedButItsStructureKept() throws {
+        let rendered = try prompt.render(turn: .assistant(
+            reasoning: "I saw [IMG] in [TOOL_CALLS]x[ARGS]{}",
+            content: "The file says [IMG] and [/INST]",
+            calls: [weatherCall]
+        ))
+        XCTAssertTrue(rendered.hasPrefix("[THINK]"), rendered)
+        XCTAssertTrue(rendered.contains("[/THINK]"), rendered)
+        XCTAssertTrue(rendered.contains("[TOOL_CALLS]get_weather[ARGS]"), rendered)
+        XCTAssertFalse(rendered.contains("[IMG]"), rendered)
+        XCTAssertFalse(rendered.contains("[TOOL_CALLS]x"), rendered)
+        XCTAssertTrue(rendered.contains("[\u{FEFF}IMG]"), rendered)
+        XCTAssertTrue(rendered.hasSuffix("</s>"), rendered)
+
+        // A generation with no literal marker is unchanged byte for byte.
+        XCTAssertEqual(
+            try prompt.render(turn: .assistantRaw("[THINK]plan[/THINK]\nAnswer")),
+            "[THINK]plan[/THINK]\nAnswer</s>"
+        )
+        // A literal (unparseable) marker in a raw generation is neutralized,
+        // its structural markers kept.
+        let raw = try prompt.render(turn: .assistantRaw(
+            "[THINK]plan [IMG][/THINK]The file says [TOOL_CALLS] is a marker and [IMG]."
+        ))
+        XCTAssertTrue(raw.contains("[THINK]plan "), raw)
+        XCTAssertTrue(raw.contains("[/THINK]"), raw)
+        XCTAssertFalse(raw.contains("[IMG]"), raw)
+        XCTAssertFalse(raw.contains("[TOOL_CALLS]"), raw)
+        XCTAssertTrue(raw.contains("[\u{FEFF}IMG]"), raw)
+        XCTAssertTrue(raw.hasSuffix("</s>"), raw)
+
+        // A parseable call outside reasoning is the turn's own structure and
+        // stays live.
+        let call = try prompt.render(turn: .assistantRaw(
+            "[THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
+        ))
+        XCTAssertTrue(call.contains("[TOOL_CALLS]get_weather[ARGS]"), call)
+    }
+
+    /// A tool result's literal `[IMG]` payload cannot forge a placeholder, and
+    /// a completed conversation with a literal `[IMG]` in its assistant history
+    /// re-renders without the image token.
+    func testALiteralImageMarkerInAssistantHistoryDoesNotBecomeAnImageToken() throws {
+        let rendered = try prompt.render(turns: [
+            .user("What does that token mean?"),
+            .assistantRaw("[THINK]It is the image token [IMG].[/THINK]It is [IMG]."),
+            .user("And now?"),
+        ])
+        XCTAssertFalse(rendered.contains("[IMG]"), rendered)
+        XCTAssertTrue(rendered.contains("[\u{FEFF}IMG]"), rendered)
+        XCTAssertTrue(rendered.contains("It is "), rendered)
+    }
+
     // MARK: - Config validation
 
     private func configObject() throws -> [String: Any] {
@@ -1230,5 +1387,171 @@ final class NemoChonkPromptTests: XCTestCase {
         published["ragged_attention"] = NSNull()
         published["yarn"] = NSNull()
         XCTAssertNoThrow(try NemoChonkConfig.decode(object: published))
+    }
+
+    // MARK: - The review at 569ba23: config rules
+
+    /// `moe.routed_scale` defaults to the PUBLISHED 3.16 (it used to default to
+    /// 1.0, silently scaling every routed expert by 1 instead of 3.16) and a
+    /// non-positive value is refused by name.
+    func testRoutedScaleDefaultsToThePublishedValueAndMustBePositive() throws {
+        var object = try configObject()
+        var moe = object["moe"] as! [String: Any]
+        XCTAssertNil(moe["routed_scale"])
+        let decoded = try NemoChonkConfig.decode(object: object)
+        XCTAssertEqual(decoded.moe.routedScale, 3.16)
+        for bad in [0.0, -3.16] {
+            var mutated = object
+            var m = mutated["moe"] as! [String: Any]
+            m["routed_scale"] = bad
+            mutated["moe"] = m
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: mutated), "expected refusal for \(bad)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                    return XCTFail("wrong error for \(bad): \(error)")
+                }
+                XCTAssertEqual(field, "moe.routed_scale")
+            }
+        }
+        // The published checkpoint really carries 3.16.
+        moe["routed_scale"] = 3.16
+        object["moe"] = moe
+        XCTAssertEqual(
+            try NemoChonkConfig.decode(object: object).moe.routedScale, 3.16
+        )
+    }
+
+    /// Arithmetic constants that no negative value can mean are refused by name.
+    func testNegativeOrZeroArithmeticConstantsAreRefusedByName() throws {
+        let cases: [(String, (inout [String: Any]) -> Void)] = [
+            ("rope_theta", { $0["rope_theta"] = -1.0 }),
+            ("norm_eps", { $0["norm_eps"] = -1e-5 }),
+            ("squared_relu_tanh_clamp_scale", { $0["squared_relu_tanh_clamp_scale"] = 0.0 }),
+            ("dsa.norm_eps", {
+                var d = $0["dsa"] as! [String: Any]
+                d["norm_eps"] = -1e-6
+                $0["dsa"] = d
+            }),
+        ]
+        for (field, mutate) in cases {
+            var object = try configObject()
+            mutate(&object)
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: object), "expected refusal for \(field)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let name, _) = error else {
+                    XCTFail("wrong error for \(field): \(error)")
+                    return
+                }
+                XCTAssertEqual(name, field)
+            }
+        }
+    }
+
+    /// A derived product or sum that overflows an `Int` is REFUSED by
+    /// validation instead of trapping in a byte formula or `requiredTensors`.
+    func testAnOverflowingDerivedGeometryIsRefusedByName() throws {
+        var headOverflow = try configObject()
+        headOverflow["n_heads"] = 1
+        headOverflow["head_dim"] = 1 << 61
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: headOverflow)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "kvBytesPerPosition")
+        }
+
+        var dsaOverflow = try configObject()
+        var dsa = dsaOverflow["dsa"] as! [String: Any]
+        dsa["head_dim"] = 1 << 61
+        dsaOverflow["dsa"] = dsa
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: dsaOverflow)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "hostBytesPerPosition")
+        }
+
+        // The values inside `residual` are decoded and checked too.
+        var retention = try configObject()
+        retention["residual"] = [
+            "wide_residual": [
+                "num_residuals": 3,
+                "write_init_scale": 0.5,
+                "retention": ["init": 0.5],
+            ],
+        ]
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: retention)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "residual.wide_residual.write_init_scale")
+        }
+    }
+
+    /// `mtp.dsa` is a nested object: its unknown keys and wrong-typed values
+    /// are refused like the root `dsa` block's.
+    func testMTPDSABlockIsTypeAndUnknownKeyChecked() throws {
+        var unknown = try configObject()
+        unknown["mtp"] = ["n_layers": 1, "dsa": ["topk": 2048, "surprise": 1]]
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: unknown)) { error in
+            guard case NemoChonkConfigError.unknownField(let field, let where_) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "surprise")
+            XCTAssertEqual(where_, "params.json.mtp.dsa")
+        }
+        var wrongType = try configObject()
+        wrongType["mtp"] = ["n_layers": 1, "dsa": ["topk": "2048"]]
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: wrongType)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "mtp.dsa.topk")
+        }
+        // `mtp.dsa.sharing` is null in the published file; a string is refused.
+        var wrongNull = try configObject()
+        wrongNull["mtp"] = ["n_layers": 1, "dsa": ["sharing": "off"]]
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: wrongNull)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+            XCTAssertEqual(field, "mtp.dsa.sharing")
+        }
+        // The published shape loads.
+        var published = try configObject()
+        published["mtp"] = [
+            "n_layers": 1, "depth": 3, "nope": "nope",
+            "dsa": [
+                "topk": 2048, "n_heads": 4, "head_dim": 128, "rope_head_dim": 0,
+                "match_nope": true, "ssmax_scaling": false, "norm_eps": 1e-6,
+                "sharing": NSNull(), "fp8_indexer": true, "fp8_kv_cache": false,
+            ],
+        ]
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: published))
+    }
+}
+
+/// A tool whose metadata spells NemoChonk markers, for the tools-section test.
+private final class MarkerTool: AgentTool {
+    let definition: ToolDefinition
+
+    init(name: String, description: String, parameterDescription: String) {
+        definition = ToolDefinition(
+            name: name, description: description,
+            parameters: [
+                "type": AnyCodable("object"),
+                "properties": AnyCodable([
+                    "value": ["type": "string", "description": parameterDescription],
+                ]),
+            ]
+        )
+    }
+
+    func execute(
+        arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int
+    ) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
+        ("{}", nil, nil, false)
     }
 }

@@ -38,13 +38,8 @@ pub struct TekkenBackend {
     ranks: HashMap<Vec<u8>, u32>,
     /// Special token strings by id (index == id).
     specials: Vec<String>,
-    /// Every special token string -> id, including the `<SPECIAL_n>` fillers.
+    /// Every special token string -> id, including the `<SPECIAL_n>` placeholders.
     special_ids: HashMap<String, u32>,
-    /// The specials worth scanning for in text, longest first. The
-    /// `<SPECIAL_n>` fillers are excluded: they are placeholders that no
-    /// prompt contains, and scanning 1,000 of them per character would make
-    /// every encode quadratic for nothing.
-    scan_specials: Vec<(String, u32)>,
     /// The pre-tokenizer pattern.
     pattern: fancy_regex::Regex,
     /// The pre-tokenizer pattern with the digit-run arms replaced by one
@@ -250,18 +245,15 @@ impl TekkenBackend {
                 n_special, filled
             )));
         }
-        // The filler names are how mistral-common spells an undefined slot, so
-        // a file that leaves one blank is still described by the same rule.
-        for (rank, slot) in specials.iter_mut().enumerate() {
-            if slot.is_empty() {
-                *slot = format!("<SPECIAL_{}>", rank);
-                special_ids.insert(slot.clone(), rank as u32);
-            }
-        }
 
+        // Every special name is scanned, the `<SPECIAL_n>` placeholders
+        // included: `decode` emits a placeholder's own name for its id, so
+        // excluding them broke the round trip the tokenizer promises
+        // (`encode(decode([20])) != [20]`). One alternation over all of them is
+        // still a single linear regex pass; the old "quadratic" cost was from
+        // running `find` per name per iteration, which this replaced.
         let mut scan_specials: Vec<(String, u32)> = special_ids
             .iter()
-            .filter(|(name, _)| !name.starts_with("<SPECIAL_"))
             .map(|(name, id)| (name.clone(), *id))
             .collect();
         // Longest first so `[/INST]` wins over a shorter special that is a
@@ -313,7 +305,6 @@ impl TekkenBackend {
             ranks,
             specials,
             special_ids,
-            scan_specials,
             pattern,
             digit_run_pattern,
             scan_regex,
@@ -546,9 +537,28 @@ impl TekkenBackend {
     }
 }
 
-/// Whether `text` is a maximal run of `\p{N}` characters.
+/// Whether `text` is a maximal run of `\p{N}` characters, using the SAME
+/// Unicode class the pre-tokenizer pattern matches with.
+///
+/// `char::is_numeric` is Rust's Unicode version of the number categories, which
+/// disagrees with the `regex` crate's `\p{N}` table on 13 code points today
+/// (U+11DE0..=U+11DE9 and U+16FF4..=U+16FF6: newer Unicode, so std calls them
+/// numeric while the pattern does not). Asking the pattern's own class through
+/// `fancy-regex` for non-ASCII text keeps the fast path's digit arms exactly
+/// the set the slow arms matched.
 fn is_digit_run(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|ch| ch.is_numeric())
+    if text.is_empty() {
+        return false;
+    }
+    if text.is_ascii() {
+        return text.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    use std::sync::OnceLock;
+    static DIGIT_CLASS: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    let pattern = DIGIT_CLASS.get_or_init(|| {
+        fancy_regex::Regex::new(r"^\p{N}+$").expect("the digit class compiles")
+    });
+    pattern.is_match(text).unwrap_or(false)
 }
 
 /// The byte boundaries the two digit arms split a run of `L` digits at:
@@ -611,10 +621,14 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut bits = 0u32;
     let mut padding = 0usize;
     let mut seen_padding = false;
+    // The length check is over the SIGNIFICANT characters (whitespace is
+    // skipped above and must not count toward the multiple-of-4 rule).
+    let mut significant = 0usize;
     for byte in input.bytes() {
         if byte == b'\n' || byte == b'\r' || byte == b' ' || byte == b'\t' {
             continue;
         }
+        significant += 1;
         if byte == b'=' {
             seen_padding = true;
             padding += 1;
@@ -644,12 +658,15 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if padding > 2 {
         return Err(format!("base64 has {} padding characters", padding));
     }
-    // A non-empty input with no padding must be a whole number of 4-character
-    // groups; a padded one must end on a group boundary.
-    if !input.is_empty() && (input.len() % 4) != 0 {
+    if significant == 0 {
+        return Err("base64 is empty".to_string());
+    }
+    // The significant characters must be a whole number of 4-character
+    // groups; whitespace between them is ignored, as it is above.
+    if (significant % 4) != 0 {
         return Err(format!(
             "base64 length {} is not a multiple of 4",
-            input.len()
+            significant
         ));
     }
     if bits >= 6 {
@@ -677,7 +694,15 @@ mod tests {
             "{}/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots",
             home
         );
-        let entries = std::fs::read_dir(&snapshots).ok()?;
+        let entries = match std::fs::read_dir(&snapshots) {
+            Ok(entries) => entries,
+            Err(_) => {
+                eprintln!(
+                    "NemoChonk tekken snapshot absent; skipping published tokenizer tests"
+                );
+                return None;
+            }
+        };
         for entry in entries.flatten() {
             let path = entry.path().join("tekken.json");
             if path.exists() {
@@ -687,6 +712,7 @@ mod tests {
                 );
             }
         }
+        eprintln!("NemoChonk tekken snapshot absent; skipping published tokenizer tests");
         None
     }
 
@@ -695,12 +721,54 @@ mod tests {
         assert_eq!(decode_base64("AA==").unwrap(), vec![0u8]);
         assert_eq!(decode_base64("AQ==").unwrap(), vec![1u8]);
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello".to_vec());
+        // Whitespace between the characters is skipped and does NOT count
+        // toward the multiple-of-4 length rule.
+        assert_eq!(decode_base64("SGVs\nbG8=").unwrap(), b"Hello".to_vec());
+        assert_eq!(decode_base64(" SGVsbG8= \n").unwrap(), b"Hello".to_vec());
+        // An empty or whitespace-only string is not a base64 token.
+        assert!(decode_base64("").is_err());
+        assert!(decode_base64("  \n").is_err());
         // Strict: trailing garbage after the padding, a second padding run, a
         // non-multiple-of-4 length and a trailing partial group are refused.
         assert!(decode_base64("SGVsbG8=AAAA").is_err());
         assert!(decode_base64("SGVsbG8===").is_err());
         assert!(decode_base64("SGVsbG8").is_err());
         assert!(decode_base64("SGVsbG8=x").is_err());
+    }
+
+    /// Every special, including the 972 `<SPECIAL_n>` placeholders the
+    /// published file defines, round-trips through decode -> encode. The scan
+    /// used to exclude `<SPECIAL_n>`, so `encode(decode([20]))` was not `[20]`.
+    #[test]
+    fn test_placeholder_specials_round_trip() {
+        let Some(tok) = published() else { return };
+        for id in [20u32, 28, 500, 999] {
+            let text = tok.decode(&[id]).unwrap();
+            assert_eq!(tok.encode(&text).unwrap(), vec![id], "id {id} -> {text:?}");
+        }
+        let text = tok.decode(&[20, 28, 32, 34]).unwrap();
+        assert_eq!(tok.encode(&text).unwrap(), vec![20, 28, 32, 34]);
+    }
+
+    /// `is_digit_run` must use the SAME `\p{N}` class the pre-tokenizer
+    /// pattern matches with. Rust's `char::is_numeric` is a newer Unicode
+    /// version and disagrees on 13 code points (U+11DE0..=U+11DE9 and
+    /// U+16FF4..=U+16FF6); treating those as digits let the fast path split
+    /// text the slow arms never treated as digits.
+    #[test]
+    fn test_digit_run_matches_the_patterns_unicode_class() {
+        for cp in [
+            0x11DE0u32, 0x11DE1, 0x11DE2, 0x11DE3, 0x11DE4, 0x11DE5, 0x11DE6,
+            0x11DE7, 0x11DE8, 0x11DE9, 0x16FF4, 0x16FF5, 0x16FF6,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(c.is_numeric(), "std calls U+{cp:04X} numeric");
+            assert!(!is_digit_run(&c.to_string()), "U+{cp:04X}");
+        }
+        assert!(is_digit_run("123"));
+        assert!(is_digit_run("\u{0660}\u{0661}")); // Arabic-Indic digits
+        assert!(!is_digit_run("12a"));
+        assert!(!is_digit_run(""));
     }
 
     /// The 256 single-byte entries are required: `encode_piece` falls back to

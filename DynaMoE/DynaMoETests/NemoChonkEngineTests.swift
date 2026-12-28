@@ -238,7 +238,7 @@ final class NemoChonkEngineTests: XCTestCase {
         let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
         try JSONSerialization.data(withJSONObject: index)
             .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
-        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
         XCTAssertTrue(
             issues.contains(where: { $0.contains("resolves outside the snapshot directory") }),
             "\(issues)"
@@ -264,7 +264,7 @@ final class NemoChonkEngineTests: XCTestCase {
         let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
         try JSONSerialization.data(withJSONObject: index)
             .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
-        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
         XCTAssertEqual(issues, [], "\(issues)")
     }
 
@@ -299,7 +299,7 @@ final class NemoChonkEngineTests: XCTestCase {
         let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
         try JSONSerialization.data(withJSONObject: index)
             .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
-        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
         XCTAssertEqual(issues, [], "\(issues)")
 
         // The control: a link to a sibling of the snapshot is still refused.
@@ -309,7 +309,7 @@ final class NemoChonkEngineTests: XCTestCase {
         try Self.writeMinimalSafetensors(to: outside)
         try FileManager.default.removeItem(at: link)
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
-        let refused = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        let refused = NemoChonkPreflight.shardIssues(snapshotDir: snapshot)
         XCTAssertTrue(
             refused.contains(where: { $0.contains("resolves outside the snapshot directory") }),
             "\(refused)"
@@ -464,6 +464,144 @@ final class NemoChonkEngineTests: XCTestCase {
         ), "an empty name is not a call")
         XCTAssertTrue(NemoChonkReply.shouldFreeze(
             "[TOOL_CALLS]a[ARGS]{\"x\": 1}[TOOL_CALLS]b[ARGS]{\"y\": 2}", markers: markers
+        ))
+    }
+
+    // MARK: - The review at 569ba23
+
+    /// A malformed safetensors tensor entry is reported by name instead of
+    /// being skipped as if the shard were complete; both ends of `data_offsets`
+    /// are checked, and a missing index is a reported issue rather than nil.
+    func testShardIssuesRefusesMalformedTensorEntries() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let header = """
+        {"no_offsets": {"dtype": "F32", "shape": [1]},
+         "short_offsets": {"dtype": "F32", "shape": [1], "data_offsets": [0]},
+         "non_numeric": {"dtype": "F32", "shape": [1], "data_offsets": [0, "4"]},
+         "negative_start": {"dtype": "F32", "shape": [1], "data_offsets": [-4, 4]},
+         "inverted": {"dtype": "F32", "shape": [1], "data_offsets": [4, 0]},
+         "good": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+        """
+        var data = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+        data.append(contentsOf: header.utf8)
+        data.append(Data(count: 4))
+        try data.write(to: root.appendingPathComponent("shard.safetensors"))
+        let index: [String: Any] = ["weight_map": ["good": "shard.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = NemoChonkPreflight.shardIssues(snapshotDir: root)
+        for name in ["no_offsets", "short_offsets", "non_numeric", "negative_start", "inverted"] {
+            XCTAssertTrue(issues.contains(where: { $0.contains(name) }), "\(name): \(issues)")
+        }
+        XCTAssertFalse(issues.contains(where: { $0.contains("good") }), "\(issues)")
+
+        let empty = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: empty) }
+        XCTAssertFalse(
+            NemoChonkPreflight.shardIssues(snapshotDir: empty).isEmpty,
+            "a missing index must be reported, not nil"
+        )
+    }
+
+    /// The preflight's floor is the last prompt position's own logits, not two
+    /// reserved positions: with prompt 99 of context 100 the runner can still
+    /// generate one token. A prompt that fills the cache cannot, and an
+    /// `Int.min` context is refused rather than trapping.
+    func testThePreflightLeavesTheLastPositionUsable() throws {
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 98, contextLength: 100, requestedReplyTokens: 1
+            ), 1
+        )
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 1
+            ), 1,
+            "the last prompt position's logits are the first draw"
+        )
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 100, contextLength: 100, requestedReplyTokens: 1
+        ))
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 5
+            ), 1
+        )
+        XCTAssertEqual(
+            try NemoChonkPreflight.check(
+                promptTokens: 99, contextLength: 100, requestedReplyTokens: 0
+            ), 0
+        )
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 5, contextLength: Int.min, requestedReplyTokens: 1
+        ))
+        XCTAssertThrowsError(try NemoChonkPreflight.check(
+            promptTokens: 0, contextLength: 100, requestedReplyTokens: 1
+        ))
+    }
+
+    /// `dynamoe_nemochonk_device_off` wins over a cached device graph, and the
+    /// cache is only usable for the same snapshot at a sufficient context.
+    func testTheDeviceOptOutWinsOverACachedDeviceGraph() {
+        XCTAssertEqual(
+            CompletionEngine.nemoChonkDeviceOffKey, "dynamoe_nemochonk_device_off"
+        )
+        XCTAssertTrue(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/snap", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: true, cachedPath: "/snap", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ), "the opt-out must beat the cache")
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/snap", cachedContextLength: 1024,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: "/other", cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+        XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
+            deviceDisabled: false, cachedPath: nil, cachedContextLength: 4096,
+            snapshotPath: "/snap", contextLength: 2048
+        ))
+    }
+
+    /// A NemoChonk turn's reasoning may quote the system prompt's worked
+    /// `[TOOL_CALLS]` example; that is not a call attempt. A marker in the
+    /// answer still is, and an unterminated reasoning block hides everything
+    /// after it.
+    func testHasToolCallMarkupIgnoresNemoChonkThinking() {
+        let markers = NemoChonkPromptMarkers.familyDefault
+        let reasoning = markers.beginThink
+            + "The prompt shows " + markers.toolCalls + "example_function_name" + markers.args
+            + "{\"example_parameter_1\": \"value_1\"} but I do not need a tool."
+            + markers.endThink + "4"
+        XCTAssertFalse(
+            AgentHarness.shared.hasToolCallMarkup(in: reasoning, isNemoChonkModel: true),
+            "a [TOOL_CALLS] example inside reasoning is not a call attempt"
+        )
+        XCTAssertTrue(
+            AgentHarness.shared.hasToolCallMarkup(in: reasoning, isNemoChonkModel: false),
+            "the unscoped predicate still sees the raw marker"
+        )
+        XCTAssertTrue(AgentHarness.shared.hasToolCallMarkup(
+            in: markers.beginThink + "plan" + markers.endThink
+                + markers.toolCalls + "read_file" + markers.args + "{\"path\": \"/tmp/a\"}",
+            isNemoChonkModel: true
+        ))
+        XCTAssertFalse(AgentHarness.shared.hasToolCallMarkup(
+            in: markers.beginThink + "still thinking about " + markers.toolCalls + "x"
+                + markers.args + "{}",
+            isNemoChonkModel: true
         ))
     }
 }

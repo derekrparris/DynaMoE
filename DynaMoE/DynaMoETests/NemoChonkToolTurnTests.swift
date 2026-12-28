@@ -219,7 +219,10 @@ final class NemoChonkToolTurnTests: XCTestCase {
         XCTAssertTrue(turn.thinkingText.contains("read_file"), turn.thinkingText)
         XCTAssertTrue(turn.responseText.contains("<tool_call>"), turn.responseText)
         XCTAssertFalse(turn.responseText.contains("[TOOL_CALLS]"), "the v15 marker must be canonicalized")
-        XCTAssertEqual(turn.promptTokenIds, ids, "the result's prompt ids are the caller's")
+        // A text turn has no image span, so its expanded prompt IS the caller's.
+        // An image turn reports the expanded ids (see the vision gates); this
+        // pins the no-image case.
+        XCTAssertEqual(turn.promptTokenIds, ids, "a text turn's prompt ids are the caller's")
     }
 
     // MARK: - The continuation gate

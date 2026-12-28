@@ -3158,5 +3158,75 @@ mod tests {
         assert_eq!(map.lookup.len(), 129_280);
         assert_eq!(map.pad_id, 2);
     }
+
+    /// Mistral 5's consolidated sidecar names must be classified as sidecars,
+    /// not as backbone layers: `mtp_*` is Multi-Token Prediction and the
+    /// Pixtral tower's four prefixes are Vision.
+    #[test]
+    fn test_mistral5_sidecar_tensors_are_not_backbone_layers() {
+        for (name, expected) in [
+            ("mtp_layers.0.attention.wq.weight", "Multi-Token Prediction"),
+            ("mtp_linear.weight", "Multi-Token Prediction"),
+            ("mtp_norm.weight", "Multi-Token Prediction"),
+            ("vision_encoder.patch_conv.weight", "Vision"),
+            ("vision_encoder.transformer.layers.0.attention.wq.weight", "Vision"),
+            ("vision_language_adapter.w_in.weight", "Vision"),
+            ("patch_merger.merging_layer.weight", "Vision"),
+            ("pre_mm_projector_norm.weight", "Vision"),
+        ] {
+            let (category, layer, expert) = parse_layer_and_expert(name);
+            assert_eq!(category, expected, "{name}");
+            assert_eq!(layer, None, "{name}");
+            assert_eq!(expert, None, "{name}");
+        }
+    }
+
+    /// `build_engram_token_map` refuses a tekken tokenizer by name: it has no
+    /// HF `id_to_token` table to normalize, and a map from the wrong id space
+    /// would rehash every n-gram silently.
+    #[test]
+    fn test_build_engram_token_map_refuses_tekken() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        fn base64(bytes: &[u8]) -> String {
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+                out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(ALPHABET[(((b[1] & 0x0F) << 2) | (b[2] >> 6)) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(ALPHABET[(b[2] & 0x3F) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+        let vocab: Vec<serde_json::Value> = (0..256u32)
+            .map(|b| serde_json::json!({"rank": b, "token_bytes": base64(&[b as u8])}))
+            .collect();
+        let value = serde_json::json!({
+            "config": {"pattern": "\\S+", "default_num_special_tokens": 3},
+            "vocab": vocab,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>"},
+                {"rank": 1, "token_str": "<s>"},
+                {"rank": 2, "token_str": "</s>"}
+            ]
+        });
+        let tekken = TekkenBackend::from_value(&value).expect("minimal tekken");
+        let engine = DynaMoeTokenizer {
+            backend: TokenizerBackend::Tekken(tekken),
+            ordinary_backend: None,
+        };
+        let error = engine.build_engram_token_map(0, 0).unwrap_err();
+        let message = format!("{error}");
+        assert!(message.contains("tekken"), "{message}");
+        assert!(message.contains("tokenizer.json"), "{message}");
+    }
 }
 

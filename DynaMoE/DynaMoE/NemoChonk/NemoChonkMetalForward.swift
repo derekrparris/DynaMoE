@@ -441,11 +441,31 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
               let scaleBuffer = shardBuffers[scaleRef.shardIndex] else {
             throw NemoChonkMetalError.missingTensor("\(name): its shard is not mapped")
         }
+        // The same range check the straight-mapped path applies: this path used
+        // to read `ref.byteOffset` / `scaleRef.byteOffset` without checking them
+        // against the buffers at all, so a header that disagrees with its shard
+        // reached the dequantize kernel as an out-of-bounds GPU read.
+        try Self.checkRange(
+            name, offset: ref.byteOffset, length: ref.byteLength, in: weightBuffer
+        )
+        try Self.checkRange(
+            scaleName, offset: scaleRef.byteOffset, length: scaleRef.byteLength, in: scaleBuffer
+        )
         let rows = ref.shape[0]
         let columns = ref.shape[1]
-        let total = rows * columns
-        guard columns % 32 == 0, total > 0 else {
+        let (total, totalOverflow) = rows.multipliedReportingOverflow(by: columns)
+        guard !totalOverflow, columns % 32 == 0, total > 0 else {
             throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape), not a block-32 MXFP8 weight")
+        }
+        guard scaleRef.shape == [rows, columns / 32] else {
+            throw NemoChonkMetalError.unsupported(
+                "\(scaleName) is \(scaleRef.shape), expected [\(rows), \(columns / 32)]"
+            )
+        }
+        guard total <= Int(UInt32.max), columns <= Int(UInt32.max) else {
+            throw NemoChonkMetalError.unsupported(
+                "\(name) is \(ref.shape), past the kernel's 32-bit element count"
+            )
         }
         guard let output = device.makeBuffer(
             length: total * MemoryLayout<UInt16>.stride, options: .storageModeShared
@@ -529,6 +549,12 @@ nonisolated private final class FillResult: @unchecked Sendable {
 /// It conforms to `NemoChonkPositionForward`, so the turn runner, the prefix
 /// reuse rule and the chunked-prefill contracts are the SAME code the host
 /// graph runs under. What differs is only where the arithmetic happens.
+///
+/// The `@unchecked Sendable` conformance is backed by `executionLock`: every
+/// sequence entry point and the sequence state (`storedPositions`,
+/// `tokenHistory`) are guarded, and single-flight keeps turns apart. The
+/// diagnostic properties (`stageTiming`, `timeline`, `routerSelections`, the
+/// A/B toggles) are read/written between turns.
 nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, @unchecked Sendable {
     /// The widest prefill block: the block GEMV kernel keeps one accumulator
     /// pair per position, named rather than indexed, so the width is a kernel
@@ -540,11 +566,26 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public let commandQueue: MTLCommandQueue
     public let weights: NemoChonkDeviceWeights
     public let positionLimit: Int
-    public private(set) var storedPositions: Int = 0
+    /// Serializes every sequence operation and state read. The turn runner drives
+    /// this executor from one detached task and single-flight keeps turns apart,
+    /// but the `@unchecked Sendable` conformance used to be backed by nothing at
+    /// all: the lock is what makes it honest.
+    private let executionLock = NSRecursiveLock()
+    private var _storedPositions: Int = 0
+    public var storedPositions: Int {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return _storedPositions
+    }
     /// The token ids this sequence forwarded, one per position. The authority
     /// `reusablePrefix` compares a prompt against, exactly as the host's
     /// `NemoChonkSequenceState.tokenHistory` is.
-    public private(set) var tokenHistory: [Int] = []
+    private var _tokenHistory: [Int] = []
+    public var tokenHistory: [Int] {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return _tokenHistory
+    }
 
     private let pipelines: [String: MTLComputePipelineState]
 
@@ -1108,6 +1149,19 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 "n_kv_heads \(config.nKVHeads): the store-rows kernel assumes one KV head"
             )
         }
+        // The router's staging is `2 * numExperts` floats plus the cross-warp
+        // reduction (32 keys + 32 indices), which for `num_experts >= 4,065`
+        // exceeds the 32,768-byte threadgroup limit most Apple GPUs enforce.
+        // The config allows up to 65,536 experts, so refuse the device graph
+        // here rather than encode a dispatch Metal API validation rejects.
+        let routerStagingBytes = Self.routerStagingBytes(numExperts: config.moe.numExperts)
+        guard routerStagingBytes <= device.maxThreadgroupMemoryLength else {
+            throw NemoChonkMetalError.unsupported(
+                "the router's threadgroup staging (\(routerStagingBytes) bytes for "
+                    + "\(config.moe.numExperts) experts) exceeds this device's "
+                    + "\(device.maxThreadgroupMemoryLength)-byte limit"
+            )
+        }
         for (label, width) in [
             ("dim", config.dim), ("hidden_dim", config.hiddenDim),
             ("head_dim", config.headDim), ("dsa.head_dim", config.dsa.headDim),
@@ -1474,6 +1528,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         (bytes + 15) / 16 * 16
     }
 
+    /// Threadgroup staging the MoE router needs for `numExperts`:
+    /// `2 * numExperts` floats plus the 32 keys + 32 indices cross-warp
+    /// reduction, rounded to the device's 16-byte granularity. At 4,065
+    /// experts this is 32,768 bytes, which is the limit most Apple GPUs
+    /// enforce; `init` refuses the device graph above that.
+    static func routerStagingBytes(numExperts: Int) -> Int {
+        threadgroupBytes(2 * max(0, numExperts) * MemoryLayout<Float>.stride + 64 * 4)
+    }
+
     /// Byte offset of one position's copy of a `width`-wide vector in a
     /// slot-major working buffer. The same rule `DeepSeekV41`'s workspace
     /// applies, so a slot index out of range clamps rather than reading a
@@ -1787,9 +1850,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// command buffer error by name rather than ignoring it: a zero that never
     /// ran would leave the previous sequence's state in place.
     public func reset() {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         drainCommittedOrLog()
-        storedPositions = 0
-        tokenHistory.removeAll(keepingCapacity: true)
+        _storedPositions = 0
+        _tokenHistory.removeAll(keepingCapacity: true)
         replayCursor = 0
         routerBuffer = nil
         routerSelections.removeAll()
@@ -1820,8 +1885,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Internal rather than private so `NemoChonkDeviceResumeTests` can pin
     /// the state it drops without provoking a GPU error.
     func invalidateSequence() {
-        storedPositions = 0
-        tokenHistory.removeAll(keepingCapacity: true)
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        _storedPositions = 0
+        _tokenHistory.removeAll(keepingCapacity: true)
         replayCursor = 0
         routerBuffer = nil
         routerSelections.removeAll()
@@ -1845,6 +1912,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func installExpertArena(
         capacity: Int, shardURLs: [URL]
     ) throws {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         guard let geometry = NemoChonkExpertSlotGeometry.make(config: config) else {
             throw NemoChonkArenaError.noSlotBuffer
         }
@@ -1872,6 +1941,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// Removes the arena; the routed experts fall back to the shard mappings.
     public func removeExpertArena() {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         expertArena = nil
         arenaReader = nil
     }
@@ -1903,13 +1974,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// The same rule the host sequence state applies, for the same reason: the
     /// token history is the authority, and the answer is either the WHOLE
     /// stored sequence or nothing, because the GDP recurrence cannot be
-    /// unwound.
+    /// unwound. A prompt that is EXACTLY the stored sequence returns 0 (the
+    /// last prompt position is always run, and skipping the rest would need an
+    /// exact rewind the product state cannot provide); a longer prompt whose
+    /// prefix is the stored sequence returns `stored`.
     public func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
-        let stored = storedPositions
-        guard stored > 0, tokenHistory.count == stored else { return 0 }
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        let stored = _storedPositions
+        guard stored > 0, _tokenHistory.count == stored else { return 0 }
         let cap = max(0, min(proposedPrefix, stored, promptTokenIds.count - 1))
         guard cap == stored else { return 0 }
-        for index in 0..<stored where tokenHistory[index] != promptTokenIds[index] {
+        for index in 0..<stored where _tokenHistory[index] != promptTokenIds[index] {
             return 0
         }
         return stored
@@ -1917,12 +1993,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// Only the no-op target is exact: the GDP recurrence cannot be unwound.
     public func rollbackIsExact(to positions: Int) -> Bool {
-        positions == storedPositions
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return positions == _storedPositions
     }
 
     /// A shorter target is not reachable exactly, so this is `reset()`.
     public func rollback(to positions: Int) {
-        guard positions == storedPositions else {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        guard positions == _storedPositions else {
             reset()
             return
         }
@@ -1930,9 +2010,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// Runs one position and returns its logits.
     public func forwardToken(_ token: Int, position: Int) throws -> [Float] {
-        guard position == storedPositions else {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        guard position == _storedPositions else {
             throw NemoChonkForwardError.unsupported(
-                "position \(position) is not the sequence tail \(storedPositions)"
+                "position \(position) is not the sequence tail \(_storedPositions)"
             )
         }
         guard position < positionLimit else {
@@ -1959,9 +2041,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// position and the token history advance, and `lastHidden` is kept. Only
     /// the head and its readback are skipped.
     public func forwardTokenWithoutHead(_ token: Int, position: Int) throws {
-        guard position == storedPositions else {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        guard position == _storedPositions else {
             throw NemoChonkForwardError.unsupported(
-                "position \(position) is not the sequence tail \(storedPositions)"
+                "position \(position) is not the sequence tail \(_storedPositions)"
             )
         }
         guard position < positionLimit else {
@@ -1979,9 +2063,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func forwardEmbeddingRowWithoutHead(
         _ row: [Float], token: Int, position: Int
     ) throws {
-        guard position == storedPositions else {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        guard position == _storedPositions else {
             throw NemoChonkForwardError.unsupported(
-                "position \(position) is not the sequence tail \(storedPositions)"
+                "position \(position) is not the sequence tail \(_storedPositions)"
             )
         }
         guard position < positionLimit else {
@@ -2006,9 +2092,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func forwardEmbeddingRow(
         _ row: [Float], token: Int, position: Int
     ) throws -> [Float] {
-        guard position == storedPositions else {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        guard position == _storedPositions else {
             throw NemoChonkForwardError.unsupported(
-                "position \(position) is not the sequence tail \(storedPositions)"
+                "position \(position) is not the sequence tail \(_storedPositions)"
             )
         }
         guard position < positionLimit else {
@@ -2043,6 +2131,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func forwardBlock(
         tokens: [Int], rows: [Int: [Float]] = [:], needsLogits: Bool = true
     ) throws -> [Float]? {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         guard !tokens.isEmpty else {
             throw NemoChonkForwardError.unsupported("a block of zero positions")
         }
@@ -2051,15 +2141,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 "a block of \(tokens.count) positions exceeds the kernel's \(Self.maxBlockSlots)"
             )
         }
-        guard storedPositions + tokens.count <= positionLimit else {
+        guard _storedPositions <= positionLimit - tokens.count else {
             throw NemoChonkForwardError.unsupported(
-                "a block at \(storedPositions) of \(tokens.count) is past the provisioned limit \(positionLimit)"
+                "a block at \(_storedPositions) of \(tokens.count) is past the provisioned limit \(positionLimit)"
             )
         }
         for token in tokens where token < 0 || token >= config.vocabSize {
             throw NemoChonkForwardError.unsupported("token id \(token) is outside the vocabulary")
         }
-        for (slot, row) in rows where slot < 0 || slot >= tokens.count {
+        for (slot, _) in rows where slot < 0 || slot >= tokens.count {
             throw NemoChonkForwardError.unsupported(
                 "an image row at block slot \(slot) is outside the block"
             )
@@ -2081,7 +2171,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         tokens: [Int], rows: [Int: [Float]], head: Bool
     ) throws -> [Float]? {
         let slots = tokens.count
-        let base = storedPositions
+        let base = _storedPositions
         let positions = (0..<slots).map { base + $0 }
         _ = try beginEncoding()
         do {
@@ -2119,8 +2209,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let lastSlot = Self.slotOffset(slots - 1, width: config.dim)
         lastHidden = readBack(hidden, count: config.dim, offset: lastSlot)
         let output = head ? readBack(logits, count: config.vocabSize) : nil
-        storedPositions = base + slots
-        tokenHistory.append(contentsOf: tokens)
+        _storedPositions = base + slots
+        _tokenHistory.append(contentsOf: tokens)
         return output
     }
 
@@ -3394,8 +3484,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // scores + keys (2 * numExperts floats), then the cross-warp
         // reduction: 32 floats of keys and 32 uints of indices. The staging is
         // per THREADGROUP, so batching the block does not multiply it.
-        let routerStaging = Self.threadgroupBytes(
-            2 * moe.numExperts * MemoryLayout<Float>.stride + 64 * 4)
+        let routerStaging = Self.routerStagingBytes(numExperts: moe.numExperts)
         if usesPerPositionRouter {
             // The old schedule: one dispatch of one threadgroup per position,
             // the three slot-major buffers addressed by a buffer offset.

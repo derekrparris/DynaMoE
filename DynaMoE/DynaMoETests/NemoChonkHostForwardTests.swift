@@ -10,7 +10,8 @@
 //  directly. It shares no code with `NemoChonkForward.swift`, so this is a
 //  comparison between two implementations rather than a graph against itself.
 //
-//  The dump is `/tmp/nemochonk_host_goldens.json`, written beside the snapshot.
+//  The dump is `/tmp/nemochonk_host_goldens.json`, the default `--out` of
+//  `Tools/nemochonk_goldens.py` (NOT beside the snapshot).
 //  Every case SKIPS when it is absent: the comparison is real and was run, but
 //  nothing here re-proves it on a machine without the dump.
 //
@@ -41,6 +42,8 @@
 //    * logits: argmax and the top-5 SET exact, max abs <= 0.5, mean <= 0.08
 //    * hidden row: max abs <= 0.7, mean <= 0.08
 //    * block 0 (fresh state): streams within 2 BF16 ULPs (max abs <= 0.02)
+//    * all 40 blocks: streams' relative RMS difference <= 0.10 (measured worst
+//      3.4% at block 35; the model is chaotic so the absolute drift grows)
 //    * block 0 GDP stages: conv/alpha/beta <= 1e-4, out <= 1e-5,
 //      gated <= 4e-3 (one BF16 ULP at magnitude ~0.8)
 //    * router: symmetric difference <= 2 experts per block (near-ties swap),
@@ -137,10 +140,34 @@ final class NemoChonkHostForwardTests: XCTestCase {
         var total: Float = 0
         for i in 0..<n {
             let d = abs(actual[i] - expected[i])
-            worst = max(worst, d)
+            worst = nemoWorstMagnitude(worst, d)
             total += d
         }
         return (worst, n > 0 ? total / Float(n) : 0)
+    }
+
+    /// Root-mean-square difference relative to the expected arm's RMS.
+    ///
+    /// The absolute bars in this file are calibrated for block 0 (fresh state);
+    /// the model is chaotic, so the residual streams' absolute drift grows with
+    /// depth (max abs up to ~1.25 by block 39 on the published dump) while
+    /// their relative error stays under 4%. A wrong numeric rule moves the
+    /// relative error by orders of magnitude. NaN in either arm is returned as
+    /// NaN so the assertion fails.
+    private func relativeRMS(_ actual: [Float], _ expected: [Float]) -> Float {
+        let n = min(actual.count, expected.count)
+        guard n > 0 else { return .nan }
+        var difference: Float = 0
+        var reference: Float = 0
+        for i in 0..<n {
+            let d = actual[i] - expected[i]
+            if d.isNaN || expected[i].isNaN { return .nan }
+            difference += d * d
+            reference += expected[i] * expected[i]
+        }
+        let denominator = sqrtf(reference / Float(n))
+        guard denominator > 0 else { return sqrtf(difference / Float(n)) }
+        return sqrtf(difference / Float(n)) / denominator
     }
 
     /// One replay of the reference's token sequence, checked against every
@@ -204,6 +231,28 @@ final class NemoChonkHostForwardTests: XCTestCase {
         let expectedBlock0 = try XCTUnwrap(expectedBlocks[0]["streams"] as? [NSNumber]).map { $0.floatValue }
         let block0Diff = absDiff(block0, expectedBlock0)
         XCTAssertLessThanOrEqual(block0Diff.max, 0.02, "block 0 streams: max abs diff \(block0Diff.max)")
+
+        // 3a. EVERY block, not only block 0: the dump carries the three
+        //     residual streams after all 40 blocks and the header promises
+        //     that coverage. The bar is relative because the model is chaotic
+        //     (measured worst relative RMS 3.4% at block 35); a wrong rule
+        //     moves it far past 10%.
+        XCTAssertEqual(expectedBlocks.count, 40, "the dump must carry 40 blocks")
+        for block in 0..<expectedBlocks.count {
+            let expectedStreams = try XCTUnwrap(
+                expectedBlocks[block]["streams"] as? [NSNumber],
+                "the dump's block \(block) has no streams"
+            ).map { $0.floatValue }
+            let actualStreams = try XCTUnwrap(
+                captured[block], "block \(block) did not complete"
+            )
+            let relative = relativeRMS(actualStreams, expectedStreams)
+            XCTAssertFalse(relative.isNaN, "block \(block) produced a NaN")
+            XCTAssertLessThanOrEqual(
+                relative, 0.10,
+                "block \(block) streams: relative RMS \(relative)"
+            )
+        }
 
         // 3b. Block 0's GDP stages, the finest localization the dump holds.
         let stages = try XCTUnwrap(
@@ -287,8 +336,8 @@ final class NemoChonkHostForwardTests: XCTestCase {
             XCTAssertEqual(actual, selected, "block \(block) indexer selection")
         }
 
-        // Diagnostic capture: written beside the dump so a mismatch can be
-        // compared block by block in Python. String keys only --
+        // Diagnostic capture: written beside the dump (at /tmp/nc_swift_capture.json)
+        // so a mismatch can be compared block by block in Python. String keys only --
         // JSONSerialization rejects an Int-keyed dictionary.
         var routers: [String: Any] = [:]
         for (block, selection) in forward.routerSelections {

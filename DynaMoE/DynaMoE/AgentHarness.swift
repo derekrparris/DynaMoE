@@ -32,7 +32,7 @@ public struct ToolDefinition: Codable, Equatable, Sendable {
     }
 }
 
-public struct ParsedToolCall: Equatable {
+public nonisolated struct ParsedToolCall: Equatable {
     public let name: String
     public let arguments: [String: Any]
     public let rawArguments: String
@@ -43,7 +43,7 @@ public struct ParsedToolCall: Equatable {
     }
 }
 
-public struct AnyCodable: Codable, Equatable, @unchecked Sendable {
+public nonisolated struct AnyCodable: Codable, Equatable, @unchecked Sendable {
     public let value: Any
 
     public init(_ value: Any) {
@@ -5887,13 +5887,27 @@ public final class AgentHarness {
     /// unloaded-tool notice). Shared by `buildSystemPrompt` and
     /// `refreshingLoadedToolsSection(inPrompt:)` so a mid-run refresh renders
     /// byte-identical text to a freshly built prompt.
-    public func buildToolsSection(mode: AgentMode = .code) -> String {
+    public func buildToolsSection(mode: AgentMode = .code, isNemoChonkModel: Bool = false) -> String {
         var prompt = "# Tools\n\nOnly the following functions are currently loaded and callable:\n\n<tools>\n"
         let toolSchemaEncoder = JSONEncoder()
         toolSchemaEncoder.outputFormatting = [.sortedKeys]
         for tool in availableToolDefinitions(mode: mode) {
             if let data = try? toolSchemaEncoder.encode(tool),
-               let jsonStr = String(data: data, encoding: .utf8) {
+               var jsonStr = String(data: data, encoding: .utf8) {
+                // Tool metadata (names, descriptions, schema strings) can come
+                // from an MCP server or an API client. Mistral 5 Nano's tekken
+                // tokenizer special-tokenizes marker literals anywhere in the
+                // prompt, so a literal `[IMG]` in a description would make
+                // every later turn fail the placeholder-count check and a
+                // `[TOOL_CALLS]` would forge a call. The system turn itself
+                // stays verbatim (the family's own instructions spell a
+                // worked example), so the untrusted copy is neutralized here,
+                // at its source.
+                if isNemoChonkModel {
+                    jsonStr = NemoChonkPrompt().escaped(
+                        jsonStr, includingImagePlaceholder: true
+                    )
+                }
                 prompt += jsonStr + "\n"
             }
         }
@@ -6112,7 +6126,9 @@ public final class AgentHarness {
     /// block still omitted it (observed live: the model burned 500+ tokens never
     /// committing to a call). Returns the prompt unchanged when it carries no tools
     /// section (non-agent chat) or the rendered section already matches the registry.
-    public func refreshingLoadedToolsSection(inPrompt prompt: String, mode: AgentMode = .code) -> String {
+    public func refreshingLoadedToolsSection(
+        inPrompt prompt: String, mode: AgentMode = .code, isNemoChonkModel: Bool = false
+    ) -> String {
         let sectionMarker = "# Tools\n\nOnly the following functions are currently loaded and callable:"
         guard let toolsStart = prompt.range(of: sectionMarker)?.lowerBound else { return prompt }
         // This heading is a STRUCTURAL anchor, not just prose: it is where the
@@ -6126,7 +6142,9 @@ public final class AgentHarness {
         // `mode` must travel with the refresh: rebuilding the block from the
         // unfiltered registry would hand a plan-mode turn its write tools back
         // on the very next agent step.
-        let refreshed = String(prompt[..<toolsStart]) + buildToolsSection(mode: mode) + "\n" + heading + String(prompt[headingRange.upperBound...])
+        let refreshed = String(prompt[..<toolsStart])
+            + buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
+            + "\n" + heading + String(prompt[headingRange.upperBound...])
         if refreshed == prompt { return prompt }
         print("🔄 [TOOLS] tool block changed since this prompt was built — rewriting system tools section (loaded=\(loadedTools.count))")
         return refreshed
@@ -6217,7 +6235,13 @@ public final class AgentHarness {
         var prompt = AgentHarness.formattedDateTimeContext(date: currentDate) + "\n\n"
         let cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanBase.isEmpty {
-            prompt += cleanBase + "\n\n"
+            // The base system can carry client/user text; for Mistral 5 Nano
+            // its marker literals are neutralized before they are joined to the
+            // family's own instructions.
+            let safeBase = isNemoChonkModel
+                ? NemoChonkPrompt().escaped(cleanBase, includingImagePlaceholder: true)
+                : cleanBase
+            prompt += safeBase + "\n\n"
         }
         prompt += """
         # Subagent Role
@@ -6227,11 +6251,14 @@ public final class AgentHarness {
         The coordinator owns the conversation with the user; you do not. Work only on the task you were given, with the tools listed below, and return a report the coordinator can use. Do not ask the user questions and do not wait for approval you cannot receive.
 
         """
-        prompt += workerWorkspaceSection()
+        let workspaceSection = workerWorkspaceSection()
+        prompt += isNemoChonkModel
+            ? NemoChonkPrompt().escaped(workspaceSection, includingImagePlaceholder: true)
+            : workspaceSection
         if mode == .plan {
             prompt += PlanModePolicy.directive(toolNames: availableToolDefinitions(mode: mode).map { $0.function.name }) + "\n\n"
         }
-        prompt += buildToolsSection(mode: mode)
+        prompt += buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
         prompt += Self.workerToolCallSyntaxSection(
             isLingModel: isLingModel,
             isGemma4Model: isGemma4Model,
@@ -6572,6 +6599,9 @@ public final class AgentHarness {
         if cleanBase.isEmpty {
             cleanBase = "You are an expert AI software engineering and reasoning assistant with direct access to local macOS development tools."
         }
+        if isNemoChonkModel {
+            cleanBase = NemoChonkPrompt().escaped(cleanBase, includingImagePlaceholder: true)
+        }
 
         var prompt = ""
 
@@ -6591,7 +6621,7 @@ public final class AgentHarness {
             ) + "\n\n"
         }
 
-        prompt += buildToolsSection(mode: mode)
+        prompt += buildToolsSection(mode: mode, isNemoChonkModel: isNemoChonkModel)
 
         // The heading is always present; only the body follows the master
         // switch. See `subagentPolicyHeading` for why it cannot be omitted.
@@ -6605,7 +6635,11 @@ public final class AgentHarness {
         // past it also keeps the "refreshed == freshly built" invariant true.
         let skillsSection = buildSkillsSection()
         if !skillsSection.isEmpty {
-            prompt += "\n\n" + skillsSection
+            // Skill names and descriptions come from files on disk; for Mistral
+            // 5 Nano they cross the same marker neutralization as tool metadata.
+            prompt += "\n\n" + (isNemoChonkModel
+                ? NemoChonkPrompt().escaped(skillsSection, includingImagePlaceholder: true)
+                : skillsSection)
         }
 
         // Where this conversation's tools run. Deliberately AFTER the skills
@@ -6618,7 +6652,10 @@ public final class AgentHarness {
         // did (`workerWorkspaceSection`). With a directory per conversation the
         // model cannot infer it, and a wrong guess costs a failed shell_run.
         if let workspace = workingDirectory {
-            prompt += Self.workspaceSection(for: workspace)
+            let section = Self.workspaceSection(for: workspace)
+            prompt += isNemoChonkModel
+                ? NemoChonkPrompt().escaped(section, includingImagePlaceholder: true)
+                : section
         }
 
         // The local prompt is assembled here rather than by
@@ -7333,14 +7370,21 @@ public final class AgentHarness {
     /// matched none of the four markers, and the turn ended as prose with the
     /// action never taken. The marker is one added token no other family emits,
     /// so asking unconditionally costs nothing.
-    public func hasToolCallMarkup(in text: String) -> Bool {
-        text.contains(StreamingToolParser.qwenToolCallOpen)
-            || text.contains(StreamingToolParser.qwenFunctionOpen)
-            || text.contains(StreamingToolParser.llamaTagOpen)
-            || text.contains(StreamingToolParser.gemmaToolCallOpen)
-            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
-            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
-            || text.contains(NemoChonkPromptMarkers.familyDefault.toolCalls)
+    nonisolated public func hasToolCallMarkup(in text: String, isNemoChonkModel: Bool = false) -> Bool {
+        // A NemoChonk turn's `[THINK]` reasoning may quote the system prompt's
+        // worked `[TOOL_CALLS]` example; only the text outside the reasoning
+        // block counts as a call attempt. `NemoChonkReply.shouldFreeze` applies
+        // the same rule.
+        let scanned = isNemoChonkModel
+            ? NemoChonkReply.textOutsideThinking(in: text)
+            : text
+        return scanned.contains(StreamingToolParser.qwenToolCallOpen)
+            || scanned.contains(StreamingToolParser.qwenFunctionOpen)
+            || scanned.contains(StreamingToolParser.llamaTagOpen)
+            || scanned.contains(StreamingToolParser.gemmaToolCallOpen)
+            || scanned.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
+            || scanned.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
+            || scanned.contains(NemoChonkPromptMarkers.familyDefault.toolCalls)
     }
 
     /// Response text with every `<tool_call>…</tool_call>` block removed, so callers can

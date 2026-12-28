@@ -125,7 +125,8 @@ final class NemoChonkVisionGateTests: XCTestCase {
     }
 
     private func request(
-        promptIds: [UInt32], prompt: String, images: [TurnImage], maxTokens: Int
+        promptIds: [UInt32], prompt: String, images: [TurnImage], maxTokens: Int,
+        carriedImageSpans: [TurnImageSpan] = []
     ) -> CompletionTurnRequest {
         CompletionTurnRequest(
             promptTokenIds: promptIds,
@@ -140,7 +141,8 @@ final class NemoChonkVisionGateTests: XCTestCase {
             ),
             agentToolsEnabled: false,
             thinkingEnabled: true,
-            images: images
+            images: images,
+            imageSpans: carriedImageSpans
         )
     }
 
@@ -280,6 +282,57 @@ final class NemoChonkVisionGateTests: XCTestCase {
         print("🔎 [nemochonk vision] before/after: \(result.rawDecodedText)")
         let answer = result.rawDecodedText.lowercased()
         XCTAssertTrue(answer.contains("green"), "the image is green: \(result.rawDecodedText)")
+    }
+
+    /// An image turn reports its EXPANDED prompt ids (the list its image spans
+    /// index), and a continuation that splices those ids and carries the spans
+    /// runs without being re-expanded -- the path ContentView takes after every
+    /// answer, tool call, loop guard and action nudge.
+    ///
+    /// Before this the result reported the caller's unexpanded placeholder
+    /// prompt while the spans indexed the expanded one, so every continuation
+    /// of an image turn failed with `spanTokenMismatch`/`spanRangeInvalid`.
+    func testAnImageTurnContinuesFromItsExpandedPrompt() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let snapshot = try snapshot()
+        let engine = try configure(snapshot)
+        defer { unconfigure(); _ = engine }
+        let tokenizer = try tokenizer(snapshot)
+        let prompt = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+            + "[INST][IMG]What colour is this image? Answer with one word.[/INST]"
+        let ids = try tokenizer.encode(text: prompt)
+        let image = solidImage(side: 56, r: 255, g: 0, b: 0)
+        let first = try await runTurn(request(
+            promptIds: ids, prompt: prompt, images: [image], maxTokens: 1
+        ))
+        print("🔎 [nemochonk vision continuation] prompt ids \(first.promptTokenIds.count) "
+            + "(caller \(ids.count)), spans \(first.imageSpans.map { "\($0.range)" })")
+        XCTAssertGreaterThan(
+            first.promptTokenIds.count, ids.count,
+            "an image turn must report the EXPANDED prompt: "
+                + "\(first.promptTokenIds.count) vs \(ids.count)"
+        )
+        XCTAssertEqual(first.imageSpans.count, 1)
+        let span = try XCTUnwrap(first.imageSpans.first)
+        XCTAssertTrue(
+            span.range.upperBound <= first.promptTokenIds.count,
+            "the span \(span.range) must index the reported "
+                + "\(first.promptTokenIds.count)-token prompt"
+        )
+        // What ContentView's splice does on the next step: the reported prompt,
+        // the generated ids, then a follow-up suffix, carrying the spans.
+        let followUp = try tokenizer.encode(text: "\nAnything else?")
+        let continuation = first.promptTokenIds + first.generatedTokenIds + followUp
+        let second = try await runTurn(request(
+            promptIds: continuation, prompt: prompt, images: [image],
+            maxTokens: 1, carriedImageSpans: first.imageSpans
+        ))
+        XCTAssertEqual(second.imageSpans.count, 1, "the carried span survives the continuation")
+        XCTAssertEqual(
+            second.imageSpans.first?.range, span.range, "the span stays where it was"
+        )
     }
 
     // MARK: - The wire-level gates
