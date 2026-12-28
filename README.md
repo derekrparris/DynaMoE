@@ -207,6 +207,8 @@ The engine refuses the family by name when the runtime cannot serve a request (n
 
 DynaMoE includes a full native developer agent harness operating directly within macOS and Apple Silicon Metal:
 
+The harness's tool loop guards are progress-aware: a successful call, including polling the same build/test status command again and again, is never counted as a repeat, and a successful edit clears the failure counters, so long build + run + tests cycles are not cut off. A run stops only on repeated failing calls, a failure streak with no progress, degenerate empty-argument calls, or the step budget.
+
 ```mermaid
 flowchart TD
     UserQuery[User Prompt / Coding Task] --> Coordinator[Coordinator Agent: AgentHarness]
@@ -523,7 +525,7 @@ A `400` carrying `"code": "context_length_exceeded"` means the machine's KV budg
 
 DynaMoE runs local weights by default, but it can also connect to a remote inference provider and drive chat turns against it. **Synthetic** ships built in; **Add Provider…** in Settings registers any other OpenAI-compatible endpoint at runtime. A connected provider's models appear in the chat model picker under **Cloud Models**, next to the local and system-on-device entries.
 
-Cloud turns run through the provider's OpenAI-compatible chat-completions API. With **Agent Tools** on (the default), a turn uses the provider's **native function calling**: the loaded tool schemas ride each request, streamed `tool_calls` execute through the same harness as a local turn (HITL approvals, Turbo Mode, the repeated/failed-call loop guards, and the subagent report relay), and the run ends when the model answers, calls `complete`, or exhausts the agent step budget (turned off entirely by the Agent & Tools **No limit** switch). With Agent Tools off, the same backend runs plain chat.
+Cloud turns run through the provider's OpenAI-compatible chat-completions API. With **Agent Tools** on (the default), a turn uses the provider's **native function calling**: the loaded tool schemas ride each request, streamed `tool_calls` execute through the same harness as a local turn (HITL approvals, Turbo Mode, the progress-aware repeated/failed-call loop guards, and the subagent report relay), and the run ends when the model answers, calls `complete`, or exhausts the agent step budget (turned off entirely by the Agent & Tools **No limit** switch). With Agent Tools off, the same backend runs plain chat.
 
 Grammar masking, JetSpec, local KV prefix caching, KV precision, and the memory/SSD controls do not apply to a cloud turn. Switching to a cloud model releases any resident weights engine (the same principle as the Apple on-device model), so the RAM budget is not held by a backend that will not use it.
 

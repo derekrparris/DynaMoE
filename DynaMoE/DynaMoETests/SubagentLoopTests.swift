@@ -726,9 +726,10 @@ final class SubagentLoopTests: XCTestCase {
             name: "file_write",
             arguments: ["path": target.path, "content": "nope"]
         )
+        let repeatLimit = AgentHarness.shared.loopGuardLimits.repeatedToolCallLimit
 
         let backend = ScriptedBackend(turns: [
-            .init(text: "trying", calls: [withheld, withheld, withheld, withheld])
+            .init(text: "trying", calls: Array(repeating: withheld, count: repeatLimit))
         ])
         let context = try makeContext(workspace: workspace, tools: ["complete"])
 
@@ -747,6 +748,96 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertEqual(outcome.status, .blocked)
         XCTAssertTrue(outcome.error?.contains("loop guard") == true, outcome.error ?? "no error")
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    /// Polling the same read again and again is how an agent checks on a
+    /// long-running build or test run; it must not be charged as a repeat.
+    func testRepeatedSuccessfulStatusPollsDoNotBlockTheRun() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let file = workspace.appendingPathComponent("Build.log")
+        try "still building".write(to: file, atomically: true, encoding: .utf8)
+
+        let poll = readCall(file.path)
+        let backend = ScriptedBackend(turns: [
+            .init(text: "Checking.", calls: Array(repeating: poll, count: 12)),
+            .init(text: "", calls: [completeCall("Build finished.")])
+        ])
+        let context = try makeContext(workspace: workspace, tools: ["file_read", "complete"])
+
+        let outcome = await HeadlessAgentLoop().run(
+            input: input(budget: AgentBudget(
+                maxSteps: 4,
+                maxCompletionTokens: 4_000,
+                maxWallClockSeconds: 60,
+                maxCostUSD: nil
+            )),
+            backend: backend,
+            context: context,
+            emit: { _ in }
+        )
+
+        XCTAssertEqual(outcome.status, .completed, outcome.error ?? "")
+        XCTAssertEqual(outcome.report?.summary, "Build finished.")
+    }
+
+    /// The loop the guard still exists for: the same failing call over and over
+    /// with no progress between them.
+    func testRepeatedIdenticalFailingCallBlocksTheRun() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let missing = readCall(workspace.appendingPathComponent("DoesNotExist.txt").path)
+        let repeatLimit = AgentHarness.shared.loopGuardLimits.repeatedToolCallLimit
+
+        let backend = ScriptedBackend(turns: [
+            .init(text: "Reading.", calls: Array(repeating: missing, count: repeatLimit))
+        ])
+        let context = try makeContext(workspace: workspace, tools: ["file_read", "complete"])
+
+        let outcome = await HeadlessAgentLoop().run(
+            input: input(budget: AgentBudget(
+                maxSteps: 4,
+                maxCompletionTokens: 4_000,
+                maxWallClockSeconds: 60,
+                maxCostUSD: nil
+            )),
+            backend: backend,
+            context: context,
+            emit: { _ in }
+        )
+
+        XCTAssertEqual(outcome.status, .blocked)
+        XCTAssertTrue(outcome.error?.contains("loop guard") == true, outcome.error ?? "no error")
+        XCTAssertTrue(outcome.error?.contains("repeated") == true, outcome.error ?? "no error")
+    }
+
+    /// Degenerate empty-argument calls stop the run through the same rule the
+    /// in-app loops use.
+    func testTwoEmptyArgumentCallsBlockTheRun() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let empty = AgentToolCall(name: "complete", arguments: [:])
+        let emptyLimit = AgentHarness.shared.loopGuardLimits.emptyToolCallLimit
+
+        let backend = ScriptedBackend(turns: [
+            .init(text: "Trying.", calls: Array(repeating: empty, count: emptyLimit))
+        ])
+        let context = try makeContext(workspace: workspace, tools: ["complete"])
+
+        let outcome = await HeadlessAgentLoop().run(
+            input: input(budget: AgentBudget(
+                maxSteps: 4,
+                maxCompletionTokens: 2_000,
+                maxWallClockSeconds: 60,
+                maxCostUSD: nil
+            )),
+            backend: backend,
+            context: context,
+            emit: { _ in }
+        )
+
+        XCTAssertEqual(outcome.status, .blocked)
+        XCTAssertTrue(outcome.error?.contains("loop guard") == true, outcome.error ?? "no error")
     }
 
     func testPerRunHarnessDoesNotMutateSharedHarness() async throws {

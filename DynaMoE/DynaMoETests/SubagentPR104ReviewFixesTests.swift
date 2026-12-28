@@ -331,16 +331,17 @@ final class SubagentPR104ReviewFixesTests: XCTestCase {
         // last assertion reads, which is still a harness setting.
         let harness = AgentHarness.makeRunScoped()
         var state = AgentRunGuardState()
-        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
-        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"], outcome: .failed)
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"], outcome: .failed)
         // A withheld shell_run must NOT drop the read fingerprints.
         _ = state.recordWithheldToolCall(toolName: "shell_run", arguments: ["command": "ls"])
         XCTAssertEqual(
-            state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"]),
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"], outcome: .failed),
             3
         )
 
-        // Three `.rejected` file_write outcomes through AgentRunContext must trip the 3-repeat limit.
+        // Repeated `.rejected` file_write outcomes through AgentRunContext must trip
+        // the repeat limit.
         let runId = UUID()
         let context = try AgentRunContext.make(
             runId: runId,
@@ -363,7 +364,8 @@ final class SubagentPR104ReviewFixesTests: XCTestCase {
             output: nil,
             error: "Declined"
         )
-        for _ in 0..<3 {
+        let repeatLimit = harness.loopGuardLimits.repeatedToolCallLimit
+        for _ in 0..<repeatLimit {
             context.noteToolOutcome(rejectedRecord, call: call)
         }
         XCTAssertNotNil(context.trippedGuard())

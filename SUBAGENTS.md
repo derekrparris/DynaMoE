@@ -331,9 +331,12 @@ raw file bytes or secrets.
 6. For each call: validate the name against the run's allowlist, enforce plan
    mode, enforce the approval policy, execute through the run's harness, append
    the result, record usage.
-7. Apply loop guards: repeated-call fingerprint, consecutive failures, no-progress
-   detection. A tripped guard ends the run with `.blocked` and a diagnostic,
-   never a fabricated success.
+7. Apply loop guards: repeated-failure fingerprint, consecutive failures,
+   no-progress detection. Successful calls are never counted as repeats, and a
+   successful state-changing call is progress that clears the counters; only
+   repeated failing calls, a failure streak with no progress, degenerate
+   empty-argument calls or the step budget stop a run. A tripped guard ends the
+   run with `.blocked` and a diagnostic, never a fabricated success.
 8. Repeat.
 
 Termination:
@@ -811,6 +814,7 @@ not a file name.
 | Suite | What it proves |
 |---|---|
 | `SubagentLoopTests` | step loop, tool execution, budget, cancellation, guard trips, report derivation, the per-run harness context, its guards, the READ containment rules and the egress taint |
+| `ToolLoopGuardPolicyTests` | the shared progress-aware loop-guard rule: successful status polls never count as repeats, edits clear the failure window, failing repeats/streaks/empty arguments still trip, and the harness limits snapshot matches its properties |
 | `SubagentEnablementTests` | the master switch: an absent key reads as off, the upgrade migration seeds prior use but never overrides an explicit value, the gate withholds the four delegation tools while leaving `apply_subagent_changes` available, discovery/load/withdrawal follow the flip, `executeTool` refuses a gated call before any side effect, every registered subagent-category tool is named by the feature list, the prompt renders the mode-aware off body with its heading and relay duty intact, and both prompt builders (local and cloud) carry the coordinator policy or the off notice, with Plan mode's `canDelegate` following the switch |
 | `AgentSpawnPolicyTests` | spawn approval and backend policy, Turbo/app-preference/containment rules, cost and isolation refusals |
 | `AgentRunIntegrationTests` | the manager's run lifecycle end to end (spawn → events → terminal record) against fake backends, including a run parked on an approval card across a conversation delete and a quit path |

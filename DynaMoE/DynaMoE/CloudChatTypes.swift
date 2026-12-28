@@ -1208,7 +1208,8 @@ public nonisolated enum CloudSubagentRelay {
 }
 
 /// The tools-disabled final-answer pass a cloud agent run falls back to when
-/// its loop guards trip (failed/repeated calls) or the step budget runs out.
+/// its loop guards trip (failures without progress, a repeated failing call, or
+/// empty arguments) or the step budget runs out.
 /// Without it the run ends on an assistant turn whose content is empty beside
 /// its tool records, so the user is left with no answer at all.
 public nonisolated enum CloudAgentSynthesis {

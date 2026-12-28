@@ -9612,6 +9612,9 @@ struct ContentView: View {
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                     guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                    // It never ran, so it counts as a refusal without clearing
+                    // anything (see `ToolExecutionStatus.didNotRun`).
+                    guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
                     updateRecord(record.id) { rec in
                         rec.status = .rejected
                         rec.error = "Action rejected by user."
@@ -9674,7 +9677,11 @@ struct ContentView: View {
             if execResult.record.status.didNotRun {
                 guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
             } else {
-                guardState.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
+                guardState.recordToolCallFingerprint(
+                    toolName: call.name,
+                    arguments: parsedCall.arguments,
+                    outcome: execResult.record.status.toolCallOutcome
+                )
             }
             // `isCompleted` covers every tool that ends the run (the harness's
             // loop guards set it too), matching the weights path. The rule lives
@@ -9694,9 +9701,8 @@ struct ContentView: View {
         }
 
         // The COUNTS are this turn's; the LIMITS are the harness's settings.
-        let failureLoop = guardState.consecutiveFailedToolCalls >= agent.failedToolCallLimit
-            || guardState.totalFailedToolCalls >= agent.failedToolCallTotalLimit
-            || guardState.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
+        // One rule for every loop: see `ToolLoopGuardPolicy`.
+        let failureLoop = guardState.tripReason(limits: agent.loopGuardLimits) != nil
 
         return (
             Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId),
@@ -10985,13 +10991,16 @@ struct ContentView: View {
             // turn could have moved. The post-turn decision below re-reads the
             // record instead of reusing this value, because the tool phase
             // between the two writes its own counters back.
-            let stepGuardState = await MainActor.run {
-                self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+            let (stepGuardState, emptyToolCallLimit) = await MainActor.run {
+                (
+                    self.turns.guardState(for: turnSessionId, generationId: myGenerationId),
+                    AgentHarness.shared.loopGuardLimits.emptyToolCallLimit
+                )
             }
             let shouldForceSynthesis = runAgentTools && !willContinueAgent && !Task.isCancelled
                 && (
                     (gestureOnlyTurn && !responseHasAnswer)
-                    || (stepGuardState.consecutiveEmptyToolCalls >= 2
+                    || (stepGuardState.consecutiveEmptyToolCalls >= emptyToolCallLimit
                         && finalResp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
                 && (priorContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -11424,6 +11433,10 @@ struct ContentView: View {
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
                                 guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                                // It never ran, so it counts as a refusal
+                                // without clearing anything (see
+                                // `ToolExecutionStatus.didNotRun`).
+                                guardState.recordWithheldToolCall(toolName: call.name, arguments: call.arguments)
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
@@ -11493,7 +11506,8 @@ struct ContentView: View {
                         } else {
                             guardState.recordToolCallFingerprint(
                                 toolName: call.name,
-                                arguments: call.arguments
+                                arguments: call.arguments,
+                                outcome: execResult.record.status.toolCallOutcome
                             )
                             if execResult.isCompleted {
                                 anyCompleted = true
@@ -11540,9 +11554,10 @@ struct ContentView: View {
                         return responseImages[index] ?? []
                     }
 
-                    // A same-tool failure streak, too many failed calls overall, or one
-                    // identical call re-issued past its limit means the model is stuck;
-                    // stop spending steps and force a synthesis turn instead.
+                    // A failure streak, failures piling up with no progress, or an
+                    // identical failing call re-issued past its limit means the model
+                    // is stuck; stop spending steps and force a synthesis turn
+                    // instead.
                     //
                     // The COUNTS come from the step's own guardState, which is
                     // local to this task. Only the LIMITS need the harness, and
@@ -11554,10 +11569,7 @@ struct ContentView: View {
                     // about to be handed back anyway, so the copy is exact.
                     let stepEndState = guardState
                     let toolFailureLoop = await MainActor.run {
-                        let harness = AgentHarness.shared
-                        return stepEndState.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                            || stepEndState.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                            || stepEndState.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                        stepEndState.tripReason(limits: AgentHarness.shared.loopGuardLimits) != nil
                     }
 
                     // The step is over: hand its counters back to the record so
@@ -11800,9 +11812,11 @@ struct ContentView: View {
                         return
                     } else {
                         // All steps finished or complete tool called. If the search loop guard
-                        // hard-stopped the run — or the model kept emitting tool calls with
-                        // empty arguments — give the model one final synthesis turn with
-                        // tool calling disabled so it actually answers instead of spinning.
+                        // hard-stopped the run — or any loop guard tripped (the shared
+                        // `tripReason` rule: failures without progress, a repeated failing
+                        // call, empty arguments) — give the model one final synthesis turn
+                        // with tool calling disabled so it actually answers instead of
+                        // spinning.
                         //
                         // The COUNTS and the guard action are this turn's own; only
                         // the LIMITS are harness settings, which is why the read is
@@ -11815,10 +11829,7 @@ struct ContentView: View {
                             )
                             return (
                                 state.lastSearchGuardAction == .forceSynthesis,
-                                state.consecutiveEmptyToolCalls >= 2
-                                    || state.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                                    || state.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                                    || state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                                state.tripReason(limits: harness.loopGuardLimits) != nil
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {

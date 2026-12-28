@@ -3997,8 +3997,8 @@ public final class LintDiagnosticsTool: AgentTool {
 nonisolated public enum ToolCallOutcome: Sendable {
     case succeeded
     case failed
-    /// Refused before execution by the agent mode. Charges the run's TOTAL
-    /// failure budget (a run cannot spend its whole step allowance on calls the
+    /// Refused before execution by the agent mode. Charges the no-progress
+    /// failure window (a run cannot spend its whole step allowance on calls the
     /// mode will never allow) and leaves the same-tool streak alone, because the
     /// tool did not fail, the mode declined.
     case withheld
@@ -4041,12 +4041,13 @@ extension ToolExecutionStatus {
     /// True when the call DID NOT RUN, so its fingerprint must be counted
     /// without clearing anything.
     ///
-    /// `recordToolCallFingerprint` clears every count when a mutating tool or a
-    /// `shell_run` executes, because a real write can invalidate an earlier
-    /// read. A call that never ran changed nothing, so routing it through that
-    /// method resets the repeat guard on every refusal — a model that keeps
-    /// proposing the same refused `file_write` is then bounded only by the step
-    /// budget, which is the loop these guards exist to break.
+    /// `recordToolCallFingerprint` clears every count when a state-changing call
+    /// makes progress, and drops read fingerprints when a `shell_run` executes,
+    /// because a real write can invalidate an earlier read. A call that never
+    /// ran changed nothing, so routing it through that method resets the repeat
+    /// guard on every refusal — a model that keeps proposing the same refused
+    /// `file_write` is then bounded only by the step budget, which is the loop
+    /// these guards exist to break.
     ///
     /// Both refusals qualify and for different reasons. `.withheld` is the MODE
     /// declining before execution (plan mode taking `file_write` away).
@@ -4307,7 +4308,8 @@ public final class AgentHarness {
     }
 
     /// Max distinct-ish web_search calls allowed per run before disabling further searches.
-    public var searchBudgetPerRun: Int = 6
+    /// Generous enough for a long research-plus-coding run; still bounded.
+    public var searchBudgetPerRun: Int = 12
     /// Max `view_image` calls that add a picture to one turn.
     ///
     /// Per TURN, not per session: an image that is in the prompt stays there for
@@ -4317,9 +4319,9 @@ public final class AgentHarness {
     /// already in its history.
     public var viewImageBudgetPerTurn: Int = 8
     /// Issuing the same normalized query this many times triggers the repeat guard.
-    public var searchRepeatLimit: Int = 2
+    public var searchRepeatLimit: Int = 3
     /// Consecutive failures before the guardrail appends guidance to the result.
-    public var webFetchFailureLimit: Int = 2
+    public var webFetchFailureLimit: Int = 3
 
     /// Re-exposes `web_search` in the registry without touching any guard
     /// counter, for a turn that builds a tools section but runs no tool loop.
@@ -4516,31 +4518,51 @@ public final class AgentHarness {
     // streaks cannot describe two runs. See that file. What lives here is the
     // LIMITS, which are settings read at the moment of a decision, so a test can
     // drive a two-failure streak against the real limit without owning settings.
+    //
+    // The guard is PROGRESS-AWARE, for every model and every agent loop (see
+    // `ToolLoopGuardPolicy`): a successful call is never a repeat, and a
+    // successful state-changing call clears the failure counters. An agent
+    // polling a long-running build or test run, or iterating through failing
+    // build/test cycles with edits, is not making a loop; only a failure that
+    // stops the work from advancing is.
 
     /// Consecutive same-tool failures before the run is ended with a synthesis turn.
-    public var failedToolCallLimit: Int = 4
-    /// ALL failed tool calls in the run, regardless of interspersed successes. A
-    /// model can thrash with a success every few steps (write a script, then fail
-    /// to run it), so the consecutive streak never trips; this bounds the total.
-    public var failedToolCallTotalLimit: Int = 6
+    /// Reset by any successful call.
+    public var failedToolCallLimit: Int = 8
+    /// Failed or refused calls since the last PROGRESS before the run is ended.
+    /// A successful state-changing call (`file_write`, `file_edit`, `git_commit`,
+    /// `apply_subagent_changes`, or the first success of a given `shell_run` /
+    /// MCP fingerprint) resets this; a successful read or a repeated status poll
+    /// does not, so a model that alternates failing builds with status checks
+    /// still trips while an edit-build-test cycle never does.
+    public var failedToolCallProgressLimit: Int = 12
 
     // MARK: - Redundant Tool Call Guard
-    // A model that has stopped making progress re-issues the SAME call it already
-    // ran (observed: the same header-reading `sed`/`wc` inspection repeated while
-    // the model narrated "now I understand the structure" each time). The failure
-    // streaks above miss it because those calls SUCCEED. This counts identical
-    // calls (tool + normalized arguments) and lets the run escalate once one has
-    // repeated past the limit. Counts are cleared whenever a state-mutating tool
-    // runs, because that invalidates the assumption the answer is unchanged — so a
-    // legitimate re-run of a test after an edit is not penalized.
+    // A model that has stopped making progress re-issues the SAME failing call it
+    // already ran (observed: the same header-reading `sed`/`wc` inspection
+    // repeated while the model narrated "now I understand the structure" each
+    // time, or the same broken command after reading its error). Only calls that
+    // did NOT succeed are counted: a successful call, including the same status
+    // command polled while a build runs, is never a repeat. Counts are cleared
+    // whenever a state-changing call makes progress, because that invalidates
+    // the assumption the answer is unchanged — so a legitimate re-run of a test
+    // after an edit is not penalized.
 
-    /// How many times one identical call may recur before the run escalates.
-    public var repeatedToolCallLimit: Int = 3
+    /// How many times one identical failing or refused call may recur, since the
+    /// last progress, before the run escalates.
+    public var repeatedToolCallLimit: Int = 5
+
+    /// Consecutive calls with empty or malformed required arguments before the
+    /// turn escalates. A broken scaffold is a generation failure rather than a
+    /// hard task, so this stays small for every model.
+    public var emptyToolCallLimit: Int = 2
 
     /// Tools that change on-disk or repo state, so a re-issued read afterwards is
     /// no longer redundant. `shell_run` is state-changing too but is handled in
     /// `recordToolCallFingerprint` by dropping only the read fingerprints, so a shell
-    /// loop still accumulates.
+    /// loop still accumulates. A successful call to one of these is always
+    /// PROGRESS for the no-progress failure window; a new successful `shell_run`
+    /// or MCP command is progress through `isStateChanging` instead.
     ///
     /// `nonisolated` because `AgentRunGuardState` owns the rule that consults it,
     /// and that type is deliberately actor-free: it is a value carried by a turn,
@@ -4551,8 +4573,9 @@ public final class AgentHarness {
     /// surrounding whitespace of each value trimmed. The value is otherwise preserved
     /// EXACTLY — a command, code body, or query is case- and whitespace-sensitive, so
     /// lowercasing or collapsing interior whitespace would map genuinely distinct calls
-    /// (`print 'A B'` vs `print 'a b'`) to one fingerprint and could force synthesis on
-    /// the third legitimate variant. Dictionary keys are sorted for determinism.
+    /// (`print 'A B'` vs `print 'a b'`) to one fingerprint and could count a
+    /// legitimate variant toward the repeated-call limit. Dictionary keys are
+    /// sorted for determinism.
     nonisolated public static func toolCallFingerprint(toolName: String, arguments: [String: Any]) -> String {
         func normalized(_ value: Any) -> String {
             if let s = value as? String {
@@ -5319,7 +5342,7 @@ public final class AgentHarness {
     /// can do anything, including write files and spend money, and its own
     /// read-only annotations are a claim rather than a guarantee, so every MCP
     /// call gates on HITL approval (Turbo Mode still bypasses it).
-    public static func isStateChanging(toolName: String) -> Bool {
+    nonisolated public static func isStateChanging(toolName: String) -> Bool {
         if toolName.hasPrefix(MCPToolBridge.namePrefix) { return true }
         return toolName == "file_write" || toolName == "file_edit" || toolName == "shell_run"
             || toolName == "git_commit" || toolName == "apply_subagent_changes"
@@ -8480,7 +8503,7 @@ public final class AgentHarness {
                     // stdout (like `.alreadyVisible`) so the record's status is
                     // `.success` and `recordToolCallOutcome` does not charge the
                     // failure streak — a model that keeps calling `view_image`
-                    // past the cap would otherwise trip `failedToolCallTotalLimit`
+                    // past the cap would otherwise trip `failedToolCallProgressLimit`
                     // and get forced synthesis for a refusal it was told about.
                     let note = "view_image budget exhausted: this turn has already added \(limit) image(s) to the conversation. Work with the images already shown and the tools you have; do not call view_image again in this turn."
                     let json = Self.toolSuccessJSON(tool: "view_image", data: [

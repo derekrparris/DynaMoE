@@ -104,7 +104,8 @@ public nonisolated enum AgentStepBudget {
     }
 
     /// The run-end status line for a run one of the harness guards stopped
-    /// (failed-call streak, repeat guard, or the search budget). Named apart
+    /// (failed-call streak, repeated failing call, empty arguments, or the
+    /// search budget). Named apart
     /// from `maxStepsReachedNotice` because the step budget is not the reason
     /// it ended — which matters once "no limit" makes that the only way a
     /// tool round can end without `complete`.

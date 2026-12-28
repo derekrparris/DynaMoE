@@ -283,7 +283,7 @@ final class ViewImageToolTests: XCTestCase {
     /// A budget refusal is a POLICY refusal, not a tool failure: the tool did
     /// not fail, the turn's picture budget is spent. Charged as a failure, a
     /// model that keeps calling `view_image` past the cap tripped
-    /// `failedToolCallTotalLimit` and got forced synthesis for a refusal it was
+    /// `failedToolCallProgressLimit` and got forced synthesis for a refusal it was
     /// told about.
     @MainActor
     func testABudgetRefusalIsNotChargedAsAToolFailure() async {
@@ -310,7 +310,10 @@ final class ViewImageToolTests: XCTestCase {
         XCTAssertEqual(result.record.status.toolCallOutcome, .succeeded)
         XCTAssertTrue(result.resultJSON.contains("budget_exhausted"))
         XCTAssertEqual(result.guardState.viewImageCount, state.viewImageCount, "a refusal adds no picture")
-        XCTAssertEqual(result.guardState.totalFailedToolCalls, 0, "a refusal must not charge the failure streak")
+        XCTAssertEqual(
+            result.guardState.failedToolCallsSinceProgress, 0,
+            "a refusal must not charge the failure streak"
+        )
     }
 
     /// Any tool that conforms to `ImageProducingTool` keeps its attachments;
