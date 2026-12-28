@@ -9475,8 +9475,7 @@ struct ContentView: View {
                     ),
                     error: error
                 ))
-                guardState.recordToolCallValidity(false)
-                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordMalformedToolCall(toolName: call.name, arguments: [:])
             }
         }
 
@@ -9516,8 +9515,7 @@ struct ContentView: View {
             // A call whose required arguments are all empty is a broken
             // scaffold: reject it without executing and without a HITL prompt.
             if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: parsedCall.arguments) {
-                guardState.recordToolCallValidity(false)
-                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordMalformedToolCall(toolName: call.name, arguments: parsedCall.arguments)
                 let emptyArgJSON = AgentHarness.toolErrorJSON(
                     tool: call.name,
                     error: "Empty arguments — this call carried no usable parameters and was not executed. Either provide real arguments, or stop calling tools and answer the user directly from what you already know."
@@ -9611,10 +9609,14 @@ struct ContentView: View {
                 }
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
-                    guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
-                    // It never ran, so it counts as a refusal without clearing
-                    // anything (see `ToolExecutionStatus.didNotRun`).
-                    guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
+                    // It never ran, so it counts as a rejected call: a failure,
+                    // and a refused repeat that clears nothing (see
+                    // `AgentRunGuardState.recordFinishedToolCall`).
+                    guardState.recordFinishedToolCall(
+                        toolName: call.name,
+                        arguments: parsedCall.arguments,
+                        status: .rejected
+                    )
                     updateRecord(record.id) { rec in
                         rec.status = .rejected
                         rec.error = "Action rejected by user."
@@ -9665,24 +9667,18 @@ struct ContentView: View {
                 }
             }
             guardState = execResult.guardState
-            guardState.recordToolCallOutcome(
+            // Outcome, failure streaks and the repeated-call fingerprint in one
+            // place. A call that never ran is counted WITHOUT clearing: see
+            // `ToolExecutionStatus.didNotRun` and
+            // `AgentRunGuardState.recordFinishedToolCall`. `recordToolCallFingerprint`
+            // CLEARS every count for the mutating tools, so fingerprinting a
+            // refused `file_write` would reset the repeat guard on each attempt
+            // and leave only the step budget bounding the loop.
+            guardState.recordFinishedToolCall(
                 toolName: call.name,
-                outcome: execResult.record.status.toolCallOutcome
+                arguments: parsedCall.arguments,
+                status: execResult.record.status
             )
-            // A call that never ran is counted WITHOUT clearing: see
-            // `ToolExecutionStatus.didNotRun`. `recordToolCallFingerprint` CLEARS
-            // every count for the mutating tools, so fingerprinting a refused
-            // `file_write` would reset the repeat guard on each attempt and leave
-            // only the step budget bounding the loop.
-            if execResult.record.status.didNotRun {
-                guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
-            } else {
-                guardState.recordToolCallFingerprint(
-                    toolName: call.name,
-                    arguments: parsedCall.arguments,
-                    outcome: execResult.record.status.toolCallOutcome
-                )
-            }
             // `isCompleted` covers every tool that ends the run (the harness's
             // loop guards set it too), matching the weights path. The rule lives
             // on the status so both turn loops read it the same way — a withheld
@@ -11312,8 +11308,7 @@ struct ContentView: View {
                         // are all empty WITHOUT executing (and without a HITL prompt), so a
                         // broken scaffold never burns an execution step or an approval.
                         if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: call.arguments) {
-                            guardState.recordToolCallValidity(false)
-                            guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                            guardState.recordMalformedToolCall(toolName: call.name, arguments: call.arguments)
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -11432,11 +11427,15 @@ struct ContentView: View {
                                 }
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
-                                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
-                                // It never ran, so it counts as a refusal
-                                // without clearing anything (see
-                                // `ToolExecutionStatus.didNotRun`).
-                                guardState.recordWithheldToolCall(toolName: call.name, arguments: call.arguments)
+                                // It never ran, so it counts as a rejected call:
+                                // a failure, and a refused repeat that clears
+                                // nothing (see
+                                // `AgentRunGuardState.recordFinishedToolCall`).
+                                guardState.recordFinishedToolCall(
+                                    toolName: call.name,
+                                    arguments: call.arguments,
+                                    status: .rejected
+                                )
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
@@ -11487,31 +11486,21 @@ struct ContentView: View {
                         if let refs = execResult.record.attachments, !refs.isEmpty {
                             responseImages[actionableCallIndices[idx]] = refs
                         }
-                        guardState.recordToolCallOutcome(
+                        // Outcome, failure streaks and the repeated-call
+                        // fingerprint in one place. A call that never ran is
+                        // counted WITHOUT clearing the repeat guard on the
+                        // mutating tools (`ToolExecutionStatus.didNotRun`).
+                        guardState.recordFinishedToolCall(
                             toolName: call.name,
-                            outcome: execResult.record.status.toolCallOutcome
+                            arguments: call.arguments,
+                            status: execResult.record.status
                         )
-                        // See the cloud path: a call that never ran is counted
-                        // without clearing the repeat guard on the mutating
-                        // tools (`ToolExecutionStatus.didNotRun`), and it ends
-                        // nothing either — plan mode withholds `complete` so the
-                        // turn can finish with a plan, and reading the refusal as
-                        // completion would end the run with no plan and no
-                        // handoff.
-                        if execResult.record.status.didNotRun {
-                            guardState.recordWithheldToolCall(
-                                toolName: call.name,
-                                arguments: call.arguments
-                            )
-                        } else {
-                            guardState.recordToolCallFingerprint(
-                                toolName: call.name,
-                                arguments: call.arguments,
-                                outcome: execResult.record.status.toolCallOutcome
-                            )
-                            if execResult.isCompleted {
-                                anyCompleted = true
-                            }
+                        // A call that never ran ends nothing either — plan mode
+                        // withholds `complete` so the turn can finish with a
+                        // plan, and reading the refusal as completion would end
+                        // the run with no plan and no handoff.
+                        if !execResult.record.status.didNotRun, execResult.isCompleted {
+                            anyCompleted = true
                         }
                         if execResult.record.status.endsAgentRun(
                             toolName: call.name,

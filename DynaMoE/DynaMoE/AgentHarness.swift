@@ -4561,8 +4561,9 @@ public final class AgentHarness {
     /// no longer redundant. `shell_run` is state-changing too but is handled in
     /// `recordToolCallFingerprint` by dropping only the read fingerprints, so a shell
     /// loop still accumulates. A successful call to one of these is always
-    /// PROGRESS for the no-progress failure window; a new successful `shell_run`
-    /// or MCP command is progress through `isStateChanging` instead.
+    /// PROGRESS for the no-progress failure window; a new successful `shell_run`,
+    /// `mcp__*` or `apply_subagent_changes` call is progress through
+    /// `isStateChanging` instead.
     ///
     /// `nonisolated` because `AgentRunGuardState` owns the rule that consults it,
     /// and that type is deliberately actor-free: it is a value carried by a turn,

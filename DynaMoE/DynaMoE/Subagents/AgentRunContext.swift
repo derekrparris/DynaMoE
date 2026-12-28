@@ -116,10 +116,9 @@ final class AgentRunContext {
                 arguments: call.arguments.mapValues { String(describing: $0) },
                 rawArguments: call.rawArguments,
                 // WITHHELD, not `.rejected`: nothing ran and the user declined
-                // nothing. `.rejected` counts as a failure AND still runs
-                // `recordToolCallFingerprint`, which CLEARS the repeat counts of
-                // every mutating tool — so a Stop landing here reset the
-                // repeated-call guard on the way out.
+                // nothing. `.rejected` counts as a failure and charges the
+                // same-tool failure streak, so a Stop landing here would be
+                // blamed on the model.
                 status: .withheld,
                 output: AgentHarness.renderToolResultForModel(json),
                 error: error
@@ -203,20 +202,15 @@ final class AgentRunContext {
                     harness: harness
                 )
             state.recordToolCallValidity(hadUsableArguments)
-            state.recordToolCallOutcome(toolName: record.name, outcome: record.status.toolCallOutcome)
-            if record.status.didNotRun {
-                // Neither ran, so neither can have mutated state or invalidated
-                // an earlier read; count as a repeat without clearing any
-                // fingerprints. The rule is the status's, not this file's — see
-                // `ToolExecutionStatus.didNotRun`.
-                state.recordWithheldToolCall(toolName: record.name, arguments: call.arguments)
-            } else {
-                state.recordToolCallFingerprint(
-                    toolName: record.name,
-                    arguments: call.arguments,
-                    outcome: record.status.toolCallOutcome
-                )
-            }
+            // The same per-status rule the in-app loops apply: a call that
+            // never ran counts as a refused repeat without clearing anything
+            // (`ToolExecutionStatus.didNotRun`), and one that ran charges its
+            // own outcome and fingerprint.
+            state.recordFinishedToolCall(
+                toolName: record.name,
+                arguments: call.arguments,
+                status: record.status
+            )
         }
     }
 

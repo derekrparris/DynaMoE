@@ -197,6 +197,97 @@ final class ToolLoopGuardPolicyTests: XCTestCase {
         XCTAssertNil(state.tripReason(limits: limits))
     }
 
+    /// The status-driven entry point every loop charges a finished call
+    /// through: a rejection is a failure AND a refused repeat, a withholding is
+    /// a refused repeat that leaves the failure streak alone, a successful read
+    /// resets only the streak, and an error charges the failed fingerprint.
+    func testRecordFinishedToolCallChargesEachStatusTheWayItsLoopExpects() {
+        let limits = limits()
+        var state = AgentRunGuardState()
+        let write = ["path": "a.swift", "content": "x"]
+
+        state.recordFinishedToolCall(toolName: "file_write", arguments: write, status: .rejected)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 1)
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 1)
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 1)
+
+        state.recordFinishedToolCall(toolName: "file_write", arguments: write, status: .withheld)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 2, "a withholding still charges the no-progress window")
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 1, "a withholding is not the tool failing")
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 2, "and counts as a refused repeat")
+
+        state.recordFinishedToolCall(toolName: "file_read", arguments: ["path": "b.swift"], status: .success)
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 0)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 2, "a read is not progress")
+
+        state.recordFinishedToolCall(toolName: "file_read", arguments: ["path": "b.swift"], status: .error)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 3)
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 1)
+        XCTAssertNil(state.tripReason(limits: limits))
+    }
+
+    /// Rejected approvals count as refused repeats in the in-app loops, so a
+    /// model that keeps proposing the same rejected action trips the repeated
+    /// limit the three loops share.
+    func testRejectedApprovalsTripTheRepeatedCallLimit() {
+        let limits = limits(failed: 100, progress: 100, repeated: 5, empty: 100)
+        var state = AgentRunGuardState()
+        let write = ["path": "a.swift", "content": "x"]
+
+        for i in 1..<limits.repeatedToolCallLimit {
+            state.recordFinishedToolCall(toolName: "file_write", arguments: write, status: .rejected)
+            XCTAssertEqual(state.maxRepeatedToolCallCount, i)
+            XCTAssertNil(state.tripReason(limits: limits))
+        }
+
+        state.recordFinishedToolCall(toolName: "file_write", arguments: write, status: .rejected)
+        XCTAssertEqual(state.maxRepeatedToolCallCount, limits.repeatedToolCallLimit)
+        let reason = state.tripReason(limits: limits)
+        XCTAssertTrue(reason?.contains("failing") == true, reason ?? "nil")
+        XCTAssertTrue(reason?.contains("repeated") == true, reason ?? "nil")
+    }
+
+    /// Empty or malformed-argument calls charge the empty-argument streak, the
+    /// failure window AND the failed fingerprint in one shape, in every loop.
+    func testMalformedCallsChargeTheEmptyStreakAndTheFingerprint() {
+        let limits = limits()
+        var state = AgentRunGuardState()
+        let empty = ["summary": "   "]
+
+        state.recordMalformedToolCall(toolName: "complete", arguments: empty)
+        XCTAssertEqual(state.consecutiveEmptyToolCalls, 1)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 1)
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 1)
+        XCTAssertNil(state.tripReason(limits: limits))
+
+        state.recordMalformedToolCall(toolName: "complete", arguments: empty)
+        XCTAssertEqual(state.consecutiveEmptyToolCalls, 2)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 2)
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 2)
+        XCTAssertTrue(state.tripReason(limits: limits)?.contains("empty arguments") == true)
+
+        // A usable call clears the empty streak.
+        state.recordToolCallValidity(true)
+        XCTAssertNil(state.tripReason(limits: limits))
+    }
+
+    /// Polling the same successful command through the shared entry point is
+    /// never a repeat, however many times it runs.
+    func testRepeatedSuccessfulPollsThroughTheSharedEntryPointNeverTrip() {
+        let limits = limits()
+        var state = AgentRunGuardState()
+        for _ in 0..<50 {
+            state.recordFinishedToolCall(
+                toolName: "shell_run",
+                arguments: ["command": "tail -n 20 /tmp/build.log"],
+                status: .success
+            )
+        }
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 0)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 0)
+        XCTAssertNil(state.tripReason(limits: limits))
+    }
+
     func testTripReasonReportsTheLimitsItIsGiven() {
         var state = AgentRunGuardState()
         for _ in 0..<3 {

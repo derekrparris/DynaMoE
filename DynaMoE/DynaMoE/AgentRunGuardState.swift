@@ -101,15 +101,15 @@ nonisolated public struct AgentRunGuardState: Equatable, Sendable {
     public var repeatedToolCallCounts: [String: Int] = [:]
     /// The highest still-valid repeat count (cleared when progress resets it).
     public var maxRepeatedToolCallCount: Int = 0
-    /// Fingerprints of state-changing calls (`shell_run`, `mcp__*`) that have
-    /// already succeeded in this run.
+    /// Fingerprints of state-changing calls that have already succeeded in this
+    /// run: `shell_run`, `mcp__*` and `apply_subagent_changes`, i.e. everything
+    /// `AgentHarness.isStateChanging` covers that is not a file mutation.
     ///
     /// A state-changing call that succeeds for the FIRST time is progress (a
     /// model editing through `shell_run` must clear the counts the way a
     /// `file_edit` does), while repeating the same successful status command
     /// is not. File mutations are in `AgentHarness.mutatingToolNames` and
-    /// always count as progress, so this only has to recognise new shell/MCP
-    /// commands.
+    /// always count as progress, so they are not stored here.
     private var successfulStateChangingFingerprints: Set<String> = []
 
     // MARK: - view_image budget
@@ -223,6 +223,48 @@ nonisolated extension AgentRunGuardState {
         }
     }
 
+    /// Charges one finished call against every loop counter, from its own
+    /// execution status.
+    ///
+    /// The ONE entry point the three agent loops (both in-app ones and the
+    /// subagent `HeadlessAgentLoop`) use for a call that reached the execution
+    /// layer, so they cannot disagree about what a status counts as:
+    ///
+    ///   * `.success` is not a repeat, and a state-changing success is
+    ///     progress (`recordToolCallFingerprint`).
+    ///   * `.error` charges the failure streaks and bumps the call's failed
+    ///     fingerprint (`recordToolCallFingerprint`).
+    ///   * `.withheld` / `.rejected` never ran, so they charge the no-progress
+    ///     window (the latter as a failure) and bump the fingerprint without
+    ///     clearing anything (`recordWithheldToolCall`).
+    public mutating func recordFinishedToolCall(
+        toolName: String,
+        arguments: [String: Any],
+        status: ToolExecutionStatus
+    ) {
+        recordToolCallOutcome(toolName: toolName, outcome: status.toolCallOutcome)
+        if status.didNotRun {
+            recordWithheldToolCall(toolName: toolName, arguments: arguments)
+        } else {
+            recordToolCallFingerprint(
+                toolName: toolName,
+                arguments: arguments,
+                outcome: status.toolCallOutcome
+            )
+        }
+    }
+
+    /// Charges a call rejected before execution because its required arguments
+    /// were empty or its argument JSON could not be parsed.
+    ///
+    /// One shape in every loop: the empty-argument streak is charged, the call
+    /// counts as a failure, and its fingerprint is bumped as a failed call
+    /// without clearing anything (it never ran, so it changed nothing).
+    public mutating func recordMalformedToolCall(toolName: String, arguments: [String: Any]) {
+        recordToolCallValidity(false)
+        recordFinishedToolCall(toolName: toolName, arguments: arguments, status: .error)
+    }
+
     /// Records an executed call for the repeated-call and no-progress guards.
     ///
     /// A call that SUCCEEDED is never charged as a repeat: polling a build with
@@ -234,11 +276,11 @@ nonisolated extension AgentRunGuardState {
     /// including the no-progress failure window:
     ///
     ///   * `file_write`, `file_edit` and `git_commit` always are progress.
-    ///   * `shell_run` (and an `mcp__*` tool) is progress the first time that
-    ///     exact call succeeds in this run, because a shell command is the one
-    ///     state-changing tool with no separate file-write verb: an edit through
-    ///     `shell_run` must clear the counts like a `file_edit`, while a REPEATED
-    ///     status poll must not.
+    ///   * `shell_run`, an `mcp__*` tool and `apply_subagent_changes` are
+    ///     progress the first time that exact call succeeds in this run,
+    ///     because a shell command is the one state-changing tool with no
+    ///     separate file-write verb: an edit through `shell_run` must clear the
+    ///     counts like a `file_edit`, while a REPEATED status poll must not.
     ///   * A read, a search or a repeated status command is not progress: it
     ///     leaves the failure window alone.
     ///
@@ -256,7 +298,8 @@ nonisolated extension AgentRunGuardState {
         let fingerprint = AgentHarness.toolCallFingerprint(toolName: toolName, arguments: arguments)
         if outcome == .succeeded {
             let isFileMutation = AgentHarness.mutatingToolNames.contains(toolName)
-            let isNewStateChange = AgentHarness.isStateChanging(toolName: toolName)
+            let isNewStateChange = !isFileMutation
+                && AgentHarness.isStateChanging(toolName: toolName)
                 && successfulStateChangingFingerprints.insert(fingerprint).inserted
             if isFileMutation || isNewStateChange {
                 repeatedToolCallCounts.removeAll()

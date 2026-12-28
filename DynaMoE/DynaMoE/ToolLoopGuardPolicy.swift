@@ -64,7 +64,7 @@ nonisolated extension AgentRunGuardState {
             return "\(consecutiveEmptyToolCalls) consecutive calls with empty arguments (limit \(limits.emptyToolCallLimit))"
         }
         if maxRepeatedToolCallCount >= limits.repeatedToolCallLimit {
-            return "the same tool call repeated \(maxRepeatedToolCallCount) times (limit \(limits.repeatedToolCallLimit))"
+            return "the same failing tool call repeated \(maxRepeatedToolCallCount) times (limit \(limits.repeatedToolCallLimit))"
         }
         if consecutiveFailedToolCalls >= limits.failedToolCallLimit {
             return "\(consecutiveFailedToolCalls) consecutive tool failures (limit \(limits.failedToolCallLimit))"
