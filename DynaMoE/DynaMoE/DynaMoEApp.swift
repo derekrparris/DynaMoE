@@ -209,6 +209,14 @@ struct DynaMoEApp: App {
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+            // ContentView owns the conversation list, so the command reaches it
+            // the same way Settings does: a notification.
+            CommandGroup(replacing: .newItem) {
+                Button("New Chat") {
+                    NotificationCenter.default.post(name: .newChatRequested, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
             SidebarCommands()
             CommandGroup(after: .sidebar) {
                 Divider()

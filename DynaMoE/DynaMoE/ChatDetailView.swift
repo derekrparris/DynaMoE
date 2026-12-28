@@ -23,6 +23,11 @@ struct ChatDetailView: View {
     /// visible now": a deferred send or an image prepared off the main actor
     /// can resume after the reader has selected another chat.
     @ObservedObject var drafts: ComposerDrafts
+    /// The window's keyboard surface. It carries the local key monitor, the
+    /// transcript's focus anchor and the composer's text view reference; the
+    /// controller is shared with `ContentView`, which owns the conversation list
+    /// the chat-switching shortcut moves.
+    let keyboard: ChatKeyboardController
     @ObservedObject var localModelManager: LocalModelManager = LocalModelManager.shared
     
     var isGenerating: Bool
@@ -392,6 +397,11 @@ struct ChatDetailView: View {
     /// turn — the analogue of Crush's "Code with YOLO".
     var onApprovePlan: ((Bool) -> Void)? = nil
     var onRenameSession: ((String) -> Void)? = nil
+    /// Selects the conversation one row above / below the current one in the
+    /// sidebar. The keyboard shortcut lives here (the transcript owns the keys)
+    /// while the conversation list lives in `ContentView`.
+    var onSelectPreviousSession: (() -> Void)? = nil
+    var onSelectNextSession: (() -> Void)? = nil
 
     @FocusState private var isInputFocused: Bool
     @FocusState private var isSessionTitleFocused: Bool
@@ -1492,7 +1502,26 @@ struct ChatDetailView: View {
                     // and a conversation scrolled back to its first message must
                     // still be reachable under it.
                     .padding(.top, historyWarningHeight)
+                    // A first-responder anchor inside the scroll content: the
+                    // transcript's keyboard focus lives on this empty NSView, so
+                    // `window.firstResponder` can tell the chat body from the
+                    // composer, and `enclosingScrollView` is the transcript's
+                    // own NSScrollView.
+                    .background(
+                        TranscriptKeyCatcher(
+                            controller: keyboard,
+                            onAction: { performKeyboardAction($0) }
+                        )
+                    )
                 }
+                // Clicking into the body of the chat moves keyboard focus there
+                // (the caret leaves the input box). `simultaneousGesture` rather
+                // than `onTapGesture` so buttons, disclosure toggles and text
+                // selection inside the transcript keep working; a drag for
+                // selecting text does not recognise a tap.
+                .simultaneousGesture(
+                    TapGesture().onEnded { keyboard.focusTranscript() }
+                )
                 // One scroll view per CONVERSATION, not one reused across them.
                 //
                 // A scroll view keeps its content offset when its content is
@@ -1750,7 +1779,8 @@ struct ChatDetailView: View {
                         onUserEdit: { text in
                             detectTypedImagePaths(in: text)
                         },
-                        onPasteImage: { handlePasteboardImage() }
+                        onPasteImage: { handlePasteboardImage() },
+                        onTextViewReady: { keyboard.composerTextView = $0 }
                     )
                     .frame(height: composerTextEditorHeight)
                     .padding(.horizontal, 4)
@@ -2495,6 +2525,39 @@ struct ChatDetailView: View {
         }
         .onPreferenceChange(HistoryWarningHeight.self) { height in
             historyWarningHeight = height
+        }
+    }
+
+    /// Runs one classified keyboard shortcut against this view's live state.
+    /// Called by `ChatKeyboardController`'s local key monitor through the
+    /// `TranscriptKeyCatcher` anchor.
+    private func performKeyboardAction(_ action: ChatKeyboardAction) {
+        switch action {
+        case .selectPreviousChat:
+            onSelectPreviousSession?()
+        case .selectNextChat:
+            onSelectNextSession?()
+        case .focusTranscript:
+            keyboard.focusTranscript()
+        case .focusComposer:
+            keyboard.focusComposer()
+        case .scroll(let step):
+            // Keyboard scrolling is reader-driven, but it reports no gesture
+            // phase, so `TranscriptFollowPolicy` cannot unpin for it: say so
+            // explicitly, or a streaming turn would keep following and undo the
+            // scroll.
+            switch step {
+            case .lineUp, .pageUp, .toTop:
+                isPinnedToBottom = false
+            case .toBottom:
+                // Jumping to the tail re-pins, so streaming follows again.
+                isPinnedToBottom = true
+            case .lineDown, .pageDown:
+                // Stay as we are: the geometry change re-pins within 48 pt of
+                // the tail through `TranscriptFollowPolicy.reattachDistance`.
+                break
+            }
+            keyboard.scrollTranscript(by: step)
         }
     }
 
@@ -3532,6 +3595,10 @@ struct MacTextEditor: NSViewRepresentable {
     /// it is not an edit.
     var onUserEdit: ((String) -> Void)? = nil
     var onPasteImage: (() -> Bool)? = nil
+    /// Hands the composer's text view to the window's keyboard controller so
+    /// Shift+Tab and ⌘N can move focus into the input box. Called from both
+    /// `makeNSView` and `updateNSView`; the controller holds it weakly.
+    var onTextViewReady: ((NSTextView) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -3580,6 +3647,7 @@ struct MacTextEditor: NSViewRepresentable {
         textView.onCommit = onCommit
         textView.onCommitImmediate = onCommitImmediate
         textView.onPasteImage = onPasteImage
+        onTextViewReady?(textView)
         textView.onLayoutWidthChange = { [weak textView] _ in
             guard let textView, let scrollView = textView.enclosingScrollView else { return }
             DispatchQueue.main.async {
@@ -3629,6 +3697,7 @@ struct MacTextEditor: NSViewRepresentable {
         textView.onCommit = onCommit
         textView.onCommitImmediate = onCommitImmediate
         textView.onPasteImage = onPasteImage
+        onTextViewReady?(textView)
 
         let targetFont = NSFont.systemFont(ofSize: max(10, 13.5 * zoomScale))
         let fontChanged = abs((textView.font?.pointSize ?? 13.5) - targetFont.pointSize) > 0.1
