@@ -344,8 +344,9 @@ public enum ChatPromptFormatter {
     /// faithful echo of a tool-call turn only ever arrives in this form (never
     /// as the raw tagged markup the model emitted), so the server's turn memory
     /// has to recognize it to reproduce the pinned generation.
-    /// The tool calls an adapter's echoed assistant turn describes, or nil
-    /// when the turn is not that echo.
+    /// The tool calls an adapter's echoed assistant turn describes, together
+    /// with the reasoning/content that precedes the echo, or nil when the turn
+    /// is not that echo.
     ///
     /// Both adapters render a client's `tool_calls` as
     /// `<prefix>\n<one JSON object per line>` where the prefix is
@@ -354,16 +355,41 @@ public enum ChatPromptFormatter {
     /// rendering is `[TOOL_CALLS]name[ARGS]{json}`, so the echo is reduced back
     /// to the calls it names.
     ///
+    /// The echo is the TRAILING block of the adapter's rendered assistant turn:
+    /// a turn that also carried reasoning or content is joined as
+    /// `reasoning + close tag`, `content`, then the prefix -- separated by
+    /// `\n\n` -- so the prefix is found at the start of a line, not only at
+    /// index 0. `leading` is everything before it, for the formatter to split
+    /// back into reasoning and content. (Requiring index 0 lost the calls for
+    /// every echoed turn that had reasoning or text, which is the normal
+    /// API-client flow.)
+    ///
     /// A line that is not a JSON object with a `name` is skipped rather than
     /// failing the whole turn: an echo is a client's own text, and a malformed
     /// line must not turn a replayable conversation into a refusal.
     nonisolated static func nemoChonkEchoedToolCalls(
         _ text: String
-    ) -> [NemoChonkToolCall]? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    ) -> (calls: [NemoChonkToolCall], leading: String)? {
         let prefixes = [openAIToolCallEchoPrefix, anthropicToolCallEchoPrefix]
-        guard let prefix = prefixes.first(where: { trimmed.hasPrefix($0) }) else { return nil }
-        let body = trimmed.dropFirst(prefix.count)
+        var found: (prefix: String, range: Range<String.Index>)?
+        for prefix in prefixes {
+            var search = text.startIndex
+            while let range = text.range(of: prefix, range: search..<text.endIndex) {
+                // The prefix must start its own line (possibly indented): the
+                // echo is a trailing block, and a mention inside a sentence is
+                // not the envelope.
+                let lineStart = text[text.startIndex..<range.lowerBound].lastIndex(of: "\n")
+                    .map { text.index(after: $0) } ?? text.startIndex
+                let indentation = text[lineStart..<range.lowerBound]
+                let atLineStart = indentation.allSatisfy { $0.isWhitespace }
+                if atLineStart { found = (prefix, range) }
+                search = range.upperBound
+            }
+        }
+        guard let found else { return nil }
+        let leading = String(text[text.startIndex..<found.range.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = text[found.range.upperBound...]
         var calls: [NemoChonkToolCall] = []
         for line in body.split(separator: "\n") {
             let candidate = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -386,7 +412,7 @@ public enum ChatPromptFormatter {
             }
             calls.append(NemoChonkToolCall(name: name, argumentsJSON: arguments))
         }
-        return calls.isEmpty ? nil : calls
+        return calls.isEmpty ? nil : (calls, leading)
     }
 
     public static let openAIToolCallEchoPrefix = "Function calls made:"
@@ -710,20 +736,7 @@ public enum ChatPromptFormatter {
                     continue
                 }
                 let text = turn.text
-                let parts = NemoChonkReply.split(text)
-                if parts.recognized {
-                    // Already a rendering of this family's assistant turn.
-                    var calls: [NemoChonkToolCall] = []
-                    for block in NemoChonkReply.canonicalCalls(in: parts.content) {
-                        calls.append(block)
-                    }
-                    let content = NemoChonkReply.removingCanonicalBlocks(parts.content)
-                    rendered.append(.assistant(
-                        reasoning: parts.reasoning.isEmpty ? nil : parts.reasoning,
-                        content: content.isEmpty ? nil : content,
-                        calls: calls
-                    ))
-                } else if let echoed = Self.nemoChonkEchoedToolCalls(text) {
+                if let echoed = Self.nemoChonkEchoedToolCalls(text) {
                     // A client's ECHO of an earlier tool-call turn: both
                     // adapters fold a client's `tool_calls` back in as
                     // `Function calls made:\n{...}` / `Tool calls made:\n{...}`
@@ -736,30 +749,65 @@ public enum ChatPromptFormatter {
                     // non-v15 syntax was fed to the model. `substitutingRecordedTurn`
                     // only replaces the LAST assistant turn, so the earlier
                     // ones have to be recognised here.
+                    //
+                    // Checked BEFORE `NemoChonkReply.split`: an echoed
+                    // `arguments` JSON can spell `[TOOL_CALLS]` inside a
+                    // string, and the splitter would recognize the text and
+                    // turn that nested marker into a live call. Reasoning and
+                    // content the adapter folded ahead of the echo are split
+                    // the same way the non-echo branches below split them.
+                    var reasoning: String?
+                    var content: String?
+                    if !echoed.leading.isEmpty {
+                        if TurnTextSplitter.containsReasoningClose(echoed.leading) {
+                            let split = TurnTextSplitter.splitThinkingAndResponse(
+                                raw: echoed.leading, promptRequestsThinking: true
+                            )
+                            reasoning = split.think.isEmpty ? nil : split.think
+                            content = split.resp.isEmpty ? nil : split.resp
+                        } else {
+                            content = echoed.leading
+                        }
+                    }
                     rendered.append(.assistant(
-                        reasoning: nil, content: nil, calls: echoed
-                    ))
-                } else if TurnTextSplitter.containsReasoningClose(text) {
-                    // A client's ECHO of the turn: both adapters fold echoed
-                    // reasoning back in as `reasoning + "</think>" + "\n\n" +
-                    // answer` (and the inline-reasoning mode emits the same
-                    // shape). This family writes `[THINK]...[/THINK]`, so
-                    // without this branch the echo renders as plain content:
-                    // the prompt diverges at the FIRST assistant turn, and
-                    // because `ServerTurnMemory` keeps only the LATEST record,
-                    // a three-turn conversation loses its prefix there and
-                    // `cached_tokens` is nil on turn three. Splitting the echo
-                    // back into its parts makes the renderer reproduce the
-                    // pinned bytes.
-                    let split = TurnTextSplitter.splitThinkingAndResponse(
-                        raw: text, promptRequestsThinking: true
-                    )
-                    rendered.append(.assistant(
-                        reasoning: split.think.isEmpty ? nil : split.think,
-                        content: split.resp.isEmpty ? nil : split.resp
+                        reasoning: reasoning, content: content, calls: echoed.calls
                     ))
                 } else {
-                    rendered.append(.assistant(reasoning: nil, content: text))
+                    let parts = NemoChonkReply.split(text)
+                    if parts.recognized {
+                        // Already a rendering of this family's assistant turn.
+                        var calls: [NemoChonkToolCall] = []
+                        for block in NemoChonkReply.canonicalCalls(in: parts.content) {
+                            calls.append(block)
+                        }
+                        let content = NemoChonkReply.removingCanonicalBlocks(parts.content)
+                        rendered.append(.assistant(
+                            reasoning: parts.reasoning.isEmpty ? nil : parts.reasoning,
+                            content: content.isEmpty ? nil : content,
+                            calls: calls
+                        ))
+                    } else if TurnTextSplitter.containsReasoningClose(text) {
+                        // A client's ECHO of the turn: both adapters fold echoed
+                        // reasoning back in as `reasoning + close tag + "\n\n" +
+                        // answer` (and the inline-reasoning mode emits the same
+                        // shape). This family writes `[THINK]...[/THINK]`, so
+                        // without this branch the echo renders as plain content:
+                        // the prompt diverges at the FIRST assistant turn, and
+                        // because `ServerTurnMemory` keeps only the LATEST record,
+                        // a three-turn conversation loses its prefix there and
+                        // `cached_tokens` is nil on turn three. Splitting the echo
+                        // back into its parts makes the renderer reproduce the
+                        // pinned bytes.
+                        let split = TurnTextSplitter.splitThinkingAndResponse(
+                            raw: text, promptRequestsThinking: true
+                        )
+                        rendered.append(.assistant(
+                            reasoning: split.think.isEmpty ? nil : split.think,
+                            content: split.resp.isEmpty ? nil : split.resp
+                        ))
+                    } else {
+                        rendered.append(.assistant(reasoning: nil, content: text))
+                    }
                 }
             }
             return Self.nemoChonkRendered(
@@ -1070,9 +1118,12 @@ public enum ChatPromptFormatter {
     /// three blocks immediately after the BOS -- `[SYSTEM_PROMPT]` when there
     /// is a system turn, else `[AVAILABLE_TOOLS]` when there are tools, else
     /// `[MODEL_SETTINGS]` -- so the probe requires one of those as a PREFIX of
-    /// the remainder. A `contains` here is not enough: a user prompt that
-    /// starts with `<s>` and later QUOTES `[INST]` (a pasted transcript) would
-    /// still be taken for a rendered prompt.
+    /// the remainder, and the block must be COMPLETE (its closing marker
+    /// present). A `contains` here is not enough: a user prompt that starts
+    /// with `<s>` and later QUOTES `[INST]` (a pasted transcript) would still
+    /// be taken for a rendered prompt, and a message that merely starts with
+    /// the opening marker text (`<s>[MODEL_SETTINGS]`) must still be escaped
+    /// and framed rather than pass through verbatim.
     static func isAlreadyNemoChonkTemplated(
         _ prompt: String,
         markers: NemoChonkPromptMarkers = .familyDefault
@@ -1080,9 +1131,16 @@ public enum ChatPromptFormatter {
         let trimmed = prompt.drop { $0.isWhitespace }
         guard trimmed.hasPrefix(markers.beginOfText) else { return false }
         let rest = trimmed.dropFirst(markers.beginOfText.count)
-        return [markers.beginSystem, markers.beginTools, markers.beginModelSettings]
-            .filter { !$0.isEmpty }
-            .contains { rest.hasPrefix($0) }
+        for (open, close) in [
+            (markers.beginSystem, markers.endSystem),
+            (markers.beginTools, markers.endTools),
+            (markers.beginModelSettings, markers.endModelSettings),
+        ] where !open.isEmpty && !close.isEmpty {
+            guard rest.hasPrefix(open) else { continue }
+            let body = rest.dropFirst(open.count)
+            return body.range(of: close) != nil
+        }
+        return false
     }
 
     /// Whether a prompt is already a rendering of this family's template.

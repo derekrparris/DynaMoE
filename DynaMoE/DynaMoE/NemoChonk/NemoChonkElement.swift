@@ -229,7 +229,8 @@ nonisolated public enum NemoChonkElement {
     ) -> [Float] {
         guard logicalColumns > 0 else { return [] }
         var out = [Float](repeating: 0, count: logicalColumns)
-        let blocks = (logicalColumns + 31) / 32
+        // Written so the addition cannot overflow for a huge `logicalColumns`.
+        let blocks = logicalColumns / 32 + (logicalColumns % 32 == 0 ? 0 : 1)
         for b in 0..<blocks {
             let scale = e8m0ToFloat(scales[b])
             let start = b * 32

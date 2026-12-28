@@ -7,8 +7,9 @@
 //  continuation after a tool result answers, and both API protocols answer a
 //  tool request with correct follow-up history.
 //
-//  OPT-IN: the host forward is scalar Swift over a 63 GB checkpoint, so a turn
-//  is minutes. Touch `/tmp/dynamoe_nemochonk_tool_turn` to run the gates.
+//  The real-checkpoint gates are OPT-IN on /tmp/dynamoe_nemochonk_tool_turn.
+//  They run through the device graph when it is available (the host graph is
+//  the fallback); the prompt-size case runs without the marker.
 //
 //  The SHORT prompt is the one the gates run: the v15 template's own
 //  `[AVAILABLE_TOOLS]` block plus the user's ask, 96 tokens. The full
@@ -37,7 +38,7 @@ final class NemoChonkToolTurnTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -114,6 +115,8 @@ final class NemoChonkToolTurnTests: XCTestCase {
                   ) else { continue }
             buffers[shard.index] = buffer
         }
+        savedEngineConfiguration = CompletionEngine.shared.configurationSnapshot()
+        savedOperatorDefaults = NemoChonkOperatorDefaults.neutralize()
         CompletionEngine.shared.configure(
             summary: segmented, modelConfig: try bridgedConfig(),
             tokenizer: try tokenizer(snapshot), shardBuffers: buffers,
@@ -122,11 +125,21 @@ final class NemoChonkToolTurnTests: XCTestCase {
         return engine
     }
 
+    private var savedEngineConfiguration: CompletionEngine.ConfigurationSnapshot?
+    private var savedOperatorDefaults: (() -> Void)?
+
     private func unconfigure() {
-        CompletionEngine.shared.configure(
-            summary: nil, modelConfig: nil, tokenizer: nil,
-            shardBuffers: [:], activeLoadedModelPath: nil
-        )
+        savedOperatorDefaults?()
+        savedOperatorDefaults = nil
+        if let savedEngineConfiguration {
+            CompletionEngine.shared.restoreConfiguration(savedEngineConfiguration)
+            self.savedEngineConfiguration = nil
+        } else {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
     }
 
     private func request(
@@ -568,17 +581,6 @@ extension NemoChonkToolTurnTests {
             ServerRequestLogRecorder.shared.useOverrideStore(nil)
         }
 
-        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
-        // app-hosted test host shares this defaults domain with the operator's
-        // installed app -- writing it wakes that app's Settings window, whose
-        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
-        // suite's port from the shared `dynamoe_server_port`.
-        defaults.set(port, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(false, forKey: ServerController.inlineReasoningKey)
-        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
-        ServerRequestLogRecorder.shared.useOverrideStore(store)
-
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
         // The app-hosted test host shares `UserDefaults.standard` with the
         // operator's installed app, so a run that left `dynamoe_server_port` set
@@ -593,6 +595,17 @@ extension NemoChonkToolTurnTests {
                 port: port, reportedModel: await testServerHealthModel(port)
             )
         }
+        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
+        // app-hosted test host shares this defaults domain with the operator's
+        // installed app -- writing it wakes that app's Settings window, whose
+        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
+        // suite's port from the shared `dynamoe_server_port`. Written AFTER
+        // the port check so a refused run leaves the defaults alone.
+        defaults.set(port, forKey: ServerController.portKey)
+        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        defaults.set(false, forKey: ServerController.inlineReasoningKey)
+        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
+        ServerRequestLogRecorder.shared.useOverrideStore(store)
         ServerController.shared.start()
         do {
             try await testServerWaitUntilListening(port: port)

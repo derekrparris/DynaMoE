@@ -149,9 +149,10 @@ impl DynaMoeTokenizer {
     }
 
     /// The id of a named special token, or nil when the vocabulary has no such
-    /// token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
-    /// by name rather than hardcoding ids, so a tokenizer file that renumbers
-    /// them is a refusal instead of a wrong marker.
+    /// token. The NemoChonk launch path resolves the family's prompt and image
+    /// markers by name (`CompletionEngine.nemoChonkMarkerMismatch`) and refuses
+    /// a tokenizer that drops or renumbers one, rather than hardcoding ids and
+    /// silently running ordinary tokens for a marker.
     pub fn special_token_id(&self, name: String) -> Option<u32> {
         match &self.backend {
             TokenizerBackend::HuggingFace(tokenizer)

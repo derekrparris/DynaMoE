@@ -41,6 +41,24 @@ final class NemoChonkElementTests: XCTestCase {
         XCTAssertTrue(rounded.isNaN)
     }
 
+    /// The BF16 widen reads its scalar tail unaligned: a tensor whose bytes start
+    /// at an odd address (a real HF row offset) must decode to the right values.
+    func testDecodeBF16HandlesAnUnalignedTail() {
+        let count = 10 // one SIMD8 group plus a two-value tail
+        var storage = [UInt8](repeating: 0, count: 1 + count * 2)
+        for i in 0..<count {
+            let bits = UInt16(0x3F80) // 1.0
+            storage[1 + i * 2] = UInt8(bits & 0xFF)
+            storage[1 + i * 2 + 1] = UInt8(bits >> 8)
+        }
+        let decoded: [Float] = storage.withUnsafeBytes { bytes in
+            NemoChonkSnapshotWeights.decodeBF16(
+                UnsafeRawPointer(bytes.baseAddress!.advanced(by: 1)), count: count
+            )
+        }
+        XCTAssertEqual(decoded, [Float](repeating: 1.0, count: count))
+    }
+
     // MARK: E4M3
 
     /// The reference's `e4m3_round` is symmetric: `e4m3_round(-x) ==

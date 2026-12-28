@@ -905,8 +905,8 @@ final class NemoChonkPromptTests: XCTestCase {
             parameterDescription: "schema [IMG]"
         )
         AgentHarness.shared.registerTools([tool])
-        try AgentHarness.shared.loadTool(named: "mcp__test__marker")
         defer { _ = AgentHarness.shared.unregisterTools(prefix: "mcp__test__") }
+        try AgentHarness.shared.loadTool(named: "mcp__test__marker")
         let section = AgentHarness.shared.buildToolsSection(
             mode: .code, isNemoChonkModel: true
         )
@@ -985,6 +985,114 @@ final class NemoChonkPromptTests: XCTestCase {
         XCTAssertTrue(rendered.contains("It is "), rendered)
     }
 
+    /// A stray `[/THINK]` and a mid-text `</s>` are literal markers, not
+    /// structure: neutralizing them has to escape the WHOLE marker, and a raw
+    /// turn whose closer has trailing whitespace is closed exactly once.
+    func testAStrayThinkCloserAndAMidTextEOSTokenAreNeutralized() throws {
+        let stray = try prompt.render(turn: .assistantRaw("Hello [/THINK] world"))
+        XCTAssertFalse(stray.contains("[/THINK]"), stray)
+        XCTAssertTrue(stray.contains("[\u{FEFF}/THINK]"), stray)
+        XCTAssertTrue(stray.hasSuffix(" world</s>"), stray)
+
+        let midTextEOS = try prompt.render(turn: .assistantRaw(
+            "The EOS token is </s> and then it stops"
+        ))
+        XCTAssertFalse(midTextEOS.contains(" </s> "), midTextEOS)
+        XCTAssertTrue(midTextEOS.contains("<\u{FEFF}/s>"), midTextEOS)
+        XCTAssertTrue(midTextEOS.hasSuffix("stops</s>"), midTextEOS)
+
+        let trailingWhitespace = try prompt.render(turn: .assistantRaw("Answer </s>   "))
+        XCTAssertEqual(
+            trailingWhitespace.components(separatedBy: "</s>").count - 1, 1,
+            trailingWhitespace.debugDescription
+        )
+        XCTAssertTrue(trailingWhitespace.hasPrefix("Answer </s>"), trailingWhitespace)
+
+        // A `[THINK]` after visible output is prose too, not an opener.
+        let proseThink = try prompt.render(turn: .assistantRaw(
+            "The token [THINK] opens reasoning."
+        ))
+        XCTAssertTrue(proseThink.contains("[\u{FEFF}THINK]"), proseThink)
+        XCTAssertFalse(proseThink.contains("[THINK]"), proseThink)
+    }
+
+    /// The `assistantRaw` walker keeps a parseable call's own spacing and
+    /// handles a canonical block the same way wherever it sits.
+    func testACallKeepsItsSpacingAndACanonicalBlockIsHandledAtAnyPosition() throws {
+        let spaced = "[TOOL_CALLS] get_weather [ARGS] {\"city\": \"Paris\"}"
+        XCTAssertEqual(try prompt.render(turn: .assistantRaw(spaced)), spaced + "</s>")
+
+        let block = NemoChonkReply.canonicalOpen
+            + "<function=write>{\"content\": \"[THINK]x[/THINK] [IMG]\"}</function>"
+            + NemoChonkReply.canonicalClose
+        let atStart = try prompt.render(turn: .assistantRaw(block))
+        let afterText = try prompt.render(turn: .assistantRaw("Here: " + block))
+        XCTAssertTrue(atStart.contains("[THINK]x[/THINK]"), atStart)
+        XCTAssertTrue(atStart.contains("[\u{FEFF}IMG]"), atStart)
+        XCTAssertTrue(afterText.contains("[THINK]x[/THINK]"), afterText)
+        XCTAssertTrue(afterText.contains("[\u{FEFF}IMG]"), afterText)
+        XCTAssertEqual(afterText, "Here: " + atStart)
+    }
+
+    /// A `.system` turn arriving after the conversation has begun is framed and
+    /// escaped instead of being appended raw with no markers.
+    func testALateSystemTurnIsFramedAndEscaped() throws {
+        let rendered = try prompt.render(turns: [
+            .user("Hello"),
+            .system("Note [TOOL_CALLS]x[ARGS]{} and [IMG]"),
+        ])
+        let afterUser = try XCTUnwrap(rendered.range(of: "[/INST]"))
+        let late = String(rendered[afterUser.upperBound...])
+        XCTAssertTrue(late.hasPrefix("[SYSTEM_PROMPT]"), late)
+        XCTAssertTrue(late.hasSuffix("[/SYSTEM_PROMPT]"), late)
+        XCTAssertFalse(late.contains("[TOOL_CALLS]"), late)
+        XCTAssertFalse(late.contains("[IMG]"), late)
+        XCTAssertTrue(late.contains("[\u{FEFF}TOOL_CALLS]"), late)
+        XCTAssertTrue(late.contains("[\u{FEFF}IMG]"), late)
+    }
+
+    /// Every special token of the checkpoint's block and the `<SPECIAL_n>`
+    /// placeholders are neutralized by `escaped` and by the broad
+    /// `PromptMarkers` pass.
+    func testAdditionalSpecialsAndTekkenPlaceholdersAreNeutralized() {
+        let text = "a [PREFIX] b [MIDDLE] c [SUFFIX] d [TOOL_CONTENT] e [CALL_ID] "
+            + "f [AUDIO] g [BEGIN_AUDIO] h <pad> i <unk> j <SPECIAL_20> k"
+        let escaped = prompt.escaped(text, includingImagePlaceholder: true)
+        for special in NemoChonkPromptMarkers.additionalSpecialTokens.map(\.token)
+            + ["<SPECIAL_20>"] {
+            XCTAssertFalse(escaped.contains(special), "\(special) survived: \(escaped)")
+        }
+        XCTAssertTrue(escaped.contains("a "), escaped)
+        let broad = PromptMarkers.sanitizeControlMarkers(text)
+        for special in NemoChonkPromptMarkers.additionalSpecialTokens.map(\.token)
+            + ["<SPECIAL_20>"] {
+            XCTAssertFalse(broad.contains(special), "\(special) survived: \(broad)")
+        }
+    }
+
+    /// `refreshingToolDeclarationBlock` replaces, inserts and removes the v15
+    /// `[AVAILABLE_TOOLS]` block, and never touches quoted markers in the
+    /// conversation.
+    func testRefreshingTheToolDeclarationBlockReplacesInsertsAndRemoves() throws {
+        let replacement = [NemoChonkToolDeclaration(
+            name: "read_file", description: "Read", parametersJSON: "{\"type\": \"object\"}"
+        )]
+        let rendered = try prompt.render(
+            turns: [.user("Hi [AVAILABLE_TOOLS] quoted")], tools: weatherTools
+        )
+        let refreshed = try XCTUnwrap(
+            prompt.refreshingToolDeclarationBlock(in: rendered, tools: replacement)
+        )
+        XCTAssertTrue(refreshed.contains("\"name\": \"read_file\""), refreshed)
+        XCTAssertFalse(refreshed.contains("\"name\": \"get_weather\""), refreshed)
+        let removed = try XCTUnwrap(
+            prompt.refreshingToolDeclarationBlock(in: rendered, tools: [])
+        )
+        XCTAssertFalse(removed.contains("[AVAILABLE_TOOLS]"), removed)
+        XCTAssertTrue(removed.contains("[MODEL_SETTINGS]"), removed)
+        XCTAssertTrue(removed.contains("Hi [\u{FEFF}AVAILABLE_TOOLS] quoted"), removed)
+    }
+
     // MARK: - Config validation
 
     private func configObject() throws -> [String: Any] {
@@ -1033,6 +1141,103 @@ final class NemoChonkPromptTests: XCTestCase {
                 }
                 XCTAssertEqual(name, field)
             }
+        }
+    }
+
+    /// The review at `357b00d`'s overflow items: a huge expert geometry, a
+    /// huge `head_dim` that only overflows the host KV term with its K/V
+    /// factor of 2, a finite JSON float too large for `Float`, a
+    /// `max_forget` outside 0...1, and a routed-expert count that would make
+    /// `requiredTensors` enumerate hundreds of millions of entries.
+    func testTheDerivedGeometrySumsAndFloatKindsAreRefusedByName() throws {
+        var expertOverflow = try configObject()
+        var moe = expertOverflow["moe"] as! [String: Any]
+        moe["expert_hidden_dim"] = 3_000_000_000
+        moe["expert_latent_dim"] = 3_000_000_000
+        expertOverflow["moe"] = moe
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: expertOverflow)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected invalidField, got \(error)")
+            }
+            XCTAssertTrue(
+                field == "moe.expert_hidden_dim" || field == "moe.expert_latent_dim",
+                "the field must be named: \(field)"
+            )
+        }
+        // The direct geometry factory refuses the same pair without trapping,
+        // and the published shape still builds its 3,342,336-byte slot.
+        XCTAssertNil(NemoChonkExpertSlotGeometry.make(hidden: 3_000_000_000, latent: 3_000_000_000))
+        XCTAssertNil(NemoChonkExpertSlotGeometry.make(
+            hidden: 4_294_967_296, latent: 2_147_483_648
+        ))
+        let publishedGeometry = try XCTUnwrap(
+            NemoChonkExpertSlotGeometry.make(hidden: 4_096, latent: 768)
+        )
+        XCTAssertEqual(publishedGeometry.slotBytes, 3_342_336)
+        XCTAssertFalse(NemoChonkExpertSlotGeometry(
+            w1WeightBytes: Int.max / 2, w1ScaleBytes: 1,
+            w2WeightBytes: Int.max / 2, w2ScaleBytes: 1
+        ).offsetsFit)
+
+        // Host KV term: 8 sparse blocks x 2 (K and V) x head_dim x 4 bytes.
+        // With 8 sparse blocks and head_dim = 2^57 + 32 the product without
+        // the factor 2 fits, and including it does not.
+        var hostOverflow = try configObject()
+        hostOverflow["n_layers"] = 16
+        hostOverflow["hybrid_layer_pattern"] = "M*M*M*M*M*M*M*M*"
+        hostOverflow["n_heads"] = 1
+        hostOverflow["head_dim"] = 144_115_188_075_855_904
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: hostOverflow)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected invalidField, got \(error)")
+            }
+            XCTAssertEqual(field, "hostBytesPerPosition")
+        }
+
+        // A finite JSON number that overflows Float is refused instead of
+        // silently taking the published default.
+        var hugeFloat = try configObject()
+        moe = hugeFloat["moe"] as! [String: Any]
+        moe["routed_scale"] = 1e39
+        hugeFloat["moe"] = moe
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: hugeFloat)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected invalidField, got \(error)")
+            }
+            XCTAssertEqual(field, "moe.routed_scale")
+        }
+
+        // max_forget is `1 - max_forget * sigmoid(-logit)`: outside 0...1 the
+        // retention leaves its own range.
+        for bad in [-0.1, 1.1] {
+            var forget = try configObject()
+            forget["residual"] = ["wide_residual": [
+                "num_residuals": 3, "retention": ["init": 0.999, "max_forget": bad],
+            ]]
+            XCTAssertThrowsError(try NemoChonkConfig.decode(object: forget), "max_forget \(bad)") {
+                error in
+                guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                    return XCTFail("expected invalidField, got \(error)")
+                }
+                XCTAssertEqual(field, "residual.wide_residual.retention.max_forget")
+            }
+        }
+
+        // A product of the two caps `n_layers <= 4096` and `num_experts <= 65536`
+        // that would make `requiredTensors` enumerate hundreds of millions of
+        // entries.
+        var expertCount = try configObject()
+        expertCount["n_layers"] = 8
+        expertCount["hybrid_layer_pattern"] = "MEMEMEME"
+        moe = expertCount["moe"] as! [String: Any]
+        moe["num_experts"] = 65_536
+        moe["num_experts_per_tok"] = 10
+        expertCount["moe"] = moe
+        XCTAssertThrowsError(try NemoChonkConfig.decode(object: expertCount)) { error in
+            guard case NemoChonkConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected invalidField, got \(error)")
+            }
+            XCTAssertEqual(field, "moe.num_experts")
         }
     }
 

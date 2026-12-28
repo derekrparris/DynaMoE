@@ -23,7 +23,7 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -72,6 +72,17 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
     }
 
     // MARK: - The published checkpoint
+
+    /// A required tensor missing from the catalog is a refusal by name, not a
+    /// zero-byte term (which under-priced the dense/routed totals and the
+    /// per-expert slot).
+    func testAMissingRequiredTensorIsARefusal() throws {
+        let config = try syntheticConfig()
+        let empty = NemoChonkWeightCatalog(mainFile: [])
+        let plan = NemoChonkMemoryPlan.make(config: config, catalog: empty, contextLength: 64)
+        let refusal = try XCTUnwrap(plan.refusal)
+        XCTAssertTrue(refusal.contains("tok_embeddings.weight"), refusal)
+    }
 
     func testThePublishedPlanPricesTheHostForm() throws {
         let plan = try publishedPlan()

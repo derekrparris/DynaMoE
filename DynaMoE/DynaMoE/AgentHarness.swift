@@ -4066,6 +4066,40 @@ extension ToolExecutionStatus {
     }
 }
 
+/// The names of every installed tool, readable from outside the main actor.
+///
+/// `AgentHarness` is MainActor-isolated (`SWIFT_DEFAULT_ACTOR_ISOLATION`), so
+/// a detached turn task cannot read `tools` for them, and reading it anyway is
+/// a data race. Both `AgentHarness.parseToolCalls(from:)` and
+/// `StreamingToolParser.parseStreamingToolCalls` need the set for the parser's
+/// raw-JSON fallback, so the registry mirrors its keys here under a lock on
+/// every registration change.
+public nonisolated final class RegisteredToolNames: @unchecked Sendable {
+    public static let shared = RegisteredToolNames()
+    private let lock = NSLock()
+    private var names: Set<String> = []
+
+    private init() {}
+
+    public var snapshot: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return names
+    }
+
+    func insert(_ name: String) {
+        lock.lock()
+        names.insert(name)
+        lock.unlock()
+    }
+
+    func remove(_ name: String) {
+        lock.lock()
+        names.remove(name)
+        lock.unlock()
+    }
+}
+
 public final class AgentHarness {
     public static let shared = AgentHarness()
 
@@ -4782,6 +4816,7 @@ public final class AgentHarness {
 
     public func registerTool(_ tool: AgentTool) {
         tools[tool.definition.function.name] = tool
+        RegisteredToolNames.shared.insert(tool.definition.function.name)
         // Re-registering an already-loaded tool keeps it loaded.
         mutateLoadedTools { set in
             if set[tool.definition.function.name] != nil {
@@ -4799,6 +4834,7 @@ public final class AgentHarness {
         mutateLoadedTools { set in
             for tool in batch {
                 tools[tool.definition.function.name] = tool
+                RegisteredToolNames.shared.insert(tool.definition.function.name)
                 if set[tool.definition.function.name] != nil {
                     set[tool.definition.function.name] = tool
                 }
@@ -4820,6 +4856,7 @@ public final class AgentHarness {
     @discardableResult
     public func unregisterTool(named name: String) -> Bool {
         let wasInstalled = tools.removeValue(forKey: name) != nil
+        if wasInstalled { RegisteredToolNames.shared.remove(name) }
         let wasLoaded = mutateLoadedTools { $0.removeValue(forKey: name) != nil }
         if wasInstalled || wasLoaded {
             syncGrammar()
@@ -4834,6 +4871,7 @@ public final class AgentHarness {
         guard !matching.isEmpty else { return 0 }
         for name in matching {
             tools.removeValue(forKey: name)
+            RegisteredToolNames.shared.remove(name)
         }
         mutateLoadedTools { set in
             for name in matching {
@@ -4852,6 +4890,7 @@ public final class AgentHarness {
         var removed = Set<String>()
         for name in names where tools.removeValue(forKey: name) != nil {
             removed.insert(name)
+            RegisteredToolNames.shared.remove(name)
         }
         let removedFromSet = mutateLoadedTools { set -> Set<String> in
             var gone = Set<String>()
@@ -6127,8 +6166,27 @@ public final class AgentHarness {
     /// committing to a call). Returns the prompt unchanged when it carries no tools
     /// section (non-agent chat) or the rendered section already matches the registry.
     public func refreshingLoadedToolsSection(
-        inPrompt prompt: String, mode: AgentMode = .code, isNemoChonkModel: Bool = false
+        inPrompt originalPrompt: String, mode: AgentMode = .code, isNemoChonkModel: Bool = false
     ) -> String {
+        var prompt = originalPrompt
+        // NemoChonk declares its tools in the v15 template's own
+        // `[AVAILABLE_TOOLS]` block, separate from the `# Tools` section
+        // below: a live `tools_load`/`tools_unload` has to rewrite BOTH, or
+        // the two surfaces disagree for the rest of the run. The harness
+        // receives the definitions through `$activeTurnToolSet`, which the
+        // caller binds around this call.
+        if isNemoChonkModel {
+            let declarations = availableToolDefinitions(mode: mode)
+                .map { NemoChonkToolDeclaration($0) }
+            if let refreshed = NemoChonkPrompt().refreshingToolDeclarationBlock(
+                in: prompt, tools: declarations
+            ) {
+                if refreshed != prompt {
+                    print("🔄 [TOOLS] NemoChonk [AVAILABLE_TOOLS] changed since this prompt was built — rewriting it")
+                }
+                prompt = refreshed
+            }
+        }
         let sectionMarker = "# Tools\n\nOnly the following functions are currently loaded and callable:"
         guard let toolsStart = prompt.range(of: sectionMarker)?.lowerBound else { return prompt }
         // This heading is a STRUCTURAL anchor, not just prose: it is where the
@@ -7444,6 +7502,20 @@ public final class AgentHarness {
     // MARK: - Tolerant Tool Call Parser (XML + JSON + Multi-Call + Truncation Recovery)
 
     public func parseToolCalls(from text: String) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
+        AgentHarness.parseToolCalls(
+            from: text, knownToolNames: RegisteredToolNames.shared.snapshot
+        )
+    }
+
+    /// The pure body of `parseToolCalls(from:)`, callable off the main actor.
+    ///
+    /// `knownToolNames` is what the raw-JSON fallback matches a bare
+    /// `{"name": ..., "arguments": ...}` against. A caller outside the main
+    /// actor cannot read `tools`, so the names are passed in (the harness
+    /// mirrors them into `RegisteredToolNames`).
+    public nonisolated static func parseToolCalls(
+        from text: String, knownToolNames: Set<String>
+    ) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
         // A parameter closer the model split across lines (`</parameter=\n>`) would
         // otherwise be absorbed into the argument value and handed to the tool as
         // literal markup. Normalize before any of the parsers below look at it.
@@ -7452,7 +7524,7 @@ public final class AgentHarness {
         var broken: [String] = []
 
         // 1. Native XML function calls (<function=name>...<parameter=k>v</parameter>...)
-        let xmlCalls = parseAllXMLFunctionCalls(text)
+        let xmlCalls = AgentHarness.parseAllXMLFunctionCalls(text)
         if !xmlCalls.isEmpty {
             return (xmlCalls, [])
         }
@@ -7469,10 +7541,10 @@ public final class AgentHarness {
             let innerText = nsText.substring(with: innerRange).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !innerText.isEmpty else { continue }
 
-            let innerXml = parseAllXMLFunctionCalls(innerText)
+            let innerXml = AgentHarness.parseAllXMLFunctionCalls(innerText)
             if !innerXml.isEmpty {
                 calls.append(contentsOf: innerXml)
-            } else if let parsed = extractBalancedJSON(innerText) {
+            } else if let parsed = AgentHarness.extractBalancedJSON(innerText) {
                 if let name = parsed["name"] as? String {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
@@ -7494,10 +7566,10 @@ public final class AgentHarness {
             let parts = text.components(separatedBy: "<tool_call>")
             for part in parts.dropFirst() {
                 let candidate = part.replacingOccurrences(of: "</tool_call>", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let candXml = parseAllXMLFunctionCalls(candidate)
+                let candXml = AgentHarness.parseAllXMLFunctionCalls(candidate)
                 if !candXml.isEmpty {
                     calls.append(contentsOf: candXml)
-                } else if let parsed = extractBalancedJSON(candidate), let name = parsed["name"] as? String {
+                } else if let parsed = AgentHarness.extractBalancedJSON(candidate), let name = parsed["name"] as? String {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
                     calls.append(ParsedToolCall(name: name, arguments: args, rawArguments: rawArgs, rawText: candidate))
@@ -7509,8 +7581,7 @@ public final class AgentHarness {
 
         // 4. Fallback: Check if output contains raw JSON with a recognized tool name
         if calls.isEmpty {
-            let knownToolNames = Set(allToolDefinitions.map { $0.function.name })
-            if let parsed = extractBalancedJSON(text), let name = parsed["name"] as? String {
+            if let parsed = AgentHarness.extractBalancedJSON(text), let name = parsed["name"] as? String {
                 if knownToolNames.contains(name) {
                     let args = (parsed["arguments"] as? [String: Any]) ?? [:]
                     let rawArgs = (parsed["arguments"] != nil) ? String(describing: parsed["arguments"]!) : ""
@@ -7522,7 +7593,7 @@ public final class AgentHarness {
         return (calls, broken)
     }
 
-    public func parseAllXMLFunctionCalls(_ text: String) -> [ParsedToolCall] {
+    public nonisolated static func parseAllXMLFunctionCalls(_ text: String) -> [ParsedToolCall] {
         var calls: [ParsedToolCall] = []
         let fnRegex = try? NSRegularExpression(pattern: "<function=([^>]+)>([\\s\\S]*?)(?:</function>|(?=<function=)|$)", options: [])
         let nsText = text as NSString
@@ -7557,7 +7628,7 @@ public final class AgentHarness {
             if let data = trimmedBody.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 args = json
-            } else if let parsed = extractBalancedJSON(body) {
+            } else if let parsed = AgentHarness.extractBalancedJSON(body) {
                 args = parsed
             } else {
                 let paramRegex = try? NSRegularExpression(pattern: "<parameter=([^>]+)>([\\s\\S]*?)(?:</parameter>|$)", options: [])
@@ -7599,7 +7670,7 @@ public final class AgentHarness {
     }
 
     /// String & escape aware balanced bracket JSON scanner
-    public func extractBalancedJSON(_ text: String) -> [String: Any]? {
+    public nonisolated static func extractBalancedJSON(_ text: String) -> [String: Any]? {
         var currentIndex = text.startIndex
         while currentIndex < text.endIndex, let startIdx = text[currentIndex...].firstIndex(of: "{") {
             let sub = text[startIdx...]

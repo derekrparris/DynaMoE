@@ -80,6 +80,21 @@ nonisolated public struct NemoChonkPromptMarkers: Sendable, Equatable {
         beginModelSettings: "[MODEL_SETTINGS]",
         endModelSettings: "[/MODEL_SETTINGS]"
     )
+
+    /// The rest of the checkpoint's special-token block that is structural but
+    /// not part of the v15 dialogue template (tekken ranks 11, 14-16, 19,
+    /// 24-25), with the neutral spelling the broad sanitizer uses.
+    ///
+    /// ONE list read by both `NemoChonkPrompt.escaped` (which neutralizes them
+    /// in a rendered turn) and `PromptMarkers.substitutions` (which neutralizes
+    /// them in system-prompt segments that never go through `escaped`), so the
+    /// two vocabularies cannot drift.
+    public static let additionalSpecialTokens: [(token: String, neutral: String)] = [
+        ("<unk>", "[unk]"), ("<pad>", "[pad]"),
+        ("[PREFIX]", "[prefix]"), ("[MIDDLE]", "[middle]"), ("[SUFFIX]", "[suffix]"),
+        ("[TOOL_CONTENT]", "[tool_content]"), ("[CALL_ID]", "[call_id]"),
+        ("[AUDIO]", "[audio]"), ("[BEGIN_AUDIO]", "[begin_audio]"),
+    ]
 }
 
 // MARK: - Effort
@@ -351,17 +366,24 @@ nonisolated public struct NemoChonkPrompt: Sendable {
                 // instructions (`NemoChonkToolDialect.instructions()`) spell a
                 // worked `[TOOL_CALLS]name[ARGS]{...}` example that the model
                 // is meant to read as the markers themselves.
-                if !systemEmitted {
+                if !systemEmitted && !toolsEmitted && !settingsEmitted {
                     output += markers.beginSystem + text + markers.endSystem
                     systemEmitted = true
-                } else {
+                } else if systemEmitted, output.hasSuffix(markers.endSystem) {
+                    // Still the header block: append to the first system turn
+                    // inside the same block, so the model sees one system prompt.
                     let end = markers.endSystem
-                    if output.hasSuffix(end) {
-                        output.removeLast(end.count)
-                        output += text + end
-                    } else {
-                        output += text
-                    }
+                    output.removeLast(end.count)
+                    output += text + end
+                } else {
+                    // A system turn arriving after the conversation has begun
+                    // (or after the tools/settings blocks): it is a system
+                    // message of its own, so frame it and neutralize its markers
+                    // -- appending it raw let a marker in it forge a turn and
+                    // dropped the `[SYSTEM_PROMPT]` frame.
+                    output += markers.beginSystem
+                        + escaped(text, includingImagePlaceholder: true)
+                        + markers.endSystem
                 }
             case .user, .assistant, .assistantRaw, .toolResult:
                 if !toolsEmitted {
@@ -439,6 +461,42 @@ nonisolated public struct NemoChonkPrompt: Sendable {
         return markers.beginTools + "[" + entries.joined(separator: ", ") + "]" + markers.endTools
     }
 
+    /// Rewrites the v15 `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` block of an
+    /// already-rendered prompt against the current tool list.
+    ///
+    /// A live `tools_load`/`tools_unload` changes the registry mid-run: the
+    /// harness rewrites its own `<tools>` section, and this is the family's
+    /// own declaration block so the two surfaces cannot disagree for the rest
+    /// of the run. The block is searched only in the header (before the first
+    /// `[MODEL_SETTINGS]` or `[INST]`), so a conversation that quotes the
+    /// marker cannot be rewritten. Returns nil when the declarations are
+    /// refused or when there is no place to put the block.
+    public func refreshingToolDeclarationBlock(
+        in prompt: String, tools: [NemoChonkToolDeclaration]
+    ) -> String? {
+        let block: String
+        do {
+            block = tools.isEmpty ? "" : try toolDeclarationBlock(tools)
+        } catch {
+            return nil
+        }
+        let settings = prompt.range(of: markers.beginModelSettings)
+        let inst = prompt.range(of: markers.beginInst)
+        let headerEnd = settings?.lowerBound ?? inst?.lowerBound ?? prompt.endIndex
+        if let begin = prompt.range(of: markers.beginTools),
+           let end = prompt.range(of: markers.endTools, range: begin.upperBound..<prompt.endIndex),
+           end.upperBound <= headerEnd {
+            var output = prompt
+            output.replaceSubrange(begin.lowerBound..<end.upperBound, with: block)
+            return output
+        }
+        guard !block.isEmpty else { return prompt }
+        guard let settings else { return nil }
+        var output = prompt
+        output.insert(contentsOf: block, at: settings.lowerBound)
+        return output
+    }
+
     /// `parametersJSON` with every string value's marker literals neutralized.
     ///
     /// Emitted VERBATIM when it carries no marker literal, so a caller's own
@@ -493,12 +551,14 @@ nonisolated public struct NemoChonkPrompt: Sendable {
     /// otherwise forge a turn boundary or a tool call.
     ///
     /// An assistant turn keeps its own STRUCTURAL markers (`[THINK]`,
-    /// `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, a trailing `</s>`) but literal
-    /// marker spellings inside its text, reasoning or argument JSON are
-    /// neutralized too: history replay re-tokenizes the rendered string, so a
-    /// literal `[IMG]` in an earlier answer otherwise becomes token id 10 and
-    /// the engine's placeholder-count check refuses every later turn. A
-    /// generation with no literal marker is byte-for-byte unchanged.
+    /// `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, a trailing `</s>`) while literal
+    /// marker spellings inside its text and reasoning are neutralized too:
+    /// history replay re-tokenizes the rendered string, so a literal `[IMG]` in
+    /// an earlier answer otherwise becomes token id 10 and the engine's
+    /// placeholder-count check refuses every later turn. A call's argument JSON
+    /// is the model's own bytes and keeps its markers (only the image markers
+    /// are neutralized there). A generation with no literal marker is
+    /// byte-for-byte unchanged.
     ///
     /// The system turn is the harness's own prompt, whose worked tool example
     /// spells the markers on purpose, so it is written verbatim; untrusted
@@ -543,7 +603,12 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             let neutralized = NemoChonkReply.neutralizingLiteralMarkers(
                 in: raw, markers: markers
             )
-            return neutralized.hasSuffix(markers.endOfText)
+            // Trailing whitespace after the closer is allowed (the same rule
+            // the walker's own trailing check uses), so a raw generation
+            // ending "</s>   " does not get a second closer.
+            return NemoChonkReply.endsWithEndOfText(
+                neutralized[...], markers: markers
+            )
                 ? neutralized
                 : neutralized + markers.endOfText
         case .toolResult(let content, let imageCount):
@@ -601,16 +666,7 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             markers.beginModelSettings, markers.endModelSettings,
             NemoChonkVisionMarkers.familyDefault.imageBreakToken,
             NemoChonkVisionMarkers.familyDefault.imageEndToken,
-            // The rest of the checkpoint's special-token block that is
-            // structural: tekken special-tokenizes these ANYWHERE in the
-            // prompt too, so a user message or a file that spells one would
-            // become that token id. Taken from the published `tekken.json`
-            // (ranks 11, 14-16, 19, 24-25) rather than retyped.
-            "<unk>", "<pad>",
-            "[PREFIX]", "[MIDDLE]", "[SUFFIX]",
-            "[TOOL_CONTENT]", "[CALL_ID]",
-            "[AUDIO]", "[BEGIN_AUDIO]",
-        ]
+        ] + NemoChonkPromptMarkers.additionalSpecialTokens.map(\.token)
         if includingImagePlaceholder {
             literals.append(NemoChonkVisionMarkers.familyDefault.imagePlaceholder)
         }
@@ -621,6 +677,14 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             out = out.replacingOccurrences(
                 of: literal,
                 with: String(first) + "\u{FEFF}" + String(literal.dropFirst())
+            )
+        }
+        // The checkpoint's 972 `<SPECIAL_n>` placeholder tokens are specials
+        // too (tekken scans them so `encode(decode([20])) == [20]`), and the
+        // literal list cannot enumerate them: break the prefix instead.
+        if out.contains("<SPECIAL_") {
+            out = out.replacingOccurrences(
+                of: "<SPECIAL_", with: "<\u{FEFF}SPECIAL_"
             )
         }
         return out

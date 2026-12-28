@@ -127,6 +127,29 @@ nonisolated struct NemoChonkJSON {
         return parsed
     }
 
+    /// Whether a JSON number is finite as a `Float` (not only as a `Double`).
+    ///
+    /// `1e39` is a finite JSON number that overflows `Float`; `float(_:)`
+    /// answers nil for it and an optional field would silently take its
+    /// published default even though the key is present. The type pass uses
+    /// this so such a value is refused by name instead.
+    static func isFiniteFloat(_ value: Any) -> Bool {
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return false }
+        let parsed: Float?
+        if let f = value as? Float {
+            parsed = f
+        } else if let n = value as? NSNumber {
+            parsed = n.floatValue
+        } else if let d = value as? Double {
+            parsed = Float(d)
+        } else if let s = value as? String {
+            parsed = Float(s)
+        } else {
+            parsed = nil
+        }
+        return parsed?.isFinite == true
+    }
+
     func bool(_ key: String) -> Bool? {
         guard let value = raw[key] else { return nil }
         if let b = value as? Bool { return b }
@@ -1015,6 +1038,22 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                 "n_layers", "\(nLayers): at most 4,096 sublayers"
             )
         }
+        // `requiredTensors` enumerates every routed expert's four tensors for
+        // every MoE block, so the two caps above together still allowed
+        // 4,096 sublayers x 65,536 experts -- hundreds of millions of tuples,
+        // a hang/OOM before any catalog validation could run. Bound their
+        // product too.
+        let moeBlockCount = blocks.filter { $0.ffn == .moe }.count
+        let (routedExpertTensors, routedOverflow) = moe.numExperts
+            .multipliedReportingOverflow(by: max(1, moeBlockCount))
+        guard !routedOverflow, routedExpertTensors <= 250_000 else {
+            throw NemoChonkConfigError.invalidField(
+                "moe.num_experts",
+                "\(moe.numExperts) experts x \(moeBlockCount) MoE block(s) is "
+                    + "\(routedOverflow ? "past Int.max" : "\(routedExpertTensors)") "
+                    + "routed expert entries; at most 250,000 are supported"
+            )
+        }
         guard moe.numExpertsPerTok <= moe.numExperts else {
             throw NemoChonkConfigError.invalidField(
                 "moe.num_experts_per_tok",
@@ -1025,6 +1064,40 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try requirePositive(moe.expertLatentDim, "moe.expert_latent_dim")
         try requireMultiple(moe.expertHiddenDim, of: 32, "moe.expert_hidden_dim")
         try requireMultiple(moe.expertLatentDim, of: 32, "moe.expert_latent_dim")
+        // One routed expert's slot is the sum of four regions derived from
+        // these two dims (`NemoChonkExpertSlotGeometry.make`):
+        // hidden*latent/2 + hidden*latent/32 + latent*hidden/2 +
+        // latent*hidden/32. Both the individual product AND their sum must
+        // fit an Int: 3e9 x 3e9 fits as a product (9e18 < Int.max) while the
+        // sum of its four regions does not, and that trapped in
+        // `w2ScaleOffset` instead of being refused by name.
+        let expertProduct = try requireProductFits([
+            (moe.expertHiddenDim, "moe.expert_hidden_dim"),
+            (moe.expertLatentDim, "moe.expert_latent_dim"),
+        ])
+        _ = expertProduct
+        let expertRegionW1 = try requireProductFits([
+            (moe.expertHiddenDim, "moe.expert_hidden_dim"),
+            (moe.expertLatentDim / 2, "moe.expert_latent_dim"),
+        ])
+        let expertRegionScale1 = try requireProductFits([
+            (moe.expertHiddenDim, "moe.expert_hidden_dim"),
+            (moe.expertLatentDim / 32, "moe.expert_latent_dim"),
+        ])
+        let expertRegionW2 = try requireProductFits([
+            (moe.expertLatentDim, "moe.expert_latent_dim"),
+            (moe.expertHiddenDim / 2, "moe.expert_hidden_dim"),
+        ])
+        let expertRegionScale2 = try requireProductFits([
+            (moe.expertLatentDim, "moe.expert_latent_dim"),
+            (moe.expertHiddenDim / 32, "moe.expert_hidden_dim"),
+        ])
+        try requireSumFits([
+            (expertRegionW1, "moe.expert_hidden_dim"),
+            (expertRegionScale1, "moe.expert_latent_dim"),
+            (expertRegionW2, "moe.expert_hidden_dim"),
+            (expertRegionScale2, "moe.expert_latent_dim"),
+        ])
         try requirePositive(gdp.nQKHeads, "gdp.n_qk_heads")
         try requirePositive(gdp.nVHeads, "gdp.n_v_heads")
         try requirePositive(gdp.qkHeadDim, "gdp.qk_head_dim")
@@ -1057,6 +1130,16 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             throw NemoChonkConfigError.invalidField(
                 "residual.wide_residual.num_residuals",
                 "\(wideResidual.numResiduals): at most 8 residual streams"
+            )
+        }
+        // The retention is `1 - max_forget * sigmoid(-logit)`: a negative
+        // `max_forget` makes it exceed 1, and a value above 1 can make it
+        // negative. Both are checked by name.
+        guard wideResidual.maxForget.isFinite,
+              wideResidual.maxForget >= 0, wideResidual.maxForget <= 1 else {
+            throw NemoChonkConfigError.invalidField(
+                "residual.wide_residual.retention.max_forget",
+                "\(wideResidual.maxForget): must be between 0 and 1"
             )
         }
         if let vision {
@@ -1115,6 +1198,10 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             (moe.numExperts, "moe.num_experts"), (moe.expertHiddenDim, "moe.expert_hidden_dim"),
         ])
         try requireProductFits([
+            (moe.expertHiddenDim, "moe.expert_hidden_dim"),
+            (moe.expertLatentDim, "moe.expert_latent_dim"),
+        ])
+        try requireProductFits([
             (vocabSize, "vocab_size"), (dim, "dim"),
         ])
         try requireProductFits([
@@ -1124,8 +1211,8 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             (dsa.nHeads, "dsa.n_heads"), (dsa.headDim, "dsa.head_dim"),
         ])
         let hostKVFactors = try requireProductFits([
-            (sparseCount, "hybrid_layer_pattern"), (nKVHeads, "n_kv_heads"),
-            (headDim, "head_dim"), (4, "hostBytesPerPosition"),
+            (sparseCount, "hybrid_layer_pattern"), (2, "hostBytesPerPosition"),
+            (nKVHeads, "n_kv_heads"), (headDim, "head_dim"), (4, "hostBytesPerPosition"),
         ])
         let hostIndexerFactors = try requireProductFits([
             (sparseCount, "hybrid_layer_pattern"), (dsa.headDim, "dsa.head_dim"),
@@ -1599,6 +1686,12 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                 guard actual == expected else {
                     throw NemoChonkConfigError.invalidField(
                         path, "\(actual): must be a \(expected), not a \(actual)"
+                    )
+                }
+                if expected == "number", !NemoChonkJSON.isFiniteFloat(value) {
+                    throw NemoChonkConfigError.invalidField(
+                        path,
+                        "\(json.raw[key] ?? "?"): must be a finite number a Float can hold"
                     )
                 }
             }

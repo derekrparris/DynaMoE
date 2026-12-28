@@ -496,7 +496,8 @@ nonisolated public enum NemoChonkVisionPrompt {
         }
         var previousEnd = 0
         for (image, span) in spans.enumerated() {
-            guard span.range.lowerBound >= 0, span.range.upperBound <= promptTokenIds.count else {
+            guard span.range.lowerBound >= 0, span.range.upperBound <= promptTokenIds.count,
+                  span.range.lowerBound <= span.range.upperBound else {
                 throw NemoChonkVisionError.spanRangeInvalid(
                     image: image, range: span.range, promptTokens: promptTokenIds.count
                 )
@@ -529,7 +530,7 @@ nonisolated public enum NemoChonkVisionPrompt {
                 guard actual == token else {
                     throw NemoChonkVisionError.spanTokenMismatch(
                         image: image, position: span.range.lowerBound + offset,
-                        expected: token, actual: UInt32(actual)
+                        expected: token, actual: UInt32(clamping: actual)
                     )
                 }
             }
@@ -550,17 +551,32 @@ nonisolated public enum NemoChonkVisionPrompt {
     ///
     /// Returns a copy of `embeddings` with those rows replaced. `[IMG_BREAK]`
     /// and `[IMG_END]` keep their token embeddings.
+    ///
+    /// The embeddings carry no token ids, so `imageTokenID` can only be
+    /// validated here (`>= 0`); `NemoChonkVisionBinder.place` / `placeMixed`
+    /// are the entry points that verify the prompt's own markers. This checks
+    /// that each span's range matches its grid's span and that every row is
+    /// placed (nothing is dropped silently).
     public static func place(
         embeddings: [[Float]],
         spans: [NemoChonkVisionSpan],
         imageTokenID: Int
     ) throws -> [[Float]] {
+        guard imageTokenID >= 0 else {
+            throw NemoChonkVisionError.invalidImageTokenID(imageTokenID)
+        }
         var output = embeddings
         for (image, span) in spans.enumerated() {
             try NemoChonkVisionPixels.validate(span.grid)
-            guard span.range.lowerBound >= 0, span.range.upperBound <= output.count else {
+            guard span.range.lowerBound >= 0, span.range.upperBound <= output.count,
+                  span.range.lowerBound <= span.range.upperBound else {
                 throw NemoChonkVisionError.spanRangeInvalid(
                     image: image, range: span.range, promptTokens: output.count
+                )
+            }
+            guard span.range.count == span.grid.promptTokens else {
+                throw NemoChonkVisionError.spanLengthMismatch(
+                    image: image, expected: span.grid.promptTokens, actual: span.range.count
                 )
             }
             guard span.rows.count == span.grid.imageTokens else {
@@ -589,6 +605,13 @@ nonisolated public enum NemoChonkVisionPrompt {
                 }
                 output[position] = row
                 rowIndex += 1
+            }
+            // Every row must have been placed: a range shorter than the grid's
+            // span used to drop the leftover rows silently.
+            guard rowIndex == span.grid.imageTokens else {
+                throw NemoChonkVisionError.spanLengthMismatch(
+                    image: image, expected: span.grid.imageTokens, actual: rowIndex
+                )
             }
         }
         return output
@@ -1018,11 +1041,12 @@ nonisolated public final class NemoChonkVisionTower {
             // q, k, v = bf16(a . W^T), then RoPE on q and k.
             var q = try Self.linearBatched(a, weight: wq, rows: hidden, columns: hidden)
             var k = try Self.linearBatched(a, weight: wk, rows: hidden, columns: hidden)
-            let v = try Self.linearBatched(a, weight: wv, rows: hidden, columns: hidden)
+            var v = try Self.linearBatched(a, weight: wv, rows: hidden, columns: hidden)
             for n in 0..<patchCount {
                 for i in 0..<hidden {
                     q[n][i] = NemoChonkElement.roundToBF16(q[n][i])
                     k[n][i] = NemoChonkElement.roundToBF16(k[n][i])
+                    v[n][i] = NemoChonkElement.roundToBF16(v[n][i])
                 }
                 for h in 0..<heads {
                     let base = h * headDim

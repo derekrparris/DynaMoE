@@ -41,7 +41,7 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -127,9 +127,13 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
         for (position, token) in Self.prompt.enumerated() {
             logits = try resumed.forwardToken(token, position: position)
         }
-        let first = UInt32(logits.enumerated().max(by: { $0.element < $1.element })!.offset)
+        let first = UInt32(try XCTUnwrap(
+            logits.indices.max(by: { logits[$0] < logits[$1] }), "empty logits"
+        ))
         logits = try resumed.forwardToken(Int(first), position: Self.prompt.count)
-        let second = UInt32(logits.enumerated().max(by: { $0.element < $1.element })!.offset)
+        let second = UInt32(try XCTUnwrap(
+            logits.indices.max(by: { logits[$0] < logits[$1] }), "empty logits"
+        ))
         logits = try resumed.forwardToken(Int(second), position: Self.prompt.count + 1)
         let stored = resumed.storedPositions
         XCTAssertEqual(stored, Self.prompt.count + 2, "turn 1 stored its prompt and two tokens")
@@ -159,8 +163,14 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
             difference, 0.5,
             "a resumed turn must match a fresh prefill: max abs \(difference)"
         )
-        let resumedArgmax = resumedLogits.enumerated().max(by: { $0.element < $1.element })!.offset
-        let freshArgmax = freshLogits.enumerated().max(by: { $0.element < $1.element })!.offset
+        let resumedArgmax = try XCTUnwrap(
+            resumedLogits.indices.max(by: { resumedLogits[$0] < resumedLogits[$1] }),
+            "empty resumed logits"
+        )
+        let freshArgmax = try XCTUnwrap(
+            freshLogits.indices.max(by: { freshLogits[$0] < freshLogits[$1] }),
+            "empty fresh logits"
+        )
         XCTAssertEqual(resumedArgmax, freshArgmax, "argmax after a resume")
     }
 
@@ -184,7 +194,8 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
             promptTokenIds: Self.prompt,
             settings: settings,
             sample: { logits, _ in
-                UInt32(logits.enumerated().max(by: { $0.element < $1.element })!.offset)
+                let index = logits.indices.max(by: { logits[$0] < logits[$1] })
+                return UInt32(index ?? 0)
             },
             decode: { ids in ids.map { String($0) }.joined(separator: ",") },
             isCancelled: {

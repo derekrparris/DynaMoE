@@ -37,7 +37,7 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
         ) else { throw XCTSkip("the NemoChonk hub directory is missing") }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else { throw XCTSkip("the NemoChonk snapshot is not downloaded") }
         return snapshot
     }
@@ -103,11 +103,15 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                    _ encode: (MTLComputeCommandEncoder) -> Void) -> Double {
             func once() {
                 guard let commandBuffer = queue.makeCommandBuffer(),
-                      let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+                      let encoder = commandBuffer.makeComputeCommandEncoder() else {
+                    XCTFail("could not create a command buffer for \(dispatches) dispatches")
+                    return
+                }
                 for _ in 0..<dispatches { encode(encoder) }
                 encoder.endEncoding()
                 commandBuffer.commit()
                 commandBuffer.waitUntilCompleted()
+                XCTAssertNil(commandBuffer.error, "a GPU dispatch failed")
             }
             for _ in 0..<2 { once() }
             let started = CFAbsoluteTimeGetCurrent()
@@ -448,6 +452,51 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                    dispatches: 16, seconds: seconds)
         }
         XCTAssertGreaterThan(emptyRoundTrip, 0, "the empty round trip was measured")
+        // The arms above are timings. Check the head GEMV actually computes:
+        // a known all-ones input against the BF16 head gives a finite,
+        // non-zero output row with no command buffer error.
+        do {
+            let tensor = try forward.weights.tensor("output.weight")
+            let inputValues = input.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<dim { inputValues[i] = 1 }
+            let outputValues = output.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<config.vocabSize { outputValues[i] = 0 }
+            var weightOffset = tensor.offset
+            var inDimension = UInt32(dim)
+            var outDimension = UInt32(config.vocabSize)
+            var zero: UInt32 = 0
+            let lanes = 64
+            guard let commandBuffer = queue.makeCommandBuffer(),
+                  let encoder = commandBuffer.makeComputeCommandEncoder() else {
+                return XCTFail("could not create a command buffer for the head GEMV check")
+            }
+            encoder.setComputePipelineState(gemvRows)
+            encoder.setBuffer(tensor.buffer, offset: 0, index: 0)
+            encoder.setBuffer(input, offset: 0, index: 1)
+            encoder.setBuffer(output, offset: 0, index: 2)
+            encoder.setBytes(&weightOffset, length: 8, index: 3)
+            encoder.setBytes(&inDimension, length: 4, index: 4)
+            encoder.setBytes(&outDimension, length: 4, index: 5)
+            encoder.setBytes(&zero, length: 4, index: 6)
+            encoder.setBytes(&zero, length: 4, index: 7)
+            encoder.setThreadgroupMemoryLength(
+                NemoChonkMetalForward.reductionStagingBytes(lanes: lanes), index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: config.vocabSize, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1))
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            XCTAssertNil(commandBuffer.error, "the head GEMV failed")
+            var nonZero = 0
+            var allFinite = true
+            for i in 0..<config.vocabSize {
+                if !outputValues[i].isFinite { allFinite = false }
+                if outputValues[i] != 0 { nonZero += 1 }
+            }
+            XCTAssertTrue(allFinite, "the head GEMV produced a non-finite value")
+            XCTAssertGreaterThan(nonZero, 0, "the head GEMV produced no output")
+        }
     }
     /// What a dispatch costs when the work in it is nothing, and what the
     /// machine's read bandwidth actually is.
@@ -490,6 +539,7 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
         print(String(format: "🔎 [nemochonk dispatch] 1: %.3f ms, 100: %.3f ms, 1000: %.3f ms "
                      + "-> %.2f us/dispatch",
                      d1 * 1000, d100 * 1000, d1000 * 1000, (d1000 - d1) / 999 * 1e6))
+        XCTAssertGreaterThan(d1000, d1, "1,000 dispatches must take longer than 1")
 
         // 2. A pure read: clear a 256 MB buffer, i.e. write bandwidth.
         let big = try XCTUnwrap(device.makeBuffer(length: 256 << 20, options: .storageModePrivate))
@@ -567,11 +617,15 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                    _ encode: (MTLComputeCommandEncoder) -> Void) -> Double {
             func once() {
                 guard let cb = queue.makeCommandBuffer(),
-                      let enc = cb.makeComputeCommandEncoder() else { return }
+                      let enc = cb.makeComputeCommandEncoder() else {
+                    XCTFail("could not create a command buffer for \(dispatches) dispatches")
+                    return
+                }
                 for _ in 0..<dispatches { encode(enc) }
                 enc.endEncoding()
                 cb.commit()
                 cb.waitUntilCompleted()
+                XCTAssertNil(cb.error, "a GPU dispatch failed")
             }
             for _ in 0..<2 { once() }
             let started = CFAbsoluteTimeGetCurrent()
@@ -790,6 +844,23 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
             }
             print(String(format: "🔎 [nemochonk small] moe router (512 experts, topk 10): %.4f ms", s * 1000))
             XCTAssertGreaterThan(s, 0, "the router dispatch was measured")
+            // The kernel produced a selection, not only a clock reading: 10
+            // distinct in-range experts with finite positive weights.
+            let selectedValues = selected.contents().assumingMemoryBound(to: UInt32.self)
+            let weightValues = weights.contents().assumingMemoryBound(to: Float.self)
+            var chosen: Set<UInt32> = []
+            var weightSum: Float = 0
+            for i in 0..<10 {
+                XCTAssertLessThan(selectedValues[i], 512, "expert \(selectedValues[i]) out of range")
+                chosen.insert(selectedValues[i])
+                XCTAssertTrue(
+                    weightValues[i].isFinite && weightValues[i] > 0,
+                    "router weight \(weightValues[i]) is not a positive finite number"
+                )
+                weightSum += weightValues[i]
+            }
+            XCTAssertEqual(chosen.count, 10, "the top-k must pick 10 distinct experts")
+            XCTAssertGreaterThan(weightSum, 0, "the router produced no weights")
         }
         XCTAssertGreaterThan(dim, 0)
     }

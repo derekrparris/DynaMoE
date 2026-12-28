@@ -10,8 +10,11 @@
 //  the arena actually does: the hit rate it reaches and the time its `pread`s
 //  take, on the real shard files.
 //
-//  Opt-in: it loads the 63 GB checkpoint and runs the 16-token reference
-//  prompt through the device graph with the arena installed.
+//  Mixed: the arena's pure bookkeeping cases (pinning, one-shot fills,
+//  identity, LRU order, slot geometry) run by default with no checkpoint. The
+//  real-checkpoint cases load the 63 GB snapshot and run the 16-token
+//  reference prompt through the device graph with the arena installed; they
+//  are opt-in on /tmp/dynamoe_nemochonk_tool_turn.
 //
 
 import XCTest
@@ -37,7 +40,7 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -369,6 +372,149 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertNoThrow(try arena.prefill(
             layer: 0, experts: [3], offsets: { _ in offsets }, reader: reader
         ))
+    }
+
+    /// A segmented Metal shard's catalog offset is segment-relative;
+    /// `NemoChonkExpertOffsets.resolve` adds the shard's file origin back so
+    /// the arena's `pread` addresses the FILE.
+    func testResolveAddsTheShardFileOrigin() throws {
+        let catalog = NemoChonkWeightCatalog(mainFile: [
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w1.weight", shardIndex: 3, byteOffset: 100,
+                byteLength: 64, dtype: "U8", shape: [4, 16]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w1.weight_scale", shardIndex: 3, byteOffset: 200,
+                byteLength: 4, dtype: "U8", shape: [4, 1]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w2.weight", shardIndex: 4, byteOffset: 300,
+                byteLength: 64, dtype: "U8", shape: [4, 16]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w2.weight_scale", shardIndex: 4, byteOffset: 400,
+                byteLength: 4, dtype: "U8", shape: [4, 1]
+            ),
+        ])
+        let plain = try XCTUnwrap(
+            NemoChonkExpertOffsets.resolve(layer: 0, expert: 7, catalog: catalog)
+        )
+        XCTAssertEqual(plain.w1WeightOffset, 100)
+        XCTAssertEqual(plain.w2ScaleOffset, 400)
+
+        let shifted = try XCTUnwrap(NemoChonkExpertOffsets.resolve(
+            layer: 0, expert: 7, catalog: catalog,
+            shardFileOrigins: [3: 1_000, 4: 2_000]
+        ))
+        XCTAssertEqual(shifted.w1WeightShard, 3)
+        XCTAssertEqual(shifted.w1WeightOffset, 1_100)
+        XCTAssertEqual(shifted.w1ScaleOffset, 1_200)
+        XCTAssertEqual(shifted.w2WeightShard, 4)
+        XCTAssertEqual(shifted.w2WeightOffset, 2_300)
+        XCTAssertEqual(shifted.w2ScaleOffset, 2_400)
+
+        // An offset that cannot be represented is refused rather than trapped.
+        let huge = NemoChonkWeightCatalog(mainFile: [
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w1.weight", shardIndex: 3, byteOffset: UInt64.max,
+                byteLength: 64, dtype: "U8", shape: [4, 16]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w1.weight_scale", shardIndex: 3, byteOffset: 200,
+                byteLength: 4, dtype: "U8", shape: [4, 1]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w2.weight", shardIndex: 4, byteOffset: 300,
+                byteLength: 64, dtype: "U8", shape: [4, 16]
+            ),
+            NemoChonkTensorRef(
+                name: "layers.0.experts.7.w2.weight_scale", shardIndex: 4, byteOffset: 400,
+                byteLength: 4, dtype: "U8", shape: [4, 1]
+            ),
+        ])
+        XCTAssertNil(NemoChonkExpertOffsets.resolve(
+            layer: 0, expert: 7, catalog: huge, shardFileOrigins: [3: 1]
+        ))
+    }
+
+    /// A `PendingFill` keeps its arena -- and therefore the slot buffer its raw
+    /// destination pointers point into -- alive. An identity by address could
+    /// be reused after deallocation; a retained arena cannot be.
+    func testAPendingFillKeepsItsArenaAlive() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 2).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        weak var weakArena: NemoChonkExpertArena?
+        var held: NemoChonkExpertArena.PendingFill?
+        do {
+            let arena = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+            weakArena = arena
+            held = try XCTUnwrap(arena.beginPrefill(
+                layer: 0, experts: [0], offsets: { _ in offsets }, reader: reader
+            ))
+            XCTAssertTrue(held?.arena === arena)
+        }
+        XCTAssertNotNil(
+            weakArena,
+            "the fill must hold the arena that owns the slot buffer it writes into"
+        )
+        held = nil
+        XCTAssertNil(weakArena, "and release it when the fill is gone")
+    }
+
+    /// A block that cannot reserve every expert because the arena is full of
+    /// pinned slots is counted as a truncated fill, not silently dropped.
+    func testAFillBlockedByPinnedSlotsCountsAsTruncated() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 2).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        let arena = try NemoChonkExpertArena(capacity: 1, geometry: geometry, device: device)
+        let pin = try XCTUnwrap(arena.beginPrefill(
+            layer: 0, experts: [0], offsets: { _ in offsets }, reader: reader
+        ))
+        XCTAssertNil(arena.beginPrefill(
+            layer: 0, experts: [1], offsets: { _ in offsets }, reader: reader
+        ))
+        XCTAssertEqual(
+            arena.statistics.truncatedFills, 1,
+            "a fill that could not reserve every expert must be counted"
+        )
+        try arena.finishPrefill(pin)
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 0))
     }
 
     /// The arena, measured on the published checkpoint: hit rate and pread

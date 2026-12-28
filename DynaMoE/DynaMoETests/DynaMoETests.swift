@@ -11494,7 +11494,7 @@ final class DynaMoETests: XCTestCase {
         let FN_OPEN = "<function="
         let FN_CLOSE = "</function>"
 
-        let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(
+        let parsed = AgentHarness.parseAllXMLFunctionCalls(
             FN_OPEN + "tools_discover query name=\"shell\" /" + ">optional body" + FN_CLOSE
         )
         XCTAssertEqual(parsed.count, 1)
@@ -11783,7 +11783,7 @@ final class DynaMoETests: XCTestCase {
         let malformed = TC_OPEN + "\n" + FN_OPEN + "web_fetch>\n"
             + P_OPEN + "url>\n" + P_OPEN + "url>\nhttps://example.com/article\n" + P_CLOSE + "\n"
             + FN_CLOSE + "\n" + TC_CLOSE
-        let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(malformed)
+        let parsed = AgentHarness.parseAllXMLFunctionCalls(malformed)
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed.first?.name, "web_fetch")
         XCTAssertEqual(parsed.first?.arguments["url"] as? String, "https://example.com/article")
@@ -11791,7 +11791,7 @@ final class DynaMoETests: XCTestCase {
         // A well-formed call is untouched by the tolerance.
         let wellFormed = TC_OPEN + "\n" + FN_OPEN + "web_fetch>\n"
             + P_OPEN + "url>\nhttps://example.com/other\n" + P_CLOSE + "\n" + FN_CLOSE + "\n" + TC_CLOSE
-        let parsedGood = AgentHarness.shared.parseAllXMLFunctionCalls(wellFormed)
+        let parsedGood = AgentHarness.parseAllXMLFunctionCalls(wellFormed)
         XCTAssertEqual(parsedGood.first?.arguments["url"] as? String, "https://example.com/other")
 
         // The LIVE agent loop parses with StreamingToolParser, not the AgentHarness
@@ -12128,7 +12128,7 @@ final class DynaMoETests: XCTestCase {
         let malformed = "<tool_call>\n<function=shell_run>\n<parameter=command>\ncommand>\npython3 << 'EOF'\nprint(1)\nEOF\n</parameter>\n</function>\n</tool_call>"
         let expected = "python3 << 'EOF'\nprint(1)\nEOF"
 
-        let direct = AgentHarness.shared.parseAllXMLFunctionCalls(malformed)
+        let direct = AgentHarness.parseAllXMLFunctionCalls(malformed)
         XCTAssertEqual(direct.count, 1)
         XCTAssertEqual(direct.first?.arguments["command"] as? String, expected)
 
@@ -12178,7 +12178,7 @@ final class DynaMoETests: XCTestCase {
         XCTAssertEqual(live.calls.first?.arguments["command"] as? String, expected,
                        "the first (real) value must win over the trailing echo")
 
-        let direct = AgentHarness.shared.parseAllXMLFunctionCalls(dup)
+        let direct = AgentHarness.parseAllXMLFunctionCalls(dup)
         XCTAssertEqual(direct.count, 1)
         XCTAssertEqual(direct.first?.arguments["command"] as? String, expected)
 

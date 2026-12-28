@@ -273,12 +273,17 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
     public let config: NemoChonkConfig
     public let catalog: NemoChonkWeightCatalog
     public let device: MTLDevice
+    /// Where each mapped shard's buffer starts inside its file, when the
+    /// summary was segmented (`InferenceEngine.shardFileOrigins`). The device
+    /// graph addresses the SEGMENT buffers directly (its offsets stay
+    /// segment-relative); the arena's `pread` addresses the file and needs this
+    /// added back to a catalog offset.
+    public let shardFileOrigins: [UInt32: UInt64]
     private let shardBuffers: [UInt32: MTLBuffer]
     private let commandQueue: MTLCommandQueue
     private let dequantPipeline: MTLComputePipelineState
     private let lock = NSLock()
     private var converted: [String: MTLBuffer] = [:]
-    private var conversionFailure: [String: String] = [:]
     /// Names whose conversion is running right now, and a condition the other
     /// callers wait on: two threads converting the same weight would both
     /// allocate and both write `converted`, and the loser's buffer would be
@@ -292,7 +297,8 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         shardBuffers: [UInt32: MTLBuffer],
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
-        library: MTLLibrary
+        library: MTLLibrary,
+        shardFileOrigins: [UInt32: UInt64] = [:]
     ) throws {
         guard let function = library.makeFunction(name: NemoChonkKernels.mxfp8Dequantize) else {
             throw NemoChonkMetalError.missingPipeline(NemoChonkKernels.mxfp8Dequantize)
@@ -300,6 +306,7 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         self.config = config
         self.catalog = catalog
         self.device = device
+        self.shardFileOrigins = shardFileOrigins
         self.shardBuffers = shardBuffers
         self.commandQueue = commandQueue
         self.dequantPipeline = try device.makeComputePipelineState(function: function)
@@ -332,6 +339,40 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         return (buffer, ref.byteOffset)
     }
 
+    /// Refuses an MXFP8 scale bank holding a non-positive or non-finite scale.
+    ///
+    /// `nemo_mxfp8_dequantize` writes 0 for `s <= 0` (and for NaN, since
+    /// `s > 0` is false); `NemoChonkSnapshotWeights.dequantizeMXFP8` throws
+    /// on the same value. Reading the bank once per weight (it is converted
+    /// once, then cached) keeps the device path from silently producing zeros
+    /// where the host reference refuses.
+    static func validateMXFP8Scales(
+        scaleName: String, buffer: MTLBuffer, offset: UInt64, shape: [Int]
+    ) throws {
+        guard shape.count == 2, shape[0] > 0, shape[1] > 0 else { return }
+        let (count, overflow) = shape[0].multipliedReportingOverflow(by: shape[1])
+        guard !overflow else { return }
+        guard offset <= UInt64(buffer.length) else {
+            throw NemoChonkMetalError.unsupported("\(scaleName): its offset is outside its buffer")
+        }
+        let base = UnsafeRawPointer(buffer.contents())
+        for row in 0..<shape[0] {
+            for block in 0..<shape[1] {
+                let index = row * shape[1] + block
+                guard index < count else { break }
+                let scale = base.loadUnaligned(
+                    fromByteOffset: Int(offset) + index * 4, as: Float.self
+                )
+                guard scale.isFinite, scale > 0 else {
+                    throw NemoChonkMetalError.unsupported(
+                        "\(scaleName) has scale \(scale) at row \(row) block \(block); "
+                            + "scales must be positive and finite"
+                    )
+                }
+            }
+        }
+    }
+
     /// Refuses a tensor whose declared range does not fit the buffer it names.
     static func checkRange(
         _ name: String, offset: UInt64, length: UInt64, in buffer: MTLBuffer
@@ -350,11 +391,17 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         guard let ref = catalog.tensor(name) else {
             throw NemoChonkMetalError.missingTensor(name)
         }
-        guard ref.shape.count == 2 else {
-            throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape), not 2-D")
+        guard ref.shape.count == 2, ref.shape[0] > 0, ref.shape[1] > 0 else {
+            throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape), not a 2-D expert bank")
         }
         guard let scaleRef = catalog.tensor(name + "_scale") else {
             throw NemoChonkMetalError.missingTensor(name + "_scale")
+        }
+        guard scaleRef.shape == [ref.shape[0], ref.shape[1] / 16],
+              ref.shape[1] % 16 == 0 else {
+            throw NemoChonkMetalError.unsupported(
+                "\(name)_scale is \(scaleRef.shape), expected [\(ref.shape[0]), \(ref.shape[1] / 16)]"
+            )
         }
         guard let weightBuffer = shardBuffers[ref.shardIndex],
               let scaleBuffer = shardBuffers[scaleRef.shardIndex] else {
@@ -367,10 +414,14 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
             name + "_scale", offset: scaleRef.byteOffset, length: scaleRef.byteLength,
             in: scaleBuffer
         )
+        let (columns, overflow) = ref.shape[1].multipliedReportingOverflow(by: 2)
+        guard !overflow else {
+            throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape): its columns overflow")
+        }
         return NemoChonkExpertBank(
             weight: weightBuffer, weightOffset: ref.byteOffset,
             scale: scaleBuffer, scaleOffset: scaleRef.byteOffset,
-            rows: ref.shape[0], columns: ref.shape[1] * 2
+            rows: ref.shape[0], columns: columns
         )
     }
 
@@ -400,7 +451,9 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         _ name: String, ref: NemoChonkTensorRef, scaleName: String
     ) throws -> MTLBuffer {
         // One conversion per weight: the first caller converts, the others
-        // wait on the condition and then read the result (or the failure).
+        // wait on the condition and then read the result. A conversion that
+        // FAILS (e.g. a command-buffer error) is not remembered as a permanent
+        // failure: the next caller retries, like every other failure path.
         conversionCondition.lock()
         while true {
             lock.lock()
@@ -408,11 +461,6 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
                 lock.unlock()
                 conversionCondition.unlock()
                 return existing
-            }
-            if let failure = conversionFailure[name] {
-                lock.unlock()
-                conversionCondition.unlock()
-                throw NemoChonkMetalError.allocationFailed("\(name): \(failure)")
             }
             if converting.insert(name).inserted {
                 lock.unlock()
@@ -453,6 +501,9 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         )
         let rows = ref.shape[0]
         let columns = ref.shape[1]
+        guard rows > 0, columns > 0 else {
+            throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape), not a positive MXFP8 weight")
+        }
         let (total, totalOverflow) = rows.multipliedReportingOverflow(by: columns)
         guard !totalOverflow, columns % 32 == 0, total > 0 else {
             throw NemoChonkMetalError.unsupported("\(name) is \(ref.shape), not a block-32 MXFP8 weight")
@@ -460,6 +511,22 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         guard scaleRef.shape == [rows, columns / 32] else {
             throw NemoChonkMetalError.unsupported(
                 "\(scaleName) is \(scaleRef.shape), expected [\(rows), \(columns / 32)]"
+            )
+        }
+        // The dequantize kernel maps a non-positive or NaN scale to 0; the
+        // host reference throws on the same scale. Refuse here, by block, so
+        // the device path cannot silently zero a block the host path rejects.
+        try Self.validateMXFP8Scales(
+            scaleName: scaleName, buffer: scaleBuffer, offset: scaleRef.byteOffset,
+            shape: scaleRef.shape
+        )
+        // The declared byte length must cover the shape, not the other way
+        // round: checking only `byteLength` let a negative or truncated shape
+        // through to the kernel.
+        let (shapeBytes, shapeBytesOverflow) = total.multipliedReportingOverflow(by: 2)
+        guard !shapeBytesOverflow, UInt64(shapeBytes) <= ref.byteLength else {
+            throw NemoChonkMetalError.unsupported(
+                "\(name) is \(ref.shape), which needs \(shapeBytes) bytes but it declares \(ref.byteLength)"
             )
         }
         guard total <= Int(UInt32.max), columns <= Int(UInt32.max) else {
@@ -495,9 +562,6 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
         if let error = commandBuffer.error {
-            lock.lock()
-            conversionFailure[name] = "\(error)"
-            lock.unlock()
             throw NemoChonkMetalError.allocationFailed("\(name): \(error)")
         }
         lock.lock()
@@ -551,10 +615,11 @@ nonisolated private final class FillResult: @unchecked Sendable {
 /// graph runs under. What differs is only where the arithmetic happens.
 ///
 /// The `@unchecked Sendable` conformance is backed by `executionLock`: every
-/// sequence entry point and the sequence state (`storedPositions`,
-/// `tokenHistory`) are guarded, and single-flight keeps turns apart. The
-/// diagnostic properties (`stageTiming`, `timeline`, `routerSelections`, the
-/// A/B toggles) are read/written between turns.
+/// sequence entry point holds it, and every piece of mutable state the graph
+/// writes (the sequence state, the arena, the diagnostic counters and arrays,
+/// the stored selections, the callbacks) is exposed through accessors that
+/// take it too. The A/B toggles are configuration and are set between turns,
+/// while single-flight keeps a second turn out.
 nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, @unchecked Sendable {
     /// The widest prefill block: the block GEMV kernel keeps one accumulator
     /// pair per position, named rather than indexed, so the width is a kernel
@@ -671,14 +736,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private let routedAccum: MTLBuffer
     private let expertPre: MTLBuffer
     private let expertAct: MTLBuffer
-    private let expertPost: MTLBuffer
     private let routedNormed: MTLBuffer
     private let routedOut: MTLBuffer
     private let sharedPre: MTLBuffer
-    private let sharedAct: MTLBuffer
     private let sharedOut: MTLBuffer
     private let densePre: MTLBuffer
-    private let denseAct: MTLBuffer
 
     // Per-block state.
     private let gdpRecurrent: [MTLBuffer]
@@ -701,27 +763,56 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// update per flush. It is the instrument that separates GPU work from the
     /// host round trips the graph pays for its two top-k selections.
     public var recordsStageTiming = false
+    /// Storage for the diagnostic counters below. Every accessor takes
+    /// `executionLock`, because the executor is `@unchecked Sendable` and
+    /// handed to the detached turn task: an unguarded field written by the
+    /// task and read from another thread is a data race. The lock is
+    /// recursive, so a sequence entry point that already holds it can still
+    /// read and write these.
+    private var _stageTiming: [String: UInt64] = [:]
+    private var _flushCount = 0
+    private var _dispatchCount = 0
+    private var _dispatchesByKernel: [String: Int] = [:]
+    private var _waitNanoseconds: UInt64 = 0
+    private var _hostTopKNanoseconds: UInt64 = 0
+    private var _hostRouterNanoseconds: UInt64 = 0
+    private var _hostArenaNanoseconds: UInt64 = 0
     /// GPU nanoseconds per labelled segment since `resetStageTiming`.
-    public private(set) var stageTiming: [String: UInt64] = [:]
+    public private(set) var stageTiming: [String: UInt64] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _stageTiming }
+        set { executionLock.lock(); _stageTiming = newValue; executionLock.unlock() }
+    }
     /// Command buffers committed since `resetStageTiming`.
-    public private(set) var flushCount = 0
+    public private(set) var flushCount: Int {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _flushCount }
+        set { executionLock.lock(); _flushCount = newValue; executionLock.unlock() }
+    }
     /// Compute dispatches encoded since `resetStageTiming`. The slot schedule
     /// encodes fewer of them than the per-position one (one w1 and one w2 per
     /// expert group instead of per position), and a dispatch costs this port
     /// 1.59 us of device window, so this is the second half of the win.
-    public private(set) var dispatchCount = 0
+    public private(set) var dispatchCount: Int {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _dispatchCount }
+        set { executionLock.lock(); _dispatchCount = newValue; executionLock.unlock() }
+    }
     /// Dispatches per kernel name since `resetStageTiming`. `dispatchCount`
     /// says how many launches the graph pays for; this says WHICH kernels they
     /// are, so a per-dispatch cost can be attributed to a stage instead of
     /// inferred from a flush boundary that also covers the work around it.
-    public private(set) var dispatchesByKernel: [String: Int] = [:]
+    public private(set) var dispatchesByKernel: [String: Int] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _dispatchesByKernel }
+        set { executionLock.lock(); _dispatchesByKernel = newValue; executionLock.unlock() }
+    }
     /// The kernel the last `pipeline(_:)` resolved. Every dispatch site calls
     /// `pipeline(_:)` immediately before `setComputePipelineState`, so this is
     /// the name the following `dispatch` belongs to.
     private var currentKernelName = ""
     /// Wall nanoseconds spent blocked in `waitUntilCompleted` since
     /// `resetStageTiming`.
-    public private(set) var waitNanoseconds: UInt64 = 0
+    public private(set) var waitNanoseconds: UInt64 {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _waitNanoseconds }
+        set { executionLock.lock(); _waitNanoseconds = newValue; executionLock.unlock() }
+    }
     /// The label the next flush is charged to.
     private var stageLabel = "position"
     /// The block type the current flush belongs to, so a stage's cost can be
@@ -731,11 +822,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// selection readback, since `resetStageTiming`. These are the two places
     /// the graph stops and thinks on the CPU, so they are the two places a
     /// long context pays for.
-    public private(set) var hostTopKNanoseconds: UInt64 = 0
-    public private(set) var hostRouterNanoseconds: UInt64 = 0
+    public private(set) var hostTopKNanoseconds: UInt64 {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _hostTopKNanoseconds }
+        set { executionLock.lock(); _hostTopKNanoseconds = newValue; executionLock.unlock() }
+    }
+    public private(set) var hostRouterNanoseconds: UInt64 {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _hostRouterNanoseconds }
+        set { executionLock.lock(); _hostRouterNanoseconds = newValue; executionLock.unlock() }
+    }
     /// Host nanoseconds spent resolving an expert's arena slot (the lookup, the
     /// LRU bookkeeping and the `pread` fill) since `resetStageTiming`.
-    public private(set) var hostArenaNanoseconds: UInt64 = 0
+    public private(set) var hostArenaNanoseconds: UInt64 {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _hostArenaNanoseconds }
+        set { executionLock.lock(); _hostArenaNanoseconds = newValue; executionLock.unlock() }
+    }
 
     // MARK: - Timeline (diagnostic)
 
@@ -771,13 +871,23 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// over a host span directly. That is what makes "the GPU was idle here"
     /// measurable instead of inferred from a wait timer.
     public var recordsTimeline = false
-    public private(set) var timeline: [TimelineEntry] = []
-    public private(set) var hostSpans: [HostSpan] = []
+    private var _timeline: [TimelineEntry] = []
+    private var _hostSpans: [HostSpan] = []
+    public private(set) var timeline: [TimelineEntry] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _timeline }
+        set { executionLock.lock(); _timeline = newValue; executionLock.unlock() }
+    }
+    public private(set) var hostSpans: [HostSpan] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _hostSpans }
+        set { executionLock.lock(); _hostSpans = newValue; executionLock.unlock() }
+    }
 
     private func recordHostSpan(_ name: String, from start: UInt64) {
         guard recordsTimeline else { return }
-        hostSpans.append(HostSpan(name: name, start: start,
-                                   end: DispatchTime.now().uptimeNanoseconds))
+        executionLock.lock()
+        _hostSpans.append(HostSpan(name: name, start: start,
+                                     end: DispatchTime.now().uptimeNanoseconds))
+        executionLock.unlock()
     }
 
     private static func nanoseconds(_ seconds: CFTimeInterval) -> UInt64 {
@@ -785,20 +895,27 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     }
 
     public func resetStageTiming() {
-        stageTiming.removeAll(keepingCapacity: true)
-        flushCount = 0
-        dispatchCount = 0
-        dispatchesByKernel.removeAll(keepingCapacity: true)
-        waitNanoseconds = 0
-        hostTopKNanoseconds = 0
-        hostRouterNanoseconds = 0
-        hostArenaNanoseconds = 0
-        timeline.removeAll(keepingCapacity: true)
-        hostSpans.removeAll(keepingCapacity: true)
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        _stageTiming.removeAll(keepingCapacity: true)
+        _flushCount = 0
+        _dispatchCount = 0
+        _dispatchesByKernel.removeAll(keepingCapacity: true)
+        _waitNanoseconds = 0
+        _hostTopKNanoseconds = 0
+        _hostRouterNanoseconds = 0
+        _hostArenaNanoseconds = 0
+        _timeline.removeAll(keepingCapacity: true)
+        _hostSpans.removeAll(keepingCapacity: true)
     }
 
     /// One line for the load log / the profile.
     public func describeStageTiming() -> String {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        let stageTiming = _stageTiming
+        let flushCount = _flushCount
+        let waitNanoseconds = _waitNanoseconds
         let total = stageTiming.values.reduce(0, +)
         let ordered = stageTiming.sorted { $0.value > $1.value }
         let parts = ordered.map { name, ns in
@@ -818,14 +935,30 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// arena's hit rate (9.55 GB read against 4.79 GB), and the delta stops
     /// being the round trip. With the selection replayed, the only difference
     /// between the arms is the commit, the wait and the readback.
-    private var recordedRouterSelections: [[(experts: [Int], weights: [Float])]] = []
+    private var _recordedRouterSelections: [[(experts: [Int], weights: [Float])]] = []
+    private var recordedRouterSelections: [[(experts: [Int], weights: [Float])]] {
+        get {
+            executionLock.lock()
+            defer { executionLock.unlock() }
+            return _recordedRouterSelections
+        }
+        set {
+            executionLock.lock()
+            _recordedRouterSelections = newValue
+            executionLock.unlock()
+        }
+    }
     private var replayCursor = 0
 
     /// Diagnostic seam: record every MoE block's selection, in call order.
     public var recordsRouterSelections = false
 
     /// How many MoE block selections have been recorded.
-    public var recordedRouterSelectionCount: Int { recordedRouterSelections.count }
+    public var recordedRouterSelectionCount: Int {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return _recordedRouterSelections.count
+    }
 
     /// The recorded selections, as a value a diagnostic A/B can keep and put
     /// back around a `reset()`.
@@ -908,9 +1041,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// The engine's zero-copy Metal buffers wrap the Rust `mmap` of each shard
     /// file, so the bytes are already in the address space. Measured with
     /// `testTheMappedExpertFillAgainstThePreadOne`.
-    public var usesMappedExpertFill = true {
-        didSet { arenaReader?.usesMappedRead = usesMappedExpertFill }
+    public var usesMappedExpertFill: Bool {
+        get {
+            executionLock.lock()
+            defer { executionLock.unlock() }
+            return _usesMappedExpertFill
+        }
+        set {
+            executionLock.lock()
+            _usesMappedExpertFill = newValue
+            arenaReader?.usesMappedRead = newValue
+            executionLock.unlock()
+        }
     }
+    private var _usesMappedExpertFill = true
 
     /// Diagnostic seam: fill the block's expert slots one `pread` at a time
     /// (the serial form) instead of in one parallel read.
@@ -1086,7 +1230,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// The routed-expert arena, when one is installed. Without it the routed
     /// experts are read straight from the shard mappings (the mmap), which is
     /// correct but re-reads 0.936 GB per position from the page cache.
-    public private(set) var expertArena: NemoChonkExpertArena?
+    private var _expertArena: NemoChonkExpertArena?
+    public private(set) var expertArena: NemoChonkExpertArena? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _expertArena }
+        set { executionLock.lock(); _expertArena = newValue; executionLock.unlock() }
+    }
     /// The `pread` reader the arena fills from.
     private var arenaReader: NemoChonkArenaShardReader?
     /// (layer, expert) -> its four tensor offsets, resolved once. The catalog
@@ -1097,24 +1245,56 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// ms/position of pure CPU.
     private var expertOffsetsCache: [Int: NemoChonkExpertOffsets] = [:]
 
+    private var _onBlockComplete: ((_ blockIndex: Int, _ streams: [Float]) -> Void)?
+    private var _onRouterSelected: ((_ blockIndex: Int, _ experts: [Int], _ weights: [Float]) -> Void)?
+    private var _onIndexerSelected: ((_ blockIndex: Int, _ selected: [Int]) -> Void)?
+    private var _onMixerComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    private var _onFFNComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
     /// Diagnostic seam: called after each block with the streams, for the
     /// block-by-block comparison against the host graph.
-    public var onBlockComplete: ((_ blockIndex: Int, _ streams: [Float]) -> Void)?
+    public var onBlockComplete: ((_ blockIndex: Int, _ streams: [Float]) -> Void)? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _onBlockComplete }
+        set { executionLock.lock(); _onBlockComplete = newValue; executionLock.unlock() }
+    }
     /// Diagnostic seam: called with the router's selection for a MoE block.
-    public var onRouterSelected: ((_ blockIndex: Int, _ experts: [Int], _ weights: [Float]) -> Void)?
+    public var onRouterSelected: ((_ blockIndex: Int, _ experts: [Int], _ weights: [Float]) -> Void)? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _onRouterSelected }
+        set { executionLock.lock(); _onRouterSelected = newValue; executionLock.unlock() }
+    }
     /// Diagnostic seam: called with the indexer's selected rows for a sparse block.
-    public var onIndexerSelected: ((_ blockIndex: Int, _ selected: [Int]) -> Void)?
+    public var onIndexerSelected: ((_ blockIndex: Int, _ selected: [Int]) -> Void)? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _onIndexerSelected }
+        set { executionLock.lock(); _onIndexerSelected = newValue; executionLock.unlock() }
+    }
     /// Diagnostic seam: called with a block's mixer output.
-    public var onMixerComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    public var onMixerComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _onMixerComplete }
+        set { executionLock.lock(); _onMixerComplete = newValue; executionLock.unlock() }
+    }
     /// Diagnostic seam: called with a block's FFN output.
-    public var onFFNComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    public var onFFNComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)? {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _onFFNComplete }
+        set { executionLock.lock(); _onFFNComplete = newValue; executionLock.unlock() }
+    }
 
+    private var _routerSelections: [Int: (experts: [Int], weights: [Float])] = [:]
+    private var _indexerSelections: [Int: [Int]] = [:]
+    private var _lastHidden: [Float] = []
     /// The last selection each MoE block's router made.
-    public private(set) var routerSelections: [Int: (experts: [Int], weights: [Float])] = [:]
+    public private(set) var routerSelections: [Int: (experts: [Int], weights: [Float])] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _routerSelections }
+        set { executionLock.lock(); _routerSelections = newValue; executionLock.unlock() }
+    }
     /// The last selection each sparse block's indexer made.
-    public private(set) var indexerSelections: [Int: [Int]] = [:]
+    public private(set) var indexerSelections: [Int: [Int]] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _indexerSelections }
+        set { executionLock.lock(); _indexerSelections = newValue; executionLock.unlock() }
+    }
     /// The final hidden row the last `forwardToken` produced.
-    public private(set) var lastHidden: [Float] = []
+    public private(set) var lastHidden: [Float] {
+        get { executionLock.lock(); defer { executionLock.unlock() }; return _lastHidden }
+        set { executionLock.lock(); _lastHidden = newValue; executionLock.unlock() }
+    }
 
     public init(
         config: NemoChonkConfig,
@@ -1123,7 +1303,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
         library: MTLLibrary,
-        maxPositions: Int
+        maxPositions: Int,
+        shardFileOrigins: [UInt32: UInt64] = [:]
     ) throws {
         // The kernels hardcode a few published-geometry facts. `NemoChonkConfig.validate`
         // refuses a config that breaks them, and this is the device half of the
@@ -1178,7 +1359,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.positionLimit = max(1, maxPositions)
         self.weights = try NemoChonkDeviceWeights(
             config: config, catalog: catalog, shardBuffers: shardBuffers,
-            device: device, commandQueue: commandQueue, library: library
+            device: device, commandQueue: commandQueue, library: library,
+            shardFileOrigins: shardFileOrigins
         )
 
         var built: [String: MTLComputePipelineState] = [:]
@@ -1194,17 +1376,46 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let gdp = config.gdp
         let dsa = config.dsa
         let moe = config.moe
-        let qDim = gdp.nQKHeads * gdp.qkHeadDim
-        let kDim = gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim
-        let vDimTotal = gdp.nVHeads * gdp.numHouseholder * gdp.vHeadDim
-        let outDim = gdp.nVHeads * gdp.vHeadDim
-        let channels = qDim + kDim + vDimTotal
+        // Every buffer length below is derived from a downloaded `params.json`.
+        // An unchecked product traps the process in `init` instead of refusing
+        // the device graph (which lets the host graph serve the turn), so the
+        // arithmetic is checked and a failure throws.
+        func checkedProduct(_ values: [Int], _ label: String) throws -> Int {
+            var total = 1
+            for value in values {
+                let (next, overflow) = total.multipliedReportingOverflow(by: value)
+                guard !overflow else {
+                    throw NemoChonkMetalError.unsupported(
+                        "\(label): the buffer length does not fit in an Int"
+                    )
+                }
+                total = next
+            }
+            return total
+        }
+        let qDim = try checkedProduct([gdp.nQKHeads, gdp.qkHeadDim], "gdpQ")
+        let kDim = try checkedProduct(
+            [gdp.nQKHeads, gdp.numHouseholder, gdp.qkHeadDim], "gdpK"
+        )
+        let vDimTotal = try checkedProduct(
+            [gdp.nVHeads, gdp.numHouseholder, gdp.vHeadDim], "gdpV"
+        )
+        let outDim = try checkedProduct([gdp.nVHeads, gdp.vHeadDim], "gdpOut")
+        let (channelSum, channelOverflow) = qDim.addingReportingOverflow(kDim)
+        let (channelTotal, channelTotalOverflow) = channelSum.addingReportingOverflow(vDimTotal)
+        guard !channelOverflow, !channelTotalOverflow else {
+            throw NemoChonkMetalError.unsupported("gdpConv: the channel count does not fit in an Int")
+        }
+        let channels = channelTotal
         let limit = self.positionLimit
 
         func floatBuffer(_ count: Int, _ label: String) throws -> MTLBuffer {
-            guard count > 0,
+            let (bytes, overflow) = count.multipliedReportingOverflow(
+                by: MemoryLayout<Float>.stride
+            )
+            guard count > 0, !overflow,
                   let buffer = device.makeBuffer(
-                      length: count * MemoryLayout<Float>.stride, options: .storageModeShared
+                      length: bytes, options: .storageModeShared
                   ) else {
                 throw NemoChonkMetalError.allocationFailed(label)
             }
@@ -1217,28 +1428,36 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // position is the same code with `slots = 1` and offset 0.
         let slots = Self.maxBlockSlots
         func slotBuffer(_ width: Int, _ label: String) throws -> MTLBuffer {
-            try floatBuffer(slots * width, label)
+            try floatBuffer(checkedProduct([slots, width], label), label)
         }
         func intBuffer(_ count: Int, _ label: String) throws -> MTLBuffer {
-            guard count > 0,
+            let (bytes, overflow) = count.multipliedReportingOverflow(
+                by: MemoryLayout<Int32>.stride
+            )
+            guard count > 0, !overflow,
                   let buffer = device.makeBuffer(
-                      length: count * MemoryLayout<Int32>.stride, options: .storageModeShared
+                      length: bytes, options: .storageModeShared
                   ) else {
                 throw NemoChonkMetalError.allocationFailed(label)
             }
             return buffer
         }
         func uint64Buffer(_ count: Int, _ label: String) throws -> MTLBuffer {
-            guard count > 0,
+            let (bytes, overflow) = count.multipliedReportingOverflow(
+                by: MemoryLayout<UInt64>.stride
+            )
+            guard count > 0, !overflow,
                   let buffer = device.makeBuffer(
-                      length: count * MemoryLayout<UInt64>.stride, options: .storageModeShared
+                      length: bytes, options: .storageModeShared
                   ) else {
                 throw NemoChonkMetalError.allocationFailed(label)
             }
             return buffer
         }
 
-        self.streams = try floatBuffer(slots * config.wideResidual.numResiduals * dim, "streams")
+        self.streams = try floatBuffer(
+            checkedProduct([slots, config.wideResidual.numResiduals, dim], "streams"), "streams"
+        )
         self.mixerInput = try slotBuffer(dim, "mixerInput")
         self.shortcut = try slotBuffer(dim, "shortcut")
         self.ffnInput = try slotBuffer(dim, "ffnInput")
@@ -1252,26 +1471,46 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.gdpV = try slotBuffer(vDimTotal, "gdpV")
         self.gdpGate = try slotBuffer(outDim, "gdpGate")
         self.gdpDecay = try slotBuffer(gdp.nVHeads, "gdpDecay")
-        self.gdpBetaLogits = try slotBuffer(gdp.nVHeads * gdp.numHouseholder, "gdpBetaLogits")
+        self.gdpBetaLogits = try slotBuffer(
+            checkedProduct([gdp.nVHeads, gdp.numHouseholder], "gdpBetaLogits"), "gdpBetaLogits"
+        )
         self.gdpConv = try slotBuffer(channels, "gdpConv")
         self.gdpAlpha = try slotBuffer(gdp.nVHeads, "gdpAlpha")
-        self.gdpBeta = try slotBuffer(gdp.nVHeads * gdp.numHouseholder, "gdpBeta")
-        self.gdpKQ = try slotBuffer(gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim, "gdpKQ")
-        self.gdpQH = try slotBuffer(gdp.nQKHeads * gdp.qkHeadDim, "gdpQH")
+        self.gdpBeta = try slotBuffer(
+            checkedProduct([gdp.nVHeads, gdp.numHouseholder], "gdpBeta"), "gdpBeta"
+        )
+        self.gdpKQ = try slotBuffer(
+            checkedProduct([gdp.nQKHeads, gdp.numHouseholder, gdp.qkHeadDim], "gdpKQ"), "gdpKQ"
+        )
+        self.gdpQH = try slotBuffer(
+            checkedProduct([gdp.nQKHeads, gdp.qkHeadDim], "gdpQH"), "gdpQH"
+        )
         self.gdpOut = try slotBuffer(outDim, "gdpOut")
         self.gdpNormed = try slotBuffer(outDim, "gdpNormed")
 
-        self.sparseQ = try slotBuffer(config.nHeads * config.headDim, "sparseQ")
-        self.sparseK = try slotBuffer(config.nKVHeads * config.headDim, "sparseK")
-        self.sparseV = try slotBuffer(config.nKVHeads * config.headDim, "sparseV")
-        self.indexerQ = try slotBuffer(dsa.nHeads * dsa.headDim, "indexerQ")
+        self.sparseQ = try slotBuffer(
+            checkedProduct([config.nHeads, config.headDim], "sparseQ"), "sparseQ"
+        )
+        self.sparseK = try slotBuffer(
+            checkedProduct([config.nKVHeads, config.headDim], "sparseK"), "sparseK"
+        )
+        self.sparseV = try slotBuffer(
+            checkedProduct([config.nKVHeads, config.headDim], "sparseV"), "sparseV"
+        )
+        self.indexerQ = try slotBuffer(
+            checkedProduct([dsa.nHeads, dsa.headDim], "indexerQ"), "indexerQ"
+        )
         self.indexerKRaw = try slotBuffer(dsa.headDim, "indexerKRaw")
         self.indexerK = try slotBuffer(dsa.headDim, "indexerK")
         self.indexerW = try slotBuffer(dsa.nHeads, "indexerW")
         self.indexerQIn = try slotBuffer(dim, "indexerQIn")
         self.indexerScores = try slotBuffer(limit, "indexerScores")
-        self.sparseLogits = try slotBuffer(config.nHeads * min(dsa.topk, limit), "sparseLogits")
-        self.sparseAttention = try slotBuffer(config.nHeads * config.headDim, "sparseAttention")
+        self.sparseLogits = try slotBuffer(
+            checkedProduct([config.nHeads, min(dsa.topk, limit)], "sparseLogits"), "sparseLogits"
+        )
+        self.sparseAttention = try slotBuffer(
+            checkedProduct([config.nHeads, config.headDim], "sparseAttention"), "sparseAttention"
+        )
 
         self.routerLogits = try slotBuffer(moe.numExperts, "routerLogits")
         self.selectedExperts = try slotBuffer(moe.numExpertsPerTok, "selectedExperts")
@@ -1279,37 +1518,45 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // Every group's slot indices and routing weights live in ONE buffer,
         // laid out back to back: the GPU reads a buffer when it executes, so
         // a per-group host write would race the groups already encoded.
-        let groupSlots = slots * moe.numExpertsPerTok * Self.maxBlockSlots
+        let groupSlots = try checkedProduct(
+            [slots, moe.numExpertsPerTok, Self.maxBlockSlots], "expertSlotIndices"
+        )
         self.expertSlotIndices = try intBuffer(groupSlots, "expertSlotIndices")
         self.expertSlotWeights = try floatBuffer(groupSlots, "expertSlotWeights")
         // The grouped form's descriptors: at most one group per (slot, expert)
         // selection, so `slots * numExpertsPerTok` of them, each with up to
         // `maxBlockSlots` slot rows.
-        let groupCap = slots * moe.numExpertsPerTok
+        let groupCap = try checkedProduct([slots, moe.numExpertsPerTok], "groupCap")
         self.groupWeightOffsets = try uint64Buffer(groupCap, "groupWeightOffsets")
         self.groupScaleOffsets = try uint64Buffer(groupCap, "groupScaleOffsets")
         self.groupW2WeightOffsets = try uint64Buffer(groupCap, "groupW2WeightOffsets")
         self.groupW2ScaleOffsets = try uint64Buffer(groupCap, "groupW2ScaleOffsets")
-        self.groupSlotIndices = try intBuffer(groupCap * Self.maxBlockSlots, "groupSlotIndices")
-        self.groupSlotWeights = try floatBuffer(groupCap * Self.maxBlockSlots, "groupSlotWeights")
+        let groupSlotRows = try checkedProduct(
+            [groupCap, Self.maxBlockSlots], "groupSlotIndices"
+        )
+        self.groupSlotIndices = try intBuffer(groupSlotRows, "groupSlotIndices")
+        self.groupSlotWeights = try floatBuffer(groupSlotRows, "groupSlotWeights")
         self.groupIds = try intBuffer(groupCap, "groupIds")
-        self.groupSlotOrder = try intBuffer(slots * moe.numExpertsPerTok, "groupSlotOrder")
+        self.groupSlotOrder = try intBuffer(
+            checkedProduct([slots, moe.numExpertsPerTok], "groupSlotOrder"), "groupSlotOrder"
+        )
         self.expertPreGrouped = try floatBuffer(
-            groupCap * Self.maxBlockSlots * moe.expertHiddenDim, "expertPreGrouped")
+            checkedProduct(
+                [groupCap, Self.maxBlockSlots, moe.expertHiddenDim], "expertPreGrouped"
+            ), "expertPreGrouped")
         self.routedAccumGrouped = try floatBuffer(
-            groupCap * Self.maxBlockSlots * moe.expertLatentDim, "routedAccumGrouped")
+            checkedProduct(
+                [groupCap, Self.maxBlockSlots, moe.expertLatentDim], "routedAccumGrouped"
+            ), "routedAccumGrouped")
         self.routedInput = try slotBuffer(moe.expertLatentDim, "routedInput")
         self.routedAccum = try slotBuffer(moe.expertLatentDim, "routedAccum")
         self.expertPre = try slotBuffer(moe.expertHiddenDim, "expertPre")
         self.expertAct = try slotBuffer(moe.expertHiddenDim, "expertAct")
-        self.expertPost = try slotBuffer(moe.expertLatentDim, "expertPost")
         self.routedNormed = try slotBuffer(moe.expertLatentDim, "routedNormed")
         self.routedOut = try slotBuffer(dim, "routedOut")
         self.sharedPre = try slotBuffer(moe.expertHiddenDim, "sharedPre")
-        self.sharedAct = try slotBuffer(moe.expertHiddenDim, "sharedAct")
         self.sharedOut = try slotBuffer(dim, "sharedOut")
         self.densePre = try slotBuffer(config.hiddenDim, "densePre")
-        self.denseAct = try slotBuffer(config.hiddenDim, "denseAct")
 
         var recurrent: [MTLBuffer] = []
         var convState: [MTLBuffer] = []
@@ -1319,18 +1566,32 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var selectedRows: [MTLBuffer] = []
         for block in config.blocks {
             if block.mixer == .gdp {
-                recurrent.append(try floatBuffer(gdp.nVHeads * gdp.vHeadDim * gdp.qkHeadDim, "gdp recurrent"))
-                convState.append(try floatBuffer(channels * (gdp.convKernelSize - 1), "gdp conv"))
+                recurrent.append(try floatBuffer(
+                    checkedProduct([gdp.nVHeads, gdp.vHeadDim, gdp.qkHeadDim], "gdp recurrent"),
+                    "gdp recurrent"
+                ))
+                convState.append(try floatBuffer(
+                    checkedProduct([channels, gdp.convKernelSize - 1], "gdp conv"),
+                    "gdp conv"
+                ))
             } else {
                 recurrent.append(try floatBuffer(1, "unused"))
                 convState.append(try floatBuffer(1, "unused"))
             }
             if block.mixer == .sparse {
-                kCache.append(try floatBuffer(limit * config.headDim, "sparse K"))
-                vCache.append(try floatBuffer(limit * config.headDim, "sparse V"))
-                indexerKCache.append(try floatBuffer(limit * dsa.headDim, "indexer K"))
+                kCache.append(try floatBuffer(
+                    checkedProduct([limit, config.headDim], "sparse K"), "sparse K"
+                ))
+                vCache.append(try floatBuffer(
+                    checkedProduct([limit, config.headDim], "sparse V"), "sparse V"
+                ))
+                indexerKCache.append(try floatBuffer(
+                    checkedProduct([limit, dsa.headDim], "indexer K"), "indexer K"
+                ))
                 selectedRows.append(try floatBuffer(
-                    slots * min(dsa.topk, limit), "selected rows"))
+                    checkedProduct([slots, min(dsa.topk, limit)], "selected rows"),
+                    "selected rows"
+                ))
             } else {
                 kCache.append(try floatBuffer(1, "unused"))
                 vCache.append(try floatBuffer(1, "unused"))
@@ -1432,6 +1693,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.endEncoding()
         let hostCommit = DispatchTime.now().uptimeNanoseconds
         commandBuffer.commit()
+        if recordsStageTiming { flushCount += 1 }
         committedBuffers.append((commandBuffer, stageLabel, blockLabel, hostCommit))
         pendingEncoder = nil
         pendingCommandBuffer = nil
@@ -1456,7 +1718,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         }
         let outstanding = Array(committedBuffers[...index])
         committedBuffers.removeFirst(index + 1)
-        if recordsStageTiming { flushCount += 1 }
         try waitForBuffers(outstanding)
     }
 
@@ -1530,9 +1791,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
     /// Threadgroup staging the MoE router needs for `numExperts`:
     /// `2 * numExperts` floats plus the 32 keys + 32 indices cross-warp
-    /// reduction, rounded to the device's 16-byte granularity. At 4,065
+    /// reduction, rounded to the device's 16-byte granularity. At 4,064
     /// experts this is 32,768 bytes, which is the limit most Apple GPUs
-    /// enforce; `init` refuses the device graph above that.
+    /// enforce, and 4,065 rounds to 32,784; `init` refuses the device graph
+    /// when the staging exceeds the device's own limit.
     static func routerStagingBytes(numExperts: Int) -> Int {
         threadgroupBytes(2 * max(0, numExperts) * MemoryLayout<Float>.stride + 64 * 4)
     }
@@ -1893,6 +2155,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         routerBuffer = nil
         routerSelections.removeAll()
         indexerSelections.removeAll()
+        // The replay seam's recorded selections are a property of the
+        // sequence: leaving them behind made a reset executor replay the
+        // previous sequence's routing.
+        recordedRouterSelections.removeAll()
         lastHidden = []
     }
 
@@ -2278,13 +2544,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private func currentEncoder() throws -> MTLComputeCommandEncoder {
         if let encoder = pendingEncoder { return encoder }
         return try beginEncoding()
-    }
-
-    /// Whether any diagnostic seam is installed. A seam reads a shared buffer
-    /// back on the host, which is only correct after the GPU has run: without
-    /// a flush the readback sees the PREVIOUS position's bytes.
-    private var seamsActive: Bool {
-        onBlockComplete != nil || onMixerComplete != nil || onFFNComplete != nil
     }
 
     /// Runs the 40-block trunk for a block of consecutive positions.
@@ -4074,7 +4333,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let key = layer * 65_536 + expert
         if let cached = expertOffsetsCache[key] { return cached }
         guard let resolved = NemoChonkExpertOffsets.resolve(
-            layer: layer, expert: expert, catalog: weights.catalog
+            layer: layer, expert: expert, catalog: weights.catalog,
+            shardFileOrigins: weights.shardFileOrigins
         ) else { return nil }
         expertOffsetsCache[key] = resolved
         return resolved

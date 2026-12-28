@@ -204,6 +204,7 @@ final class NemoChonkReplyTests: XCTestCase {
             "[THINK]plan[/THINK]The EOS token is </s> and then it stops",
         ]
         for full in texts {
+            let startsWithThink = full.drop(while: { $0.isWhitespace }).hasPrefix("[THINK]")
             var previousThinking = ""
             var previousContent = ""
             var index = full.startIndex
@@ -222,14 +223,44 @@ final class NemoChonkReplyTests: XCTestCase {
                     frame.resp.contains("[TOOL_CALLS"),
                     String(full[..<index]).debugDescription
                 )
-                XCTAssertFalse(
-                    frame.resp.contains("[THINK"),
-                    String(full[..<index]).debugDescription
-                )
+                // A `[THINK]` that OPENS the turn is reasoning and never
+                // reaches content. One after the answer has begun is prose by
+                // design (see `testAMidTextThinkMarkerStaysInTheAnswer`), so it
+                // is not forbidden here.
+                if startsWithThink {
+                    XCTAssertFalse(
+                        frame.resp.contains("[THINK"),
+                        String(full[..<index]).debugDescription
+                    )
+                }
                 previousThinking = frame.thinking
                 previousContent = frame.resp
             }
         }
+    }
+
+    /// A `[THINK]` written after the answer has begun is prose, not a
+    /// reopened reasoning block: the rest of the answer must stay visible, and
+    /// the matching `[/THINK]` is prose too. The review at `357b00d` found the
+    /// live splitter hiding everything after a mid-text opener.
+    func testAMidTextThinkMarkerStaysInTheAnswer() {
+        let prose = "The token [THINK] opens reasoning."
+        let parts = split(prose)
+        XCTAssertEqual(parts.content, prose)
+        XCTAssertEqual(parts.reasoning, "")
+        // A quoted complete block keeps both markers as text.
+        let quoted = "Write [THINK]plan[/THINK] to start reasoning."
+        let quotedParts = split(quoted)
+        XCTAssertEqual(quotedParts.content, quoted)
+        XCTAssertEqual(quotedParts.reasoning, "")
+        // A real reasoning block that opens the turn still works.
+        let real = "[THINK]plan[/THINK]answer"
+        let realParts = split(real)
+        XCTAssertEqual(realParts.reasoning, "plan")
+        XCTAssertEqual(realParts.content, "answer")
+        // A stray closer with no opener is still dropped (the ChatML
+        // tool-result continuation shape).
+        XCTAssertEqual(split("reasoning text[/THINK]").content, "reasoning text")
     }
 
     /// A call inside a reasoning block does not freeze the turn: the splitter
@@ -549,5 +580,58 @@ final class NemoChonkReplyTests: XCTestCase {
             "<parameter|command=\"x\">"
         )
         XCTAssertEqual(parsed.calls[0].rawArguments, json)
+    }
+
+    // MARK: - The review at 357b00d
+
+    /// The NemoChonk parse path runs in a detached turn task: it must not touch the
+    /// MainActor-isolated `AgentHarness`, and its raw-JSON fallback resolves known
+    /// tool names through the registry's lock-protected mirror.
+    func testTheNemoChonkParsePathRunsOffTheMainActor() async {
+        _ = AgentHarness.shared
+        let raw = "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
+        let content = NemoChonkReply.split(raw).content
+        let parsed = await Task.detached { () -> (names: [String], city: String?) in
+            let result = NemoChonkReply.parsedCalls(from: content)
+            return (result.calls.map(\.name), result.calls.first?.arguments["city"] as? String)
+        }.value
+        XCTAssertEqual(parsed.names, ["get_weather"])
+        XCTAssertEqual(parsed.city, "Paris")
+
+        let rawJSON = "{\"name\": \"shell_run\", \"arguments\": {\"command\": \"echo hi\"}}"
+        let fallback = await Task.detached { () -> (names: [String], command: String?) in
+            let result = NemoChonkReply.parsedCalls(from: rawJSON)
+            return (result.calls.map(\.name), result.calls.first?.arguments["command"] as? String)
+        }.value
+        XCTAssertEqual(fallback.names, ["shell_run"])
+        XCTAssertEqual(fallback.command, "echo hi")
+    }
+
+    /// The JSON-masking sentinel cannot collide with model text, and both JSON
+    /// scanners are scalar-exact: a combining mark after an opening quote does not
+    /// hide the quote.
+    func testJsonMaskingSentinelCannotCollideAndCombiningMarksParse() {
+        let colliding = "\u{E000}NEMO_JSON_0\u{E001} [ARGS]{\"a\": 1}"
+        let masked = StreamingToolParser.protectingJSONPayloads(colliding) { text in
+            text.replacingOccurrences(of: "[ARGS]", with: "[ARGS]x")
+        }
+        XCTAssertEqual(
+            masked,
+            colliding.replacingOccurrences(of: "[ARGS]", with: "[ARGS]x"),
+            "a sentinel already present in the text must not be rewritten"
+        )
+        let combining = "{\"a\": \"\u{0301}x\"}"
+        XCTAssertNotNil(
+            StreamingToolParser.jsonValueEnd(in: combining, from: combining.startIndex),
+            "the opening quote of the value must not merge with the combining mark"
+        )
+        XCTAssertEqual(
+            NemoChonkReply.jsonObjectScan(in: combining, from: combining.startIndex),
+            .ended(combining.endIndex)
+        )
+        let preceded = "[ARGS]{\"a\": \"\u{0301}x\"} after"
+        let ranges = StreamingToolParser.jsonPayloadRanges(in: preceded)
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(String(preceded[ranges[0]]), "{\"a\": \"\u{0301}x\"}")
     }
 }

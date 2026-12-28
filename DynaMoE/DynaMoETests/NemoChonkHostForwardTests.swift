@@ -89,9 +89,7 @@ final class NemoChonkHostForwardTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(
-                    atPath: $0.appendingPathComponent("params.json").path
-                )
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -134,7 +132,11 @@ final class NemoChonkHostForwardTests: XCTestCase {
     }
 
     /// The max and mean absolute difference between two equal-length vectors.
+    ///
+    /// The lengths are asserted, not truncated to the shorter one: an empty or
+    /// short expected arm used to return `(0, 0)` and pass every bar.
     private func absDiff(_ actual: [Float], _ expected: [Float]) -> (max: Float, mean: Float) {
+        XCTAssertEqual(actual.count, expected.count, "the two vectors must be the same length")
         let n = min(actual.count, expected.count)
         var worst: Float = 0
         var total: Float = 0
@@ -155,6 +157,7 @@ final class NemoChonkHostForwardTests: XCTestCase {
     /// relative error by orders of magnitude. NaN in either arm is returned as
     /// NaN so the assertion fails.
     private func relativeRMS(_ actual: [Float], _ expected: [Float]) -> Float {
+        XCTAssertEqual(actual.count, expected.count, "the two vectors must be the same length")
         let n = min(actual.count, expected.count)
         guard n > 0 else { return .nan }
         var difference: Float = 0
@@ -206,8 +209,11 @@ final class NemoChonkHostForwardTests: XCTestCase {
         // 1. Logits at the last position: argmax and the top-5 SET exact,
         //    then the calibrated absolute/mean bars (see the header).
         XCTAssertEqual(logits.count, expectedLogits.count)
-        let argmax = logits.enumerated().max(by: { $0.element < $1.element })!.offset
-        let expectedArgmax = expectedLogits.enumerated().max(by: { $0.element < $1.element })!.offset
+        let argmax = try XCTUnwrap(logits.indices.max(by: { logits[$0] < logits[$1] }), "empty logits")
+        let expectedArgmax = try XCTUnwrap(
+            expectedLogits.indices.max(by: { expectedLogits[$0] < expectedLogits[$1] }),
+            "empty expected logits"
+        )
         XCTAssertEqual(argmax, expectedArgmax, "argmax")
         let top5 = Set(logits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
         let expectedTop5 = Set(expectedLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
@@ -317,10 +323,11 @@ final class NemoChonkHostForwardTests: XCTestCase {
         var worstScoreRelative: Float = 0
         XCTAssertEqual(actualScores.count, expectedScoreValues.count, "actualScores and expectedScoreValues differ in length")
         for i in 0..<min(actualScores.count, expectedScoreValues.count) {
-
             let relative = abs(actualScores[i] - expectedScoreValues[i])
                 / max(abs(expectedScoreValues[i]), 1e-3)
-            worstScoreRelative = max(worstScoreRelative, relative)
+            // `max` swallows NaN (`max(0, .nan) == 0`), so a NaN in either
+            // arm used to pass this bar. `nemoWorstMagnitude` keeps it.
+            worstScoreRelative = nemoWorstMagnitude(worstScoreRelative, relative)
         }
         XCTAssertLessThanOrEqual(
             worstScoreRelative, 1e-2,
@@ -339,6 +346,12 @@ final class NemoChonkHostForwardTests: XCTestCase {
         // Diagnostic capture: written beside the dump (at /tmp/nc_swift_capture.json)
         // so a mismatch can be compared block by block in Python. String keys only --
         // JSONSerialization rejects an Int-keyed dictionary.
+        //
+        // Opt-in with `/tmp/dynamoe_nemochonk_capture` so a normal test run does
+        // not leave a file in /tmp.
+        guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_capture") else {
+            return
+        }
         var routers: [String: Any] = [:]
         for (block, selection) in forward.routerSelections {
             routers[String(block)] = [

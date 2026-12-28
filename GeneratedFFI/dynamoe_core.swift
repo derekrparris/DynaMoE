@@ -831,9 +831,10 @@ nonisolated public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     
     /**
      * The id of a named special token, or nil when the vocabulary has no such
-     * token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
-     * by name rather than hardcoding ids, so a tokenizer file that renumbers
-     * them is a refusal instead of a wrong marker.
+     * token. The NemoChonk launch path resolves the family's prompt and image
+     * markers by name (`CompletionEngine.nemoChonkMarkerMismatch`) and refuses
+     * a tokenizer that drops or renumbers one, rather than hardcoding ids and
+     * silently running ordinary tokens for a marker.
      */
     func specialTokenId(name: String)  -> UInt32?
     
@@ -1035,9 +1036,10 @@ nonisolated open func isTekken() -> Bool  {
     
     /**
      * The id of a named special token, or nil when the vocabulary has no such
-     * token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
-     * by name rather than hardcoding ids, so a tokenizer file that renumbers
-     * them is a refusal instead of a wrong marker.
+     * token. The NemoChonk launch path resolves the family's prompt and image
+     * markers by name (`CompletionEngine.nemoChonkMarkerMismatch`) and refuses
+     * a tokenizer that drops or renumbers one, rather than hardcoding ids and
+     * silently running ordinary tokens for a marker.
      */
 nonisolated open func specialTokenId(name: String) -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
@@ -2153,7 +2155,7 @@ nonisolated private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_is_tekken() != 46868) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_special_token_id() != 41567) {
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_special_token_id() != 56742) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dynamoe_core_checksum_constructor_dynamoeengine_new() != 42666) {

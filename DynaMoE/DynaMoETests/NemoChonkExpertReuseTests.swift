@@ -29,7 +29,7 @@ final class NemoChonkExpertReuseTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -116,7 +116,20 @@ final class NemoChonkExpertReuseTests: XCTestCase {
             let rate = lruHitRate(selections, capacity: capacity)
             print("🔎 [nemochonk reuse] LRU \(capacity) slots: \(String(format: "%.1f", rate * 100))% hit")
         }
+        // Every position routes to `num_experts_per_tok` experts in each MoE
+        // block: the seam must have fired for all of them, or the measured
+        // hit rate is over a partial selection.
+        let expectedPerPosition = config.moeBlockIndices.count * config.moe.numExpertsPerTok
+        XCTAssertEqual(selections.count, referenceTokens.count)
+        for (position, selection) in selections.enumerated() {
+            XCTAssertEqual(
+                selection.count, expectedPerPosition,
+                "position \(position) routed \(selection.count) experts, expected "
+                    + "\(config.moeBlockIndices.count) MoE blocks x \(config.moe.numExpertsPerTok)"
+            )
+        }
         XCTAssertGreaterThan(total, 0)
+        XCTAssertEqual(total, selections.count * expectedPerPosition)
         withExtendedLifetime(engine) {}
     }
 
@@ -183,6 +196,13 @@ final class NemoChonkExpertReuseTests: XCTestCase {
             start = end
         }
         XCTAssertEqual(perPosition.count, referenceTokens.count)
+        let expectedPerPosition = config.moeBlockIndices.count * config.moe.numExpertsPerTok
+        for (position, selection) in perPosition.enumerated() {
+            XCTAssertEqual(
+                selection.count, expectedPerPosition,
+                "position \(position) routed \(selection.count) experts"
+            )
+        }
 
         // Within a block of eight, how many distinct (block, expert) pairs?
         var distinctSum = 0
@@ -220,6 +240,9 @@ final class NemoChonkExpertReuseTests: XCTestCase {
         print("🔎 [nemochonk block reuse] slot-count histogram: "
             + (1...width).map { "\($0):\(histogram[$0])" }.joined(separator: " ")
             + String(format: " (mean %.2f)", Double(histogram.enumerated().reduce(0) { $0 + $1.offset * $1.element }) / Double(max(1, totalDistinct))))
+        XCTAssertGreaterThan(blocks, 0)
+        XCTAssertGreaterThan(distinctSum, 0)
+        XCTAssertLessThanOrEqual(distinctSum, totalSum)
         XCTAssertGreaterThan(totalSum, 0)
         withExtendedLifetime(engine) {}
     }

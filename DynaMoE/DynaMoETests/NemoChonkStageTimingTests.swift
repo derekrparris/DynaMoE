@@ -27,6 +27,21 @@ final class NemoChonkStageTimingTests: XCTestCase {
 
     private var engine: DynaMoeEngine?
 
+    /// A stage-timing run must have counted dispatches and flushes and charged
+    /// a positive GPU window: `flushCount > 0` alone could not tell a working
+    /// instrument from a mis-wired one.
+    private func assertInstrumentRecorded(
+        _ forward: NemoChonkMetalForward, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertGreaterThan(forward.dispatchCount, 0, "no dispatch was counted", file: file, line: line)
+        XCTAssertGreaterThan(forward.flushCount, 0, "no flush was counted", file: file, line: line)
+        XCTAssertFalse(forward.stageTiming.isEmpty, "no stage timing was recorded", file: file, line: line)
+        XCTAssertGreaterThan(
+            forward.stageTiming.values.reduce(0, +), 0, "the GPU window was zero",
+            file: file, line: line
+        )
+    }
+
     private func snapshot() throws -> URL {
         let hub = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(
@@ -37,7 +52,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         ) else { throw XCTSkip("the NemoChonk hub directory is missing") }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else { throw XCTSkip("the NemoChonk snapshot is not downloaded") }
         return snapshot
     }
@@ -111,7 +126,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
                       Double(forward.hostTopKNanoseconds) / 1e6,
                       Double(forward.hostRouterNanoseconds) / 1e6,
                       resolveMs, preadMs, resolveMs - preadMs))
-        XCTAssertGreaterThan(forward.flushCount, 0)
+        assertInstrumentRecorded(forward)
     }
     /// What a prompt costs: prefill is `forwardToken` once per position, so it
     /// is N x the decode cost. This measures that claim at 16, 64 and 256
@@ -446,7 +461,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      (resolveMs - preadMs) / Double(positions),
                      Double(forward.hostTopKNanoseconds) / 1e6,
                      Double(forward.hostRouterNanoseconds) / 1e6))
-        XCTAssertGreaterThan(forward.flushCount, 0)
+        assertInstrumentRecorded(forward)
     }
 
 
@@ -540,7 +555,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      (resolveMs - preadMs) / Double(positions),
                      Double(forward.hostTopKNanoseconds) / 1e6,
                      Double(forward.hostRouterNanoseconds) / 1e6))
-        XCTAssertGreaterThan(forward.flushCount, 0)
+        assertInstrumentRecorded(forward)
     }
 
     /// The routed experts' two schedules, INTERLEAVED in one process.
@@ -674,7 +689,11 @@ final class NemoChonkStageTimingTests: XCTestCase {
         try run()
         let skipped = CFAbsoluteTimeGetCurrent() - skippedStarted
         forward.skipsRoutedExperts = false
-        forward.usesGroupedExpertKernels = true
+        // Keep the grouped kernels OFF for the bit-identity comparison below:
+        // production dispatch checks `usesGroupedExpertKernels` first, so with
+        // it on both arms run `encodeRoutedExpertsGrouped` and the assertion
+        // compares the grouped path with itself. Restored to the default after.
+        forward.usesGroupedExpertKernels = false
         let withExperts = bySlot.min()!
         print(String(format: "🔎 [nemochonk slot schedule] routed experts: %.2f s of %.2f s "
                      + "(%.1f%% of the wall), %.2f s without them",
@@ -2308,6 +2327,15 @@ final class NemoChonkStageTimingTests: XCTestCase {
 
         let entries = forward.timeline
         XCTAssertGreaterThan(entries.count, 0)
+        for entry in entries {
+            XCTAssertGreaterThanOrEqual(
+                entry.hostDone, entry.hostCommit, "a buffer finished before it was committed"
+            )
+            XCTAssertTrue(
+                entry.gpuEnd == 0 || entry.gpuEnd >= entry.gpuStart,
+                "a GPU window ended before it started: \(entry.gpuStart)..\(entry.gpuEnd)"
+            )
+        }
         if ProcessInfo.processInfo.environment["NEMOCHONK_TIMELINE_DUMP"] != nil {
             // One line per command buffer and per host span, in ns since boot
             // on the shared `mach_absolute_time` clock, for an offline read.
@@ -2876,6 +2904,11 @@ final class NemoChonkStageTimingTests: XCTestCase {
         try run()
         forward.reset()
 
+        // The register-resident form is the default and would win the kernel
+        // selection for the published 128-wide head at BOTH useVec arms, so
+        // the scalar and vectorized forms would never run. Turn it off for
+        // this comparison and restore it afterwards.
+        forward.usesRegisterHouseholder = false
         var vectorized: [Double] = []
         var scalar: [Double] = []
         var bytes: [UInt64] = [0, 0]
@@ -2944,6 +2977,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         }
         print("🔎 [nemochonk householder vec4] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the float4 Householder must be bit-identical")
+        forward.usesRegisterHouseholder = true
     }
 
 

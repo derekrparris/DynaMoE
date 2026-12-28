@@ -149,7 +149,7 @@ public nonisolated enum PromptMarkers {
         (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
         (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
         (Inkling2PromptMarkers.familyDefault.contentToolError, "[content_tool_error]"),
-    ]
+    ] + NemoChonkPromptMarkers.additionalSpecialTokens.map { ($0.token, $0.neutral) }
 
     /// The subset that is control syntax for THIS app's own templates: the
     /// ChatML pair and the in-app tool tags. Everything else in `substitutions`
@@ -204,10 +204,17 @@ public nonisolated enum PromptMarkers {
         (DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
         // Mistral 5 Nano's `[IMG]` placeholder is NOT here. A NemoChonk turn's
         // prompt is a string the renderer built (the `[IMG]` marker is text in
-        // it) and `NemoChonkPrompt.escaped` neutralizes any literal one inside
-        // the system, user and tool bodies it renders. The narrow pass would
-        // also rewrite `[IMG]` inside this repository's own NemoChonk sources
-        // and tests, and a coding agent editing them needs the bytes on disk.
+        // it) and `NemoChonkPrompt.escaped` neutralizes a literal one in the
+        // user-facing bodies it renders -- every assistant text/thinking block,
+        // a user turn's payload (the turn's own trailing markers are written
+        // after it), tool-result payloads (with `includingImagePlaceholder:
+        // true`, so a literal `[IMG]` in a file the model reads cannot forge a
+        // placeholder) and tool metadata. System turns are written verbatim
+        // (the harness's worked example spells the template's own markers) and
+        // anything system-shaped from a client goes through this broad table.
+        // The narrow pass would also rewrite `[IMG]` inside this repository's
+        // own NemoChonk sources and tests, and a coding agent editing them
+        // needs the bytes on disk.
     ]
 
     /// Replaces any chat-template control marker so interpolated text cannot
@@ -216,7 +223,16 @@ public nonisolated enum PromptMarkers {
     /// For text written by somebody other than the operator: a web page, an
     /// MCP server's result, a skill body, a subagent's report, an error body.
     public static func sanitizeControlMarkers(_ text: String) -> String {
-        applying(substitutions, to: text)
+        var sanitized = applying(substitutions, to: text)
+        // tekken's `<SPECIAL_n>` placeholders are special tokens too (the
+        // tokenizer scans them so `encode(decode([20])) == [20]`), and the
+        // table cannot list the checkpoint's 972 literal spellings.
+        if sanitized.contains("<SPECIAL_") {
+            sanitized = sanitized.replacingOccurrences(
+                of: "<SPECIAL_", with: "<\u{FEFF}SPECIAL_"
+            )
+        }
+        return sanitized
     }
 
     /// The narrow pass for content the operator owns and may be editing.

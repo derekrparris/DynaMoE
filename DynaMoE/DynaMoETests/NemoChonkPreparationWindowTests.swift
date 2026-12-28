@@ -68,7 +68,7 @@ final class NemoChonkPreparationWindowTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -103,6 +103,8 @@ final class NemoChonkPreparationWindowTests: XCTestCase {
         let tokenizer = try DynaMoeTokenizer.newTekken(
             tekkenPath: snapshot.appendingPathComponent("tekken.json").path
         )
+        savedEngineConfiguration = CompletionEngine.shared.configurationSnapshot()
+        savedOperatorDefaults = NemoChonkOperatorDefaults.neutralize()
         CompletionEngine.shared.configure(
             summary: segmented, modelConfig: try bridgedConfig(),
             tokenizer: tokenizer, shardBuffers: buffers,
@@ -111,11 +113,21 @@ final class NemoChonkPreparationWindowTests: XCTestCase {
         return engine
     }
 
+    private var savedEngineConfiguration: CompletionEngine.ConfigurationSnapshot?
+    private var savedOperatorDefaults: (() -> Void)?
+
     private func unconfigure() {
-        CompletionEngine.shared.configure(
-            summary: nil, modelConfig: nil, tokenizer: nil,
-            shardBuffers: [:], activeLoadedModelPath: nil
-        )
+        savedOperatorDefaults?()
+        savedOperatorDefaults = nil
+        if let savedEngineConfiguration {
+            CompletionEngine.shared.restoreConfiguration(savedEngineConfiguration)
+            self.savedEngineConfiguration = nil
+        } else {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
     }
 
     /// A turn-sized request: the reference prompt's first six tokens (the
@@ -182,7 +194,10 @@ final class NemoChonkPreparationWindowTests: XCTestCase {
 
         let shared = CompletionEngine.shared
         // A pin left by another case would make the launch look resident, which
-        // is a different question from this one.
+        // is a different question from this one. Saved and restored so this
+        // case does not wipe the pin another case left.
+        let priorPin = PrefixCacheManager.shared.stateSnapshot()
+        defer { PrefixCacheManager.shared.restoreState(priorPin) }
         PrefixCacheManager.shared.invalidate()
         let drained = await shared.awaitIdle(boundedBy: 60)
         XCTAssertTrue(drained, "the engine must be idle before this case launches anything")

@@ -12,8 +12,9 @@
 //    * a continuation places the same digest's rows at recorded spans and
 //      never binds a changed picture to old rows.
 //
-//  OPT-IN: loads the 63 GB checkpoint. Touch
-//  /tmp/dynamoe_nemochonk_tool_turn to run the gates.
+//  The real-checkpoint gates are OPT-IN: they load the 63 GB checkpoint and
+//  are gated on /tmp/dynamoe_nemochonk_tool_turn existing. The pure binder
+//  cases (spans, digests, mixed layouts) run by default with no checkpoint.
 //
 //  The prompt is the reference's own worked example (d): a user turn with one
 //  `[IMG]` placeholder, which the engine expands to the picture's whole span.
@@ -39,7 +40,7 @@ final class NemoChonkVisionGateTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -75,6 +76,8 @@ final class NemoChonkVisionGateTests: XCTestCase {
                   ) else { continue }
             buffers[shard.index] = buffer
         }
+        savedEngineConfiguration = CompletionEngine.shared.configurationSnapshot()
+        savedOperatorDefaults = NemoChonkOperatorDefaults.neutralize()
         CompletionEngine.shared.configure(
             summary: segmented, modelConfig: try bridgedConfig(),
             tokenizer: try tokenizer(snapshot), shardBuffers: buffers,
@@ -83,11 +86,21 @@ final class NemoChonkVisionGateTests: XCTestCase {
         return engine
     }
 
+    private var savedEngineConfiguration: CompletionEngine.ConfigurationSnapshot?
+    private var savedOperatorDefaults: (() -> Void)?
+
     private func unconfigure() {
-        CompletionEngine.shared.configure(
-            summary: nil, modelConfig: nil, tokenizer: nil,
-            shardBuffers: [:], activeLoadedModelPath: nil
-        )
+        savedOperatorDefaults?()
+        savedOperatorDefaults = nil
+        if let savedEngineConfiguration {
+            CompletionEngine.shared.restoreConfiguration(savedEngineConfiguration)
+            self.savedEngineConfiguration = nil
+        } else {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
     }
 
     /// A solid-colour square, `side` x `side`, row-major RGB.
@@ -363,8 +376,10 @@ final class NemoChonkVisionGateTests: XCTestCase {
         // installed app -- writing it wakes that app's Settings window, whose
         // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
         // suite's port from the shared `dynamoe_server_port`.
-        defaults.set(TestServerPort.nemochonkVisionCount, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        //
+        // The port is checked BEFORE this suite writes its port to the shared
+        // defaults, so a refusal does not leave the operator's app pointing at
+        // a port nobody started.
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
         // The app-hosted test host shares `UserDefaults.standard` with the
         // operator's installed app, so a run that left `dynamoe_server_port` set
@@ -373,23 +388,30 @@ final class NemoChonkVisionGateTests: XCTestCase {
         // different model. Name that instead of timing out.
         let port = TestServerPort.nemochonkVisionCount
         if await testServerPortIsListening(port) {
-            restore()
             throw LocalServerPortHeldByAnotherProcess(
                 port: port, reportedModel: await testServerHealthModel(port)
             )
         }
+        defaults.set(port, forKey: ServerController.portKey)
+        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        // The request log goes to an in-memory store: this test's two
+        // `count_tokens` rows (and the base64 image when body capture is on)
+        // must not land in the operator's real server-requests.sqlite.
+        ServerRequestLogRecorder.shared.useOverrideStore(ServerRequestLogStore.inMemory())
         ServerController.shared.start()
         do {
             try await testServerWaitUntilListening(port: port)
             try await runTokenCountChecks(port: port)
         } catch {
             await ServerController.shared.stop()
+            ServerRequestLogRecorder.shared.useOverrideStore(nil)
             restore()
             throw error
         }
         // Awaited, not detached: a detached stop can land after the next test
         // has started its own server.
         await ServerController.shared.stop()
+        ServerRequestLogRecorder.shared.useOverrideStore(nil)
         restore()
     }
 
@@ -408,7 +430,7 @@ final class NemoChonkVisionGateTests: XCTestCase {
         ]}
         """
         var request = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/v1/messages/count_tokens")!
+            url: URL(string: "http://127.0.0.1:\(port)/v1/messages/count_tokens")!
         )
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -428,7 +450,7 @@ final class NemoChonkVisionGateTests: XCTestCase {
         ]}
         """
         var plain = URLRequest(
-            url: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/v1/messages/count_tokens")!
+            url: URL(string: "http://127.0.0.1:\(port)/v1/messages/count_tokens")!
         )
         plain.httpMethod = "POST"
         plain.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -270,7 +270,7 @@ nonisolated public enum TurnTextSplitter {
 public final class CompletionEngine: @unchecked Sendable {
     public static let shared = CompletionEngine()
 
-    private let stateLock = NSLock()
+    private nonisolated let stateLock = NSLock()
     private var currentGenerationTask: Task<Void, Never>?
     private var currentGenerationId: UInt64 = 0
     /// The generation id whose task has already ENDED, set as the id is minted
@@ -565,23 +565,29 @@ public final class CompletionEngine: @unchecked Sendable {
     private var nemoChonkConformanceLogged = false
 
     /// The NemoChonk vision tower, built once per checkpoint and kept.
-    private var cachedNemoChonkVision: (path: String, forward: NemoChonkVisionTower)?
+    ///
+    /// `nonisolated(unsafe)` because the detached NemoChonk turn task takes it
+    /// (see `nemoChonkBindTurnImages`); every access is under `stateLock`.
+    private nonisolated(unsafe) var cachedNemoChonkVision: (path: String, forward: NemoChonkVisionTower)?
 
     /// Encoded image rows, keyed `snapshot path | image sha256 | grid`. A chat
     /// turn re-renders the whole conversation, so a picture that stays in
     /// context would otherwise re-run the tower on every turn. The grid is part
     /// of the key because the tower's rows are produced for a specific grid:
     /// the same pixels bound at another grid are different rows.
-    private var cachedNemoChonkVisionRows: [String: [[Float]]] = [:]
+    ///
+    /// `nonisolated(unsafe)` for the same reason as the tower: the detached
+    /// turn task reads and inserts under `stateLock`.
+    private nonisolated(unsafe) var cachedNemoChonkVisionRows: [String: [[Float]]] = [:]
     /// The cache's insertion order, oldest first. A dictionary has no order of
     /// its own, and the eviction used to pick the SHORTEST key (a string-length
     /// comparison with unspecified ties), which could evict the picture the
     /// turn had just encoded.
-    private var cachedNemoChonkVisionRowOrder: [String] = []
+    private nonisolated(unsafe) var cachedNemoChonkVisionRowOrder: [String] = []
     /// How many pictures' rows the cache keeps before it resets to this turn's
     /// encodes: a conversation addresses the same few pictures over and over,
     /// and an unbounded cache of multi-megabyte row sets is a leak.
-    static let nemoChonkImageRowCacheLimit = 8
+    nonisolated static let nemoChonkImageRowCacheLimit = 8
 
     /// Inserts this turn's encoded rows into the cache and evicts down to
     /// `limit`, oldest first, preferring entries this turn did not just encode.
@@ -597,14 +603,14 @@ public final class CompletionEngine: @unchecked Sendable {
     /// never exceeds `limit`.
     /// The key for one encoded picture's rows. Empty when the caller supplied
     /// no digest (nothing addressable to cache under).
-    static func nemoChonkVisionRowKey(
+    nonisolated static func nemoChonkVisionRowKey(
         path: String, sha256: String, grid: NemoChonkVisionGrid
     ) -> String {
         guard !sha256.isEmpty else { return "" }
         return "\(path)|\(sha256)|\(grid.tokenRows)x\(grid.tokenColumns)"
     }
 
-    static func insertNemoChonkVisionRows(
+    nonisolated static func insertNemoChonkVisionRows(
         _ fresh: [String: [[Float]]],
         freshOrder: [String],
         into cache: inout [String: [[Float]]],
@@ -631,6 +637,228 @@ public final class CompletionEngine: @unchecked Sendable {
             cache.removeValue(forKey: victim)
             order.removeAll { $0 == victim }
         }
+    }
+
+    /// Encodes (or reuses) the rows of a turn's pictures and binds them to its
+    /// prompt.
+    ///
+    /// This is the expensive half of an image turn: the tower decodes its 276
+    /// tensors into FP32 and runs its BLAS blocks over every patch (measured
+    /// 7.642 s for a 512x512 picture, 26.978 s for 1024x768 and ~124 s at the
+    /// 12,100-patch maximum). It runs in the detached turn task, never on the
+    /// main actor, so the app stays responsive while a picture is encoded.
+    ///
+    /// The cheap request-shape checks -- grids, placeholder counts, pricing,
+    /// carried-span digests and whether carried rows are still cached -- have
+    /// already run in `launchTurn`, and those are the ones that throw
+    /// `CompletionLaunchError.invalidRequest`. What can throw here is the
+    /// tower's own weight/shape validation and the binder's invariants, which
+    /// are server-side failures and surface as a failed turn.
+    ///
+    /// Returns nil when the turn carries no picture at all.
+    nonisolated func nemoChonkBindTurnImages(
+        images: [TurnImage],
+        carriedSpans: [TurnImageSpan],
+        grids: [NemoChonkVisionGrid],
+        layout: TurnImageLayout,
+        promptTokenIds: [UInt32],
+        config: NemoChonkConfig,
+        catalog: NemoChonkWeightCatalog,
+        shardBuffers: [UInt32: MTLBuffer],
+        snapshotPath: String,
+        visionSpec: NemoChonkVisionConfig
+    ) throws -> NemoChonkVisionBinding? {
+        guard !images.isEmpty || !carriedSpans.isEmpty else { return nil }
+        var tower: NemoChonkVisionTower?
+        stateLock.lock()
+        if let cached = cachedNemoChonkVision, cached.path == snapshotPath {
+            tower = cached.forward
+        }
+        stateLock.unlock()
+        if tower == nil {
+            let source = NemoChonkSnapshotWeights(
+                config: config, catalog: catalog, shardBuffers: shardBuffers
+            )
+            let built = NemoChonkVisionTower(
+                config: visionSpec, weights: source, textNormEps: config.normEps
+            )
+            stateLock.lock()
+            cachedNemoChonkVision = (path: snapshotPath, forward: built)
+            stateLock.unlock()
+            tower = built
+        }
+        guard let tower else {
+            throw CompletionLaunchError.engineNotReady(
+                "⚠️ Mistral 5 Nano's vision tower could not be built, so the attached "
+                    + "image cannot be seen."
+            )
+        }
+
+        var freshSpans: [String: [[Float]]] = [:]
+        var freshSpanOrder: [String] = []
+        func encodeRows(_ image: TurnImage, grid: NemoChonkVisionGrid) throws -> [[Float]] {
+            let key = Self.nemoChonkVisionRowKey(
+                path: snapshotPath, sha256: image.sha256, grid: grid
+            )
+            if !key.isEmpty {
+                stateLock.lock()
+                let hit = cachedNemoChonkVisionRows[key]
+                stateLock.unlock()
+                if let hit { return hit }
+                if let hit = freshSpans[key] { return hit }
+            }
+            let pixels = NemoChonkVisionPixels.RGB(
+                rgb: image.rgb, width: image.width, height: image.height
+            )
+            let patches = try NemoChonkVisionPixels.patches(from: pixels)
+            let rows = try tower.encode(patches: patches.values, grid: grid)
+            if !key.isEmpty {
+                if freshSpans[key] == nil { freshSpanOrder.append(key) }
+                freshSpans[key] = rows
+            }
+            return rows
+        }
+
+        var rows: [[[Float]]] = []
+        rows.reserveCapacity(images.count)
+        for (index, carried) in carriedSpans.enumerated() {
+            if index < images.count {
+                rows.append(try encodeRows(images[index], grid: grids[index]))
+                continue
+            }
+            let key = Self.nemoChonkVisionRowKey(
+                path: snapshotPath, sha256: carried.sha256, grid: grids[index]
+            )
+            stateLock.lock()
+            let hit = key.isEmpty ? nil : cachedNemoChonkVisionRows[key]
+            stateLock.unlock()
+            guard let hit else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ This turn continues a prompt that already carries an image, "
+                        + "but image \(index + 1)'s rows are no longer encoded and its "
+                        + "pixels were not sent again, so they cannot be rebuilt."
+                )
+            }
+            rows.append(hit)
+        }
+        if images.count > carriedSpans.count {
+            for index in carriedSpans.count..<images.count {
+                rows.append(try encodeRows(images[index], grid: grids[index]))
+            }
+        }
+        if !freshSpans.isEmpty {
+            stateLock.lock()
+            Self.insertNemoChonkVisionRows(
+                freshSpans, freshOrder: freshSpanOrder,
+                into: &cachedNemoChonkVisionRows,
+                order: &cachedNemoChonkVisionRowOrder,
+                limit: Self.nemoChonkImageRowCacheLimit
+            )
+            stateLock.unlock()
+        }
+        switch layout {
+        case .fresh:
+            return try NemoChonkVisionBinder.bind(
+                promptTokenIds: promptTokenIds,
+                grids: grids, rows: rows,
+                imageTokenID: visionSpec.imageTokenID,
+                breakTokenID: visionSpec.imageBreakTokenID,
+                endTokenID: visionSpec.imageEndTokenID
+            )
+        case .carriedOnly:
+            return try NemoChonkVisionBinder.place(
+                promptTokenIds: promptTokenIds,
+                ranges: carriedSpans.map(\.range),
+                grids: grids, rows: rows,
+                imageTokenID: visionSpec.imageTokenID,
+                breakTokenID: visionSpec.imageBreakTokenID,
+                endTokenID: visionSpec.imageEndTokenID
+            )
+        case .mixed:
+            return try NemoChonkVisionBinder.placeMixed(
+                promptTokenIds: promptTokenIds,
+                ranges: carriedSpans.map(\.range),
+                grids: grids, rows: rows,
+                imageTokenID: visionSpec.imageTokenID,
+                breakTokenID: visionSpec.imageBreakTokenID,
+                endTokenID: visionSpec.imageEndTokenID
+            )
+        }
+    }
+
+    /// The context length a NemoChonk turn plans at when a cached graph is reused.
+    ///
+    /// A cached forward keeps its own `positionLimit` and KV buffers, which are
+    /// the size it was provisioned at. When that is larger than what this turn
+    /// could afford, the plan must charge the larger length -- otherwise the
+    /// turn runs past what the plan accounted for.
+    nonisolated static func nemoPlannedContextLength(
+        affordable: Int, reused: Int?
+    ) -> Int {
+        guard let reused, reused > affordable else { return affordable }
+        return reused
+    }
+
+    /// The image-token id a zero-image prompt must not carry.
+    ///
+    /// The config's id when the checkpoint publishes a vision encoder, and
+    /// otherwise the loaded tokenizer's own `[IMG]` special: a text-only
+    /// checkpoint still tokenizes a literal `[IMG]` into that id, so skipping
+    /// the check when `vision` is nil let it run as an image position with no
+    /// tower rows behind it.
+    nonisolated static func nemoZeroImageMarker(
+        vision: NemoChonkVisionConfig?, tokenizer: DynaMoeTokenizer
+    ) -> UInt32? {
+        if let vision { return UInt32(clamping: vision.imageTokenID) }
+        return tokenizer.specialTokenId(
+            name: NemoChonkVisionMarkers.familyDefault.imagePlaceholder
+        )
+    }
+
+    /// The first prompt or image marker the loaded tokenizer cannot support,
+    /// or nil when every one resolves.
+    ///
+    /// The prompt markers are strings the template writes; the image markers
+    /// are numeric ids `params.json` publishes and the engine compares against
+    /// token ids. A tekken file that renumbers or drops one of them would
+    /// silently run ordinary tokens for the markers, so the launch path
+    /// resolves each by name (`special_token_id` in the Rust core) and refuses
+    /// the first disagreement by name.
+    nonisolated static func nemoChonkMarkerMismatch(
+        tokenizer: DynaMoeTokenizer, vision: NemoChonkVisionConfig?
+    ) -> String? {
+        let markers = NemoChonkPromptMarkers.familyDefault
+        let promptMarkers = [
+            markers.beginOfText, markers.endOfText,
+            markers.beginInst, markers.endInst,
+            markers.beginSystem, markers.endSystem,
+            markers.beginTools, markers.endTools,
+            markers.beginToolResults, markers.endToolResults,
+            markers.toolCalls, markers.args,
+            markers.beginThink, markers.endThink,
+            markers.beginModelSettings, markers.endModelSettings,
+        ] + NemoChonkPromptMarkers.additionalSpecialTokens.map(\.token)
+        for marker in promptMarkers {
+            if tokenizer.specialTokenId(name: marker) == nil {
+                return "the loaded tokenizer has no special token \(marker)"
+            }
+        }
+        guard let vision else { return nil }
+        let imageMarkers = NemoChonkVisionMarkers.familyDefault
+        for (name, declared) in [
+            (imageMarkers.imagePlaceholder, vision.imageTokenID),
+            (imageMarkers.imageBreakToken, vision.imageBreakTokenID),
+            (imageMarkers.imageEndToken, vision.imageEndTokenID),
+        ] {
+            guard let actual = tokenizer.specialTokenId(name: name) else {
+                return "the loaded tokenizer has no special token \(name)"
+            }
+            if actual != UInt32(clamping: declared) {
+                return "\(name) is token \(actual) in the loaded tokenizer but "
+                    + "params.json declares \(declared)"
+            }
+        }
+        return nil
     }
 
     /// Why the last Inkling turn's Metal visit runner was or was not installed.
@@ -2110,6 +2338,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let path = activeLoadedModelPath
             let loadedSummary = summary
             let loadedShards = shardBuffers
+            let loadedOrigins = shardFileOrigins
             stateLock.unlock()
 #if DEBUG
             Self.preparationHookForTesting?(.preparing)
@@ -2128,6 +2357,20 @@ public final class CompletionEngine: @unchecked Sendable {
             } catch {
                 throw CompletionLaunchError.engineNotReady(
                     "⚠️ Mistral 5 Nano params.json could not be decoded: \(error)"
+                )
+            }
+            let nemoVisionSpec = nemoConfig.vision
+            // The prompt and image markers are the checkpoint's own special
+            // tokens: the template writes the prompt markers as strings and
+            // `params.json` declares the image ids the engine compares token
+            // ids against. A tokenizer that renumbers or drops one of them
+            // would silently run ordinary tokens for a marker, so every one is
+            // resolved by name and the first mismatch is a named refusal.
+            if let mismatch = Self.nemoChonkMarkerMismatch(
+                tokenizer: tokenizer, vision: nemoVisionSpec
+            ) {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Mistral 5 Nano's tokenizer does not match its prompt markers: \(mismatch)"
                 )
             }
             // A half-written download is PRESENT and has a plausible size: only
@@ -2198,8 +2441,16 @@ public final class CompletionEngine: @unchecked Sendable {
                 // an image token with no tower rows behind it. The count check
                 // used to live only in the non-empty branch, which is exactly
                 // the branch this request does not take.
-                if let visionSpec = nemoConfig.vision {
-                    let marker = UInt32(clamping: visionSpec.imageTokenID)
+                //
+                // The id comes from the config when the checkpoint publishes a
+                // vision_encoder, and from the tokenizer's own `[IMG]` special
+                // otherwise: a text-only checkpoint still tokenizes the
+                // literal into that id, so skipping the check when `vision` is
+                // nil let it through.
+                let zeroImageMarker = Self.nemoZeroImageMarker(
+                    vision: nemoVisionSpec, tokenizer: tokenizer
+                )
+                if let marker = zeroImageMarker {
                     let placeholders = request.promptTokenIds.reduce(0) {
                         $0 + ($1 == marker ? 1 : 0)
                     }
@@ -2301,6 +2552,15 @@ public final class CompletionEngine: @unchecked Sendable {
             // cache the host forward may fill (up to 24 GiB); a device turn
             // does not allocate it.
             let nemoHasImages = !request.images.isEmpty || !nemoCarriedSpans.isEmpty
+            if !nemoHasImages {
+                // The tower's decoded float matrices (~6.7 GB) are only charged
+                // on an image turn (`includesVisionDecodedWeights`). A text-only
+                // turn releases the cached tower instead of keeping it resident
+                // while the plan does not charge it.
+                stateLock.lock()
+                cachedNemoChonkVision = nil
+                stateLock.unlock()
+            }
             let nemoHostCacheLimit =
                 NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit
             let nemoDeviceDisabled = UserDefaults.standard.bool(
@@ -2362,6 +2622,31 @@ public final class CompletionEngine: @unchecked Sendable {
                 includesVisionDecodedWeights: nemoHasImages
             )
             var contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
+            // A cached graph is reused at its OWN provisioned length when that
+            // length covers this turn (`cachedNemoChonkDeviceIsUsable` and the
+            // host forward check both accept >=). The plan has to charge that
+            // larger length rather than the smaller one this turn alone needs,
+            // or the reused forward's KV buffers and `positionLimit` run past
+            // what the plan accounted for. DeepSeek V4.1's provisioning does
+            // the same (`DeepSeekV41ContextProvisioning.contextLength`).
+            stateLock.lock()
+            var reusedContextLength: Int?
+            if let cached = cachedNemoChonkDevice,
+               Self.cachedNemoChonkDeviceIsUsable(
+                   deviceDisabled: nemoDeviceDisabled,
+                   cachedPath: cached.path, cachedContextLength: cached.contextLength,
+                   snapshotPath: snapshotDir.path, contextLength: contextLength
+               ) {
+                reusedContextLength = cached.contextLength
+            } else if let cached = cachedNemoChonkForward,
+                      cached.path == snapshotDir.path,
+                      cached.contextLength >= contextLength {
+                reusedContextLength = cached.contextLength
+            }
+            stateLock.unlock()
+            contextLength = Self.nemoPlannedContextLength(
+                affordable: contextLength, reused: reusedContextLength
+            )
             // The arena is sized against the plan at the context ACTUALLY
             // provisioned, not at the ceiling: `affordableExpertSlots` charges
             // `fixedBytes` at the plan's own `contextLength`, so a ceiling plan
@@ -2391,7 +2676,8 @@ public final class CompletionEngine: @unchecked Sendable {
                 } catch NemoChonkPreflightError.promptTooLong(let prompt, let available) {
                     throw CompletionLaunchError.promptTooLong(
                         "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its "
-                            + "cache was provisioned for \(available); shorten the prompt."
+                            + "cache was provisioned for \(available) positions and the last one "
+                            + "is reserved for the first sampled token; shorten the prompt."
                     )
                 } catch NemoChonkPreflightError.emptyPrompt {
                     throw CompletionLaunchError.engineNotReady(
@@ -2436,7 +2722,8 @@ public final class CompletionEngine: @unchecked Sendable {
                         let built = try NemoChonkMetalForward(
                             config: nemoConfig, catalog: catalog, shardBuffers: loadedShards,
                             device: device, commandQueue: queue, library: library,
-                            maxPositions: contextLength
+                            maxPositions: contextLength,
+                            shardFileOrigins: loadedOrigins
                         )
                         // The arena is the residency layer: 47.92 GB of routed
                         // experts in a bounded set of slots, filled by pread.
@@ -2471,9 +2758,25 @@ public final class CompletionEngine: @unchecked Sendable {
                             ),
                             minimum: minimumSlots
                         )
+                        // One URL per mapped shard entry, in shard order. A
+                        // segmented shard's summary entry is named
+                        // "<file>#<n>" and is a SLICE of the file, so the
+                        // arena's reader must open the ORIGINAL file and its
+                        // catalog offsets get the segment's file origin added
+                        // back (`loadedOrigins`, handed to the device graph
+                        // above). Without this a segmented model's arena failed
+                        // to open and every routed expert fell back to the
+                        // mmap path.
                         let shardURLs = loadedSummary.shards
                             .sorted { $0.index < $1.index }
-                            .map { snapshotDir.appendingPathComponent($0.filename) }
+                            .map { shard in
+                                Self.arenaShardFile(
+                                    named: shard.filename, in: snapshotDir
+                                ) ?? snapshotDir.appendingPathComponent(
+                                    shard.filename.split(separator: "#", maxSplits: 1)
+                                        .first.map(String.init) ?? shard.filename
+                                )
+                            }
                         if NemoChonkArenaCapacity.holdsOneVisit(
                             ceilingSlots: ceilingSlots,
                             minimum: minimumSlots
@@ -2517,7 +2820,29 @@ public final class CompletionEngine: @unchecked Sendable {
                         "no Metal device, command queue or default library, so this turn runs the host graph"
                     )
                 }
+            } else if deviceForward == nil {
+                // The device graph is disabled (the opt-out key or no Metal
+                // device). Without this the status kept the previous turn's
+                // "cached"/"built at N positions" while this turn runs the host
+                // graph.
+                let reason = UserDefaults.standard.bool(forKey: Self.nemoChonkDeviceOffKey)
+                    ? "\(Self.nemoChonkDeviceOffKey) is set"
+                    : "no Metal device"
+                nemoChonkDeviceHalfStatus = "host graph: \(reason)"
+                DiagLog.info("nemochonk.device", nemoChonkDeviceHalfStatus)
             }
+
+            // One executor per turn. The one this turn will NOT use must not
+            // stay resident while the plan charges only the chosen one: the host
+            // forward's decoded-matrix cache is up to 24 GiB and the device
+            // graph's arena is 6.85 GB on the published checkpoint.
+            stateLock.lock()
+            if deviceForward != nil {
+                cachedNemoChonkForward = nil
+            } else {
+                cachedNemoChonkDevice = nil
+            }
+            stateLock.unlock()
 
             // The device graph was expected but could not be built: the host
             // forward widens dense matrices into its bounded cache (up to
@@ -2533,6 +2858,9 @@ public final class CompletionEngine: @unchecked Sendable {
                     includesVisionDecodedWeights: nemoHasImages
                 )
                 contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
+                contextLength = Self.nemoPlannedContextLength(
+                    affordable: contextLength, reused: reusedContextLength
+                )
                 plan = contextLength == ceilingPlan.contextLength
                     ? ceilingPlan
                     : NemoChonkMemoryPlan.make(
@@ -2592,67 +2920,19 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
             }
 
-            // The pictures: encode each one (or reuse its digest's rows) and
-            // bind the rows to the prompt's `[IMG]` positions. The tower is
-            // built once per checkpoint and kept -- its init decodes the 276
-            // vision tensors into FP32 arrays.
-            var nemoBinding: NemoChonkVisionBinding?
-            if !request.images.isEmpty || !nemoCarriedSpans.isEmpty {
-                guard let visionSpec = nemoConfig.vision else {
+            // The pictures: the request-shape checks are cheap and stay on the
+            // launch path, so a bad prompt is still refused with `invalidRequest`
+            // / `engineNotReady` before any generation starts. Encoding the
+            // pictures and binding their rows is the expensive half (seconds to
+            // minutes per picture on the host tower), so it runs in the detached
+            // turn task, never here on the main actor.
+            var nemoTurnPromptIds = request.promptTokenIds.map { Int($0) }
+            if nemoHasImages {
+                guard let visionSpec = nemoVisionSpec else {
                     throw CompletionLaunchError.invalidRequest(
                         "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
                             + "attached image cannot be seen."
                     )
-                }
-                var tower: NemoChonkVisionTower?
-                stateLock.lock()
-                if let cached = cachedNemoChonkVision, cached.path == snapshotDir.path {
-                    tower = cached.forward
-                }
-                stateLock.unlock()
-                if tower == nil {
-                    let source = NemoChonkSnapshotWeights(
-                        config: nemoConfig, catalog: catalog, shardBuffers: loadedShards
-                    )
-                    let built = NemoChonkVisionTower(
-                        config: visionSpec, weights: source, textNormEps: nemoConfig.normEps
-                    )
-                    stateLock.lock()
-                    cachedNemoChonkVision = (path: snapshotDir.path, forward: built)
-                    stateLock.unlock()
-                    tower = built
-                }
-                guard let tower else {
-                    throw CompletionLaunchError.engineNotReady(
-                        "⚠️ Mistral 5 Nano's vision tower could not be built, so the attached "
-                            + "image cannot be seen."
-                    )
-                }
-                var freshSpans: [String: [[Float]]] = [:]
-                var freshSpanOrder: [String] = []
-                func encodeRows(_ image: TurnImage, grid: NemoChonkVisionGrid) throws -> [[Float]] {
-                    let key = Self.nemoChonkVisionRowKey(
-                        path: snapshotDir.path, sha256: image.sha256, grid: grid
-                    )
-                    if !key.isEmpty {
-                        stateLock.lock()
-                        let hit = cachedNemoChonkVisionRows[key]
-                        stateLock.unlock()
-                        if let hit { return hit }
-                        if let hit = freshSpans[key] { return hit }
-                    }
-                    let rows = try nemoVisionRequest {
-                        let pixels = NemoChonkVisionPixels.RGB(
-                            rgb: image.rgb, width: image.width, height: image.height
-                        )
-                        let patches = try NemoChonkVisionPixels.patches(from: pixels)
-                        return try tower.encode(patches: patches.values, grid: grid)
-                    }
-                    if !key.isEmpty {
-                        if freshSpans[key] == nil { freshSpanOrder.append(key) }
-                        freshSpans[key] = rows
-                    }
-                    return rows
                 }
                 // A continuation's carried spans must be the pictures the prompt
                 // was built with. The digest is compared for every carried image
@@ -2671,55 +2951,39 @@ public final class CompletionEngine: @unchecked Sendable {
                         )
                     }
                 }
-
-                var rows: [[[Float]]] = []
-                rows.reserveCapacity(request.images.count)
-                // Carried pictures: from the caller's pixels when it sent them
-                // (a mixed turn re-sends the full list), else from the digest's
-                // cached rows.
-                for (index, carried) in nemoCarriedSpans.enumerated() {
-                    if index < request.images.count {
-                        rows.append(try encodeRows(request.images[index], grid: nemoGrids[index]))
-                        continue
-                    }
+                // A carried picture the caller sent no pixels for can only be
+                // rebuilt from the row cache; a miss is refused now rather than
+                // failing a turn after it starts.
+                for (index, carried) in nemoCarriedSpans.enumerated()
+                where index >= request.images.count {
                     let key = Self.nemoChonkVisionRowKey(
                         path: snapshotDir.path, sha256: carried.sha256, grid: nemoGrids[index]
                     )
                     stateLock.lock()
                     let hit = key.isEmpty ? nil : cachedNemoChonkVisionRows[key]
                     stateLock.unlock()
-                    guard let hit else {
+                    guard hit != nil else {
                         throw CompletionLaunchError.engineNotReady(
                             "⚠️ This turn continues a prompt that already carries an image, "
                                 + "but image \(index + 1)'s rows are no longer encoded and its "
                                 + "pixels were not sent again, so they cannot be rebuilt."
                         )
                     }
-                    rows.append(hit)
                 }
-                // New pictures (every picture in a fresh turn, the tail in a
-                // mixed one).
-                if request.images.count > nemoCarriedSpans.count {
-                    for index in nemoCarriedSpans.count..<request.images.count {
-                        rows.append(try encodeRows(request.images[index], grid: nemoGrids[index]))
-                    }
+                // The binder's own shape checks (placeholders, span order, markers
+                // outside spans) run with placeholder rows: no tower, no encode,
+                // but the same errors a real bind throws. The result carries the
+                // expanded prompt ids.
+                let placeholder = [Float](repeating: 0, count: 1)
+                let placeholderRows = nemoGrids.map { grid in
+                    [[Float]](repeating: placeholder, count: grid.imageTokens)
                 }
-                if !freshSpans.isEmpty {
-                    stateLock.lock()
-                    Self.insertNemoChonkVisionRows(
-                        freshSpans, freshOrder: freshSpanOrder,
-                        into: &cachedNemoChonkVisionRows,
-                        order: &cachedNemoChonkVisionRowOrder,
-                        limit: Self.nemoChonkImageRowCacheLimit
-                    )
-                    stateLock.unlock()
-                }
-                nemoBinding = try nemoVisionRequest {
+                let validated = try nemoVisionRequest {
                     switch nemoLayout {
                     case .fresh:
                         return try NemoChonkVisionBinder.bind(
                             promptTokenIds: request.promptTokenIds,
-                            grids: nemoGrids, rows: rows,
+                            grids: nemoGrids, rows: placeholderRows,
                             imageTokenID: visionSpec.imageTokenID,
                             breakTokenID: visionSpec.imageBreakTokenID,
                             endTokenID: visionSpec.imageEndTokenID
@@ -2732,7 +2996,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         return try NemoChonkVisionBinder.place(
                             promptTokenIds: request.promptTokenIds,
                             ranges: nemoCarriedSpans.map(\.range),
-                            grids: nemoGrids, rows: rows,
+                            grids: nemoGrids, rows: placeholderRows,
                             imageTokenID: visionSpec.imageTokenID,
                             breakTokenID: visionSpec.imageBreakTokenID,
                             endTokenID: visionSpec.imageEndTokenID
@@ -2744,41 +3008,21 @@ public final class CompletionEngine: @unchecked Sendable {
                         return try NemoChonkVisionBinder.placeMixed(
                             promptTokenIds: request.promptTokenIds,
                             ranges: nemoCarriedSpans.map(\.range),
-                            grids: nemoGrids, rows: rows,
+                            grids: nemoGrids, rows: placeholderRows,
                             imageTokenID: visionSpec.imageTokenID,
                             breakTokenID: visionSpec.imageBreakTokenID,
                             endTokenID: visionSpec.imageEndTokenID
                         )
                     }
                 }
-            }
-            // The prompt the turn actually runs: the expanded ids when a
-            // picture is attached, the caller's own otherwise.
-            let nemoTurnPromptIds = nemoBinding?.promptTokenIds
-                ?? request.promptTokenIds.map { Int($0) }
-            let nemoImageRows = nemoBinding?.imageRows ?? [:]
-            // The spans a continuation carries: the recorded range and the
-            // picture's digest, so a changed picture is never bound to old rows.
-            // A carried span keeps the digest and dimensions it arrived with
-            // when the caller sent no pixels (a carried-only continuation), so
-            // the NEXT continuation can still rebuild it -- writing ""/0/0
-            // there made the next turn's grid lookup throw `invalidImage(0, 0)`.
-            let nemoTurnImageSpans: [TurnImageSpan] = (nemoBinding?.spans ?? []).enumerated()
-                .map { index, span in
-                    if index < request.images.count {
-                        let image = request.images[index]
-                        return TurnImageSpan(
-                            sha256: image.sha256,
-                            width: image.width,
-                            height: image.height,
-                            range: span.range
-                        )
-                    }
-                    if index < nemoCarriedSpans.count {
-                        return nemoCarriedSpans[index]
-                    }
-                    return TurnImageSpan(sha256: "", width: 0, height: 0, range: span.range)
+                nemoTurnPromptIds = validated.promptTokenIds
+                guard nemoTurnPromptIds.count == nemoPricedPromptTokens else {
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Image expansion produced \(nemoTurnPromptIds.count) prompt tokens, "
+                            + "but the resize plan priced \(nemoPricedPromptTokens)."
+                    )
                 }
+            }
 
             // What the cached forward provably holds: its own token history
             // against this prompt. The pin proposes; the forward decides (the
@@ -2800,7 +3044,7 @@ public final class CompletionEngine: @unchecked Sendable {
             // tell a changed picture from the old one. The runner would skip
             // prefill over the span and attend to the previous picture's KV
             // rows. DeepSeek V4.1 has the same guard (`runnerReused`).
-            let nemoRunnerReused = nemoImageRows.isEmpty ? reusablePrefix : 0
+            let nemoRunnerReused = nemoHasImages ? 0 : reusablePrefix
             let prep = TurnPrepInfo(
                 prefixTokensReused: nemoRunnerReused,
                 promptTokenCount: nemoTurnPromptIds.count,
@@ -2866,16 +3110,6 @@ public final class CompletionEngine: @unchecked Sendable {
 
                 let startTime = CFAbsoluteTimeGetCurrent()
                 var lastFrameTime = 0.0
-                let prefillStartedAt = CFAbsoluteTimeGetCurrent()
-                var lastPrefillEmit = 0.0
-                let prefillPositions = max(0, nemoPromptIds.count - nemoRunnerReused)
-                if prefillPositions > 0 {
-                    emit(.prefillProgress(
-                        status: "Prefilling 0/\(prefillPositions)…",
-                        speed: nil,
-                        rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
-                    ))
-                }
                 let settings = NemoChonkTurnRunner.Settings(
                     temperature: nemoSampling.temperature,
                     topP: nemoSampling.topP,
@@ -2915,9 +3149,76 @@ public final class CompletionEngine: @unchecked Sendable {
                     return (parts.reasoning, parts.content, parts.isThinking)
                 }
                 do {
+                    // The pictures: encode each one (or reuse its digest's rows)
+                    // and bind the rows to the prompt's `[IMG]` positions. This
+                    // runs in the detached turn task because the tower is
+                    // seconds per picture on the host.
+                    let nemoBinding: NemoChonkVisionBinding?
+                    if nemoHasImages {
+                        guard let visionSpec = nemoVisionSpec else {
+                            throw CompletionLaunchError.invalidRequest(
+                                "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
+                                    + "attached image cannot be seen."
+                            )
+                        }
+                        nemoBinding = try engineSelf.nemoChonkBindTurnImages(
+                            images: request.images,
+                            carriedSpans: nemoCarriedSpans,
+                            grids: nemoGrids,
+                            layout: nemoLayout,
+                            promptTokenIds: request.promptTokenIds,
+                            config: nemoConfig,
+                            catalog: catalog,
+                            shardBuffers: loadedShards,
+                            snapshotPath: snapshotDir.path,
+                            visionSpec: visionSpec
+                        )
+                    } else {
+                        nemoBinding = nil
+                    }
+                    if let nemoBinding, nemoBinding.promptTokenIds != nemoPromptIds {
+                        throw CompletionLaunchError.engineNotReady(
+                            "⚠️ Image expansion produced \(nemoBinding.promptTokenIds.count) prompt "
+                                + "tokens, but the launch priced \(nemoPromptIds.count)."
+                        )
+                    }
+                    let nemoImageRows = nemoBinding?.imageRows ?? [:]
+                    // The spans a continuation carries: the recorded range and
+                    // the picture's digest, so a changed picture is never bound
+                    // to old rows. A carried span keeps the digest and
+                    // dimensions it arrived with when the caller sent no pixels
+                    // (a carried-only continuation), so the NEXT continuation can
+                    // still rebuild it -- writing ""/0/0 there made the next
+                    // turn's grid lookup throw `invalidImage(0, 0)`.
+                    let nemoTurnImageSpans: [TurnImageSpan] = (nemoBinding?.spans ?? []).enumerated()
+                        .map { index, span in
+                            if index < request.images.count {
+                                let image = request.images[index]
+                                return TurnImageSpan(
+                                    sha256: image.sha256,
+                                    width: image.width,
+                                    height: image.height,
+                                    range: span.range
+                                )
+                            }
+                            if index < nemoCarriedSpans.count {
+                                return nemoCarriedSpans[index]
+                            }
+                            return TurnImageSpan(sha256: "", width: 0, height: 0, range: span.range)
+                        }
+                    let prefillStartedAt = CFAbsoluteTimeGetCurrent()
+                    var lastPrefillEmit = 0.0
+                    let prefillPositions = max(0, nemoPromptIds.count - nemoRunnerReused)
+                    if prefillPositions > 0 {
+                        emit(.prefillProgress(
+                            status: "Prefilling 0/\(prefillPositions)…",
+                            speed: nil,
+                            rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
+                        ))
+                    }
                     let output = try NemoChonkTurnRunner.run(
                         forward: executor,
-                        promptTokenIds: nemoTurnPromptIds,
+                        promptTokenIds: nemoPromptIds,
                         prefixTokens: nemoRunnerReused,
                         settings: settings,
                         sample: { logits, generated in
@@ -14524,6 +14825,37 @@ if layer.attnGateProjTensor != nil,
         defer { stateLock.unlock() }
         return currentGenerationTask != nil
     }
+
+    /// Tests only: what `configure` last installed, so a test that swaps the
+    /// shared engine's configuration can put the previous one back instead of
+    /// leaving an unconfigured engine for whatever runs next.
+    struct ConfigurationSnapshot {
+        let summary: ModelSummary?
+        let modelConfig: ModelConfig?
+        let tokenizer: DynaMoeTokenizer?
+        let shardBuffers: [UInt32: MTLBuffer]
+        let activeLoadedModelPath: String?
+        let shardFileOrigins: [UInt32: UInt64]
+    }
+
+    func configurationSnapshot() -> ConfigurationSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return ConfigurationSnapshot(
+            summary: summary, modelConfig: modelConfig, tokenizer: tokenizer,
+            shardBuffers: shardBuffers, activeLoadedModelPath: activeLoadedModelPath,
+            shardFileOrigins: shardFileOrigins
+        )
+    }
+
+    func restoreConfiguration(_ snapshot: ConfigurationSnapshot) {
+        configure(
+            summary: snapshot.summary, modelConfig: snapshot.modelConfig,
+            tokenizer: snapshot.tokenizer, shardBuffers: snapshot.shardBuffers,
+            activeLoadedModelPath: snapshot.activeLoadedModelPath,
+            shardFileOrigins: snapshot.shardFileOrigins
+        )
+    }
 #endif
 
     /// Waits (bounded) for no turn to be active, for model switch/load safety.
@@ -14909,7 +15241,7 @@ extension CompletionEngine {
                 }
                 guard let shard = weights.catalog.tensor(.expertW13, layer: layer)?.shardIndex,
                       let namesake = summary.shards.first(where: { $0.index == shard }),
-                      let url = inklingArenaFile(named: namesake.filename, in: snapshotDir) else {
+                      let url = arenaShardFile(named: namesake.filename, in: snapshotDir) else {
                     refusals.append("\(layout.rawValue): no file to pread")
                     continue
                 }
@@ -15093,7 +15425,7 @@ extension CompletionEngine {
 
     /// The file a shard's name refers to. A segmented shard is `file#k`, so the
     /// name before the separator is the file the arena's `pread` opens.
-    private static func inklingArenaFile(named shardName: String, in directory: URL) -> URL? {
+    private static func arenaShardFile(named shardName: String, in directory: URL) -> URL? {
         let file = shardName.split(separator: "#", maxSplits: 1).first.map(String.init) ?? shardName
         let url = directory.appendingPathComponent(file)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil

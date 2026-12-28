@@ -28,7 +28,7 @@ nonisolated public enum NemoChonkPreflightError: Error, Equatable, CustomStringC
     public var description: String {
         switch self {
         case .promptTooLong(let prompt, let available):
-            return "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its cache was provisioned for \(available); shorten the prompt or the attachments."
+            return "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its cache was provisioned for \(available) positions and the last one is reserved for the first sampled token; shorten the prompt or the attachments."
         case .emptyPrompt:
             return "⚠️ Mistral 5 Nano received a prompt that tokenized to 0 tokens."
         }
@@ -99,6 +99,21 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
             return false
         }
         let names = Set(weightMap.keys)
+        // A name in the index is not a tensor on disk: a half-finished download
+        // has the index before the shard files. Require the file each tensor
+        // names to exist too, the same rule DeepSeek V4.1's
+        // `directoryHasTower` applies.
+        var shardExists: [String: Bool] = [:]
+        func isBacked(_ name: String) -> Bool {
+            guard names.contains(name), let shard = weightMap[name] as? String,
+                  !shard.isEmpty else { return false }
+            if let known = shardExists[shard] { return known }
+            let exists = FileManager.default.fileExists(
+                atPath: snapshotDir.appendingPathComponent(shard).path
+            )
+            shardExists[shard] = exists
+            return exists
+        }
         let required = [
             "vision_encoder.patch_conv.weight",
             "vision_encoder.ln_pre.weight",
@@ -107,7 +122,7 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
             "pre_mm_projector_norm.weight",
             "patch_merger.merging_layer.weight",
         ]
-        for name in required where !names.contains(name) { return false }
+        for name in required where !isBacked(name) { return false }
         for block in 0..<blockCount {
             let prefix = "vision_encoder.transformer.layers.\(block)."
             for leaf in [
@@ -116,7 +131,7 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
                 "attention_norm.weight", "ffn_norm.weight",
                 "feed_forward.w1.weight", "feed_forward.w2.weight",
                 "feed_forward.w3.weight",
-            ] where !names.contains(prefix + leaf) {
+            ] where !isBacked(prefix + leaf) {
                 return false
             }
         }
@@ -138,9 +153,19 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
               let weightMap = json["weight_map"] as? [String: Any] else {
             return ["the safetensors index is missing or unreadable"]
         }
-        let shards = Set(weightMap.values.compactMap { $0 as? String }).sorted()
-        guard !shards.isEmpty else { return ["the index names no shards"] }
+        var shardSet: Set<String> = []
         var issues: [String] = []
+        for (name, value) in weightMap {
+            guard let shard = value as? String else {
+                issues.append("the shard for \(name) is not a file name")
+                continue
+            }
+            shardSet.insert(shard)
+        }
+        let shards = shardSet.sorted()
+        guard !shards.isEmpty else {
+            return issues.isEmpty ? ["the index names no shards"] : issues
+        }
         for shard in shards {
             // The shard name comes from the index file, which is downloaded
             // data: refuse anything that is not one plain file name in the

@@ -11,7 +11,10 @@
 //  instead of half to even) or a wrong stride (28 instead of 14) moves one of
 //  these.
 //
-//  Pure logic: no checkpoint, no GPU.
+//  Mixed: most cases are pure logic (no checkpoint, no GPU), but the
+//  published-checkpoint cases need the snapshot (their skip predicates check it
+//  is complete) and the tower-timing case is opt-in
+//  (/tmp/dynamoe_nemochonk_vision_measure).
 //
 
 import XCTest
@@ -164,6 +167,42 @@ final class NemoChonkVisionTests: XCTestCase {
         XCTAssertEqual(placed[4][0], 102)
         XCTAssertEqual(placed[5][0], 103)
         XCTAssertEqual(placed[6][0], Float(endToken), "the end marker keeps its embedding")
+    }
+
+    /// `place` refuses a span whose range does not match its grid's span (it used to
+    /// drop leftover rows silently) and a negative image token id; `validate`
+    /// reports a negative prompt token without trapping.
+    func testPlaceRefusesASpanThatDoesNotMatchItsGrid() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let rows: [[Float]] = (0..<4).map { _ in [0] }
+        let embeddings = [[Float]](repeating: [0], count: 8)
+        // The grid's span is 6 positions; a 5-position range would drop a row.
+        let short = NemoChonkVisionSpan(grid: grid, range: 0..<5, rows: rows)
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.place(
+            embeddings: embeddings, spans: [short], imageTokenID: imageToken
+        )) { error in
+            guard case NemoChonkVisionError.spanLengthMismatch = error else {
+                return XCTFail("expected spanLengthMismatch, got \(error)")
+            }
+        }
+        let valid = NemoChonkVisionSpan(grid: grid, range: 0..<6, rows: rows)
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.place(
+            embeddings: embeddings, spans: [valid], imageTokenID: -1
+        )) { error in
+            XCTAssertEqual(error as? NemoChonkVisionError, .invalidImageTokenID(-1))
+        }
+        XCTAssertNoThrow(try NemoChonkVisionPrompt.place(
+            embeddings: embeddings, spans: [valid], imageTokenID: imageToken
+        ))
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.validate(
+            promptTokenIds: [-1, 10, 10, 12, 10, 10, 13],
+            spans: [valid], grids: [grid],
+            imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+        )) { error in
+            guard case NemoChonkVisionError.spanTokenMismatch = error else {
+                return XCTFail("expected spanTokenMismatch, got \(error)")
+            }
+        }
     }
 
     /// A recorded span whose tokens disagree with its grid is refused.
@@ -389,6 +428,181 @@ final class NemoChonkVisionTests: XCTestCase {
         }
     }
 
+    /// The tower end to end against a scalar transcription of the reference
+    /// (one `matvec` per projection, scalar attention, BF16 rounding at every
+    /// boundary the reference rounds). The batched/batched-attention primitives
+    /// are tested separately; this case is the one that can see a rounding step
+    /// dropped from the assembly itself (the review at `357b00d` found `v` no
+    /// longer rounded to BF16 after the BLAS rewrite, and nothing compared the
+    /// composed tower numerically).
+    func testTheTinyTowerMatchesTheScalarReference() throws {
+        let (tower, source) = try tinyTower()
+        let grid = NemoChonkVisionGrid(tokenRows: 2, tokenColumns: 2)
+        let patchColumns = 3 * 14 * 14
+        let patches = (0..<(grid.patchRows * grid.patchColumns)).map { patch in
+            (0..<patchColumns).map { column in
+                Float(sin(Double(patch * 131 + column) * 0.11)) * 0.1
+            }
+        }
+        let batched = try tower.encode(patches: patches, grid: grid)
+        let scalar = try scalarTinyTower(source: source, tower: tower, patches: patches, grid: grid)
+        XCTAssertEqual(batched.count, scalar.count)
+        var worst: Float = 0
+        for n in 0..<scalar.count {
+            XCTAssertEqual(batched[n].count, scalar[n].count)
+            for i in 0..<scalar[n].count {
+                let difference = abs(batched[n][i] - scalar[n][i])
+                if difference.isNaN {
+                    XCTFail("tower output \(n)[\(i)] is NaN (batched \(batched[n][i]), scalar \(scalar[n][i]))")
+                    return
+                }
+                worst = max(worst, difference)
+            }
+        }
+        XCTAssertLessThanOrEqual(worst, 1e-3, "worst |batched - scalar| = \(worst)")
+    }
+
+    /// A scalar transcription of `NemoChonkVisionTower.encode` over the tiny
+    /// tower's weight source: `matvec` per projection, scalar attention, and
+    /// an explicit `roundToBF16` at every rounding point the reference has.
+    private func scalarTinyTower(
+        source: TinyVisionWeightSource,
+        tower: NemoChonkVisionTower,
+        patches: [[Float]],
+        grid: NemoChonkVisionGrid
+    ) throws -> [[Float]] {
+        let config = tower.config
+        let hidden = config.hiddenSize
+        let heads = config.numAttentionHeads
+        let headDim = hidden / heads
+        let intermediate = config.intermediateSize
+        let patchCount = grid.patchRows * grid.patchColumns
+        let patchColumns = config.numChannels * config.patchSize * config.patchSize
+        func vector(_ name: String) -> [Float] { source.values[name] ?? [] }
+        func matrix(_ name: String) -> [Float] { source.values[name] ?? [] }
+        func bf16(_ value: Float) -> Float { NemoChonkElement.roundToBF16(value) }
+        func linear(_ inputs: [[Float]], _ weight: [Float], rows: Int, columns: Int) -> [[Float]] {
+            inputs.map { NemoChonkMath.matvec(weight, $0, rows: rows, columns: columns) }
+        }
+        let eps = tower.textNormEps
+
+        let patchWeight = matrix("vision_encoder.patch_conv.weight")
+        var x = linear(patches, patchWeight, rows: hidden, columns: patchColumns)
+            .map { row in row.map(bf16) }
+        let lnPre = vector("vision_encoder.ln_pre.weight")
+        for n in 0..<patchCount {
+            x[n] = NemoChonkVisionTower.rmsNormVariantB(x[n], weight: lnPre, eps: eps)
+        }
+        let freqs = NemoChonkVisionTower.ropeFrequencies()
+        var ropeTable: [(cos: [Float], sin: [Float])] = []
+        for r in 0..<grid.patchRows {
+            for q in 0..<grid.patchColumns {
+                ropeTable.append(NemoChonkVisionTower.rope(row: r, column: q, freqs: freqs))
+            }
+        }
+        for layer in 0..<config.numHiddenLayers {
+            let prefix = "vision_encoder.transformer.layers.\(layer)"
+            let attentionNorm = vector("\(prefix).attention_norm.weight")
+            let ffnNorm = vector("\(prefix).ffn_norm.weight")
+            let wq = matrix("\(prefix).attention.wq.weight")
+            let wk = matrix("\(prefix).attention.wk.weight")
+            let wv = matrix("\(prefix).attention.wv.weight")
+            let wo = matrix("\(prefix).attention.wo.weight")
+            let w1 = matrix("\(prefix).feed_forward.w1.weight")
+            let w3 = matrix("\(prefix).feed_forward.w3.weight")
+            let w2 = matrix("\(prefix).feed_forward.w2.weight")
+
+            let a = x.map { NemoChonkVisionTower.rmsNormVariantB($0, weight: attentionNorm, eps: eps) }
+            var q = linear(a, wq, rows: hidden, columns: hidden)
+            var k = linear(a, wk, rows: hidden, columns: hidden)
+            var v = linear(a, wv, rows: hidden, columns: hidden)
+            for n in 0..<patchCount {
+                for i in 0..<hidden {
+                    q[n][i] = bf16(q[n][i])
+                    k[n][i] = bf16(k[n][i])
+                    v[n][i] = bf16(v[n][i])
+                }
+                for h in 0..<heads {
+                    let base = h * headDim
+                    var qh = Array(q[n][base..<(base + headDim)])
+                    var kh = Array(k[n][base..<(base + headDim)])
+                    NemoChonkVisionTower.applyRope(
+                        &qh, cosines: ropeTable[n].cos, sines: ropeTable[n].sin
+                    )
+                    NemoChonkVisionTower.applyRope(
+                        &kh, cosines: ropeTable[n].cos, sines: ropeTable[n].sin
+                    )
+                    for i in 0..<headDim {
+                        q[n][base + i] = qh[i]
+                        k[n][base + i] = kh[i]
+                    }
+                }
+            }
+            let scale = 1 / sqrtf(Float(headDim))
+            let attention = NemoChonkVisionTower.attentionScalar(
+                q: q, k: k, v: v, heads: heads, headDim: headDim, scale: scale
+            )
+            let outRows = linear(attention, wo, rows: hidden, columns: hidden)
+            for n in 0..<patchCount {
+                for i in 0..<hidden {
+                    x[n][i] = bf16(x[n][i] + bf16(outRows[n][i]))
+                }
+            }
+            let f = x.map { NemoChonkVisionTower.rmsNormVariantB($0, weight: ffnNorm, eps: eps) }
+            let gateRows = linear(f, w1, rows: intermediate, columns: hidden)
+            let upRows = linear(f, w3, rows: intermediate, columns: hidden)
+            var mixed = [[Float]](
+                repeating: [Float](repeating: 0, count: intermediate), count: patchCount
+            )
+            for n in 0..<patchCount {
+                for i in 0..<intermediate {
+                    let g = bf16(gateRows[n][i])
+                    let u = bf16(upRows[n][i])
+                    let s = bf16(g / (1 + expf(-g)))
+                    mixed[n][i] = bf16(s * u)
+                }
+            }
+            let outRow = linear(mixed, w2, rows: hidden, columns: intermediate)
+            for n in 0..<patchCount {
+                for i in 0..<hidden {
+                    x[n][i] = bf16(x[n][i] + bf16(outRow[n][i]))
+                }
+            }
+        }
+        let preNorm = vector("pre_mm_projector_norm.weight")
+        for n in 0..<patchCount {
+            x[n] = NemoChonkVisionTower.rmsNormVariantB(x[n], weight: preNorm, eps: eps)
+        }
+        let mergeWeight = matrix("patch_merger.merging_layer.weight")
+        let merged = grid.tokenRows * grid.tokenColumns
+        var mergeInputs = [[Float]](
+            repeating: [Float](repeating: 0, count: hidden * 4), count: merged
+        )
+        for I in 0..<grid.tokenRows {
+            for J in 0..<grid.tokenColumns {
+                let index = I * grid.tokenColumns + J
+                for di in 0..<2 {
+                    for dj in 0..<2 {
+                        let patch = (2 * I + di) * grid.patchColumns + (2 * J + dj)
+                        for d in 0..<hidden {
+                            mergeInputs[index][d * 4 + di * 2 + dj] = x[patch][d]
+                        }
+                    }
+                }
+            }
+        }
+        let y = linear(mergeInputs, mergeWeight, rows: hidden, columns: hidden * 4)
+            .map { row in row.map(bf16) }
+        let wIn = matrix("vision_language_adapter.w_in.weight")
+        let wOut = matrix("vision_language_adapter.w_out.weight")
+        let adapterWidth = (source.shapes["vision_language_adapter.w_in.weight"] ?? [hidden])[0]
+        let textWidth = (source.shapes["vision_language_adapter.w_out.weight"] ?? [hidden])[0]
+        let t = linear(y, wIn, rows: adapterWidth, columns: hidden)
+        let g = t.map { row in row.map { bf16(NemoChonkVisionTower.geluTanh($0)) } }
+        let e = linear(g, wOut, rows: textWidth, columns: adapterWidth)
+        return e.map { row in row.map(bf16) }
+    }
+
     /// The catalog validates the vision tower's shapes, dtypes and byte
     /// lengths. `NemoChonkPreflight.visionTowerIsPresent` only checks names, so
     /// a mis-shaped or wrong-dtype vision tensor used to pass `validate` and
@@ -561,6 +775,9 @@ final class NemoChonkVisionTests: XCTestCase {
             var weightMap: [String: String] = [:]
             if withVision {
                 for entry in required { weightMap[entry.name] = "model.safetensors" }
+                // The probe requires the named shard file to exist, not only
+                // the index entry.
+                try Data().write(to: directory.appendingPathComponent("model.safetensors"))
             }
             try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
                 .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
@@ -654,7 +871,7 @@ final class NemoChonkVisionTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }

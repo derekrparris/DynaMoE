@@ -155,6 +155,10 @@ nonisolated public enum NemoChonkReply {
         var reasoning = ""
         var content = ""
         var cursor = head
+        /// Whether a `[THINK]` was emitted as literal text after the answer
+        /// began, so its matching `[/THINK]` is prose too rather than the
+        /// stray closer of a reasoning channel that was opened outside the turn.
+        var literalThinkOpened = false
         walk: while cursor < text.endIndex {
             let rest = text[cursor...]
             // A TRAILING end-of-text marker closes the turn: nothing after it
@@ -195,11 +199,21 @@ nonisolated public enum NemoChonkReply {
             // `ServerController.safeStreamDelta` for the rest of the turn. The
             // shape itself is fixed at the source, in the continuation prompt.
             if rest.hasPrefix(markers.endThink) {
+                if literalThinkOpened {
+                    // The opener was literal prose emitted above, so this
+                    // closer is its pair and stays text too.
+                    content += markers.endThink
+                    literalThinkOpened = false
+                }
                 cursor = text.index(cursor, offsetBy: markers.endThink.count)
                 continue
             }
-            // A thinking block.
-            if rest.hasPrefix(markers.beginThink) {
+            // A thinking block. It can only OPEN while nothing visible has been
+            // written: the v15 format puts the reasoning block first, so a
+            // `[THINK]` after the answer has begun is the model writing about
+            // the token, not reopening its reasoning -- treating it as an
+            // opener hid the rest of the answer as reasoning.
+            if rest.hasPrefix(markers.beginThink), content.isEmpty {
                 let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
                 if let close = text.range(of: markers.endThink, range: bodyStart..<text.endIndex) {
                     reasoning += text[bodyStart..<close.lowerBound]
@@ -244,6 +258,15 @@ nonisolated public enum NemoChonkReply {
             // marker ("[TOOL_", "</s") is held back: settling it now would put
             // it on the wire as text and the next frame would take it back,
             // which is a snapshot that shrinks.
+            //
+            // A `[THINK]` after the answer began is plain text (see above), so
+            // it is consumed here rather than leaving `nextMarker` stuck on it.
+            if rest.hasPrefix(markers.beginThink) {
+                content += markers.beginThink
+                literalThinkOpened = true
+                cursor = text.index(cursor, offsetBy: markers.beginThink.count)
+                continue
+            }
             let next = nextMarker(in: text, from: cursor, markers: markers)
             var chunk = String(text[cursor..<next])
             if next == text.endIndex, !isFinal {
@@ -417,7 +440,10 @@ nonisolated public enum NemoChonkReply {
     /// later turn; `[TOOL_CALLS]`/`[THINK]` become live structure. This walk
     /// keeps the turn's own `[THINK]...[/THINK]`, `[TOOL_CALLS]name[ARGS]json`
     /// and trailing `</s>` markers and neutralizes every marker inside the text
-    /// they frame (including a stray `[/THINK]` or a mid-text `</s>`).
+    /// they frame (including a stray `[/THINK]` or a mid-text `</s>`). Inside a
+    /// call's argument JSON only the IMAGE markers are neutralized: the model's
+    /// own marker bytes there are data (the same rule `NemoChonkPrompt.render`
+    /// applies), and the call's whitespace is kept exactly as written.
     ///
     /// A generation with no literal marker is returned byte-for-byte unchanged,
     /// so a pinned prefix is untouched unless it really carries a marker.
@@ -435,6 +461,14 @@ nonisolated public enum NemoChonkReply {
             }
             let rest = raw[cursor...]
             if rest.hasPrefix(markers.beginThink) {
+                // Only the turn's OPENING `[THINK]` is structure. One after
+                // visible output is the model writing about the marker, so
+                // escape the whole marker rather than leave a live special.
+                if out.contains(where: { !$0.isWhitespace }) {
+                    out += escaper.escaped(markers.beginThink, includingImagePlaceholder: true)
+                    cursor = raw.index(cursor, offsetBy: markers.beginThink.count)
+                    continue
+                }
                 out += markers.beginThink
                 let bodyStart = raw.index(cursor, offsetBy: markers.beginThink.count)
                 if let close = raw.range(of: markers.endThink, range: bodyStart..<raw.endIndex) {
@@ -456,11 +490,19 @@ nonisolated public enum NemoChonkReply {
                 let bodyStart = raw.index(cursor, offsetBy: markers.toolCalls.count)
                 let callEnd = callBoundary(in: raw, from: bodyStart, markers: markers)
                 let body = raw[bodyStart..<callEnd]
-                if let call = parseCall(body, markers: markers) {
+                if parseCall(body, markers: markers) != nil,
+                   let argsRange = body.range(of: markers.args) {
+                    // Keep the model's own spacing around the name and its
+                    // argument JSON; neutralize markers in the name (matched
+                    // against the registry exactly) and image markers in the
+                    // JSON.
+                    let nameRegion = raw[bodyStart..<argsRange.lowerBound]
                     out += markers.toolCalls
-                    out += escaper.escaped(call.name, includingImagePlaceholder: true)
+                    out += escaper.escaped(
+                        String(nameRegion), includingImagePlaceholder: true
+                    )
                     out += markers.args
-                    out += escaper.escapedImageMarkers(call.argumentsJSON)
+                    out += escaper.escapedImageMarkers(String(body[argsRange.upperBound...]))
                 } else {
                     // An unparseable call is prose, not structure: escape the
                     // marker too so it cannot become a live special token.
@@ -471,18 +513,42 @@ nonisolated public enum NemoChonkReply {
                 cursor = callEnd
                 continue
             }
-            if rest.hasPrefix(markers.endOfText),
-               isTrailingEndOfText(in: raw, from: cursor, markers: markers) {
-                out += markers.endOfText
-                cursor = raw.index(cursor, offsetBy: markers.endOfText.count)
+            if rest.hasPrefix(markers.endThink) {
+                // A stray closer with no opener is text. Escape the WHOLE
+                // marker: escaping only its first character leaves the tail
+                // as a separate chunk that no longer matches the marker, so
+                // the literal survives.
+                out += escaper.escaped(markers.endThink, includingImagePlaceholder: true)
+                cursor = raw.index(cursor, offsetBy: markers.endThink.count)
+                continue
+            }
+            if rest.hasPrefix(markers.endOfText) {
+                let after = raw.index(cursor, offsetBy: markers.endOfText.count)
+                if raw[after...].allSatisfy({ $0.isWhitespace }) {
+                    out += markers.endOfText
+                } else {
+                    // A mid-text closer is the model writing about the token;
+                    // escape the whole marker so it stays text.
+                    out += escaper.escaped(markers.endOfText, includingImagePlaceholder: true)
+                }
+                cursor = after
                 continue
             }
             let next = nextMarker(in: raw, from: cursor, markers: markers)
-            if next > cursor {
+            // A canonical block is opaque: its argument JSON is data and only
+            // the image markers inside it are neutralized (the branch at the
+            // top of the loop). `nextMarker` deliberately skips a canonical
+            // block, so clamp the text chunk at its opener and let the next
+            // iteration handle it -- otherwise the same block was treated
+            // differently depending on whether anything preceded it.
+            let canonicalStart = raw.range(of: Self.canonicalOpen, range: cursor..<next)?
+                .lowerBound
+            let chunkEnd = canonicalStart ?? next
+            if chunkEnd > cursor {
                 out += escaper.escaped(
-                    String(raw[cursor..<next]), includingImagePlaceholder: true
+                    String(raw[cursor..<chunkEnd]), includingImagePlaceholder: true
                 )
-                cursor = next
+                cursor = chunkEnd
             } else {
                 let nextChar = raw.index(after: cursor)
                 out += escaper.escaped(
@@ -576,6 +642,7 @@ nonisolated public enum NemoChonkReply {
     /// has not begun may still be followed by the next block's marker, while an
     /// OPEN object's markers are data.
     static func jsonObjectScan(in text: String, from start: String.Index) -> JSONObjectScan {
+        let utf8 = text.utf8
         var index = start
         while index < text.endIndex, text[index].isWhitespace {
             index = text.index(after: index)
@@ -585,21 +652,26 @@ nonisolated public enum NemoChonkReply {
         var inString = false
         var escaped = false
         var cursor = index
+        // Scanned as UTF-8 bytes rather than Characters: a Character is a
+        // grapheme cluster, so a string value that begins with a combining
+        // mark (`{"a": "\u{0301}x"}`) merges its opening quote with the mark
+        // and the quote test never fires. ASCII bytes cannot appear inside a
+        // multi-byte sequence, so byte-wise is exact.
         while cursor < text.endIndex {
-            let ch = text[cursor]
+            let byte = utf8[cursor]
             if inString {
                 if escaped { escaped = false }
-                else if ch == "\\" { escaped = true }
-                else if ch == "\"" { inString = false }
+                else if byte == 0x5C { escaped = true }
+                else if byte == 0x22 { inString = false }
             } else {
-                if ch == "\"" { inString = true }
-                else if ch == "{" { depth += 1 }
-                else if ch == "}" {
+                if byte == 0x22 { inString = true }
+                else if byte == 0x7B { depth += 1 }
+                else if byte == 0x7D {
                     depth -= 1
-                    if depth == 0 { return .ended(text.index(after: cursor)) }
+                    if depth == 0 { return .ended(utf8.index(after: cursor)) }
                 }
             }
-            cursor = text.index(after: cursor)
+            cursor = utf8.index(after: cursor)
         }
         return .unterminated
     }

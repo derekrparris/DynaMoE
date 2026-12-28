@@ -63,15 +63,13 @@ enum TestServerPort {
     /// The Anthropic route's post-tool-result continuation.
     static let nemochonkToolMessagesContinuation = 8827
 
-    // MARK: - NemoChonk vision (8828 - 8829)
+    // MARK: - NemoChonk vision (8828)
 
-    /// The image path's two wire-level gates: the Anthropic pre-flight's count
-    /// against the turn it precedes, and the continuation that re-places a
-    /// digest's rows.
+    /// The image path's wire-level gate: the Anthropic pre-flight's count
+    /// against the turn it precedes.
     static let nemochonkVisionCount = 8828
-    static let nemochonkVisionChat = 8829
 
-    // MARK: - NemoChonk release hardening (8830 - 8834)
+    // MARK: - NemoChonk release hardening (8830 - 8835)
 
     /// A resumed conversation over the wire: turn two must report the rows it
     /// skipped as `usage.prompt_tokens_details.cached_tokens`.
@@ -86,6 +84,11 @@ enum TestServerPort {
     static let nemochonkStopSequence = 8834
     /// The queued-request 408 gate.
     static let nemochonkQueueTimeout = 8835
+
+    /// The block of ports the suites own. `TestServerPortTests` checks every
+    /// entry is inside it, and that no test file spells a loopback URL on one
+    /// of them directly.
+    static let allocatedRange: Range<Int> = 8788..<8840
 
     /// Every port above. `TestServerPortTests` walks this, so an entry that is
     /// added without being listed here (and an entry that duplicates another) is
@@ -116,7 +119,6 @@ enum TestServerPort {
         nemochonkToolChatContinuation,
         nemochonkToolMessagesContinuation,
         nemochonkVisionCount,
-        nemochonkVisionChat,
         nemochonkResumedSession,
         nemochonkDogfood,
         nemochonkVisionChatOpenAI,
@@ -227,7 +229,18 @@ func testServerWaitUntilListening(port: Int, timeout: TimeInterval = 20) async t
             // configured: a mismatch is the other process.
             let reported = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["model"] as? String
             let ours = await MainActor.run { CompletionEngine.shared.loadedModelInfo?.servedID }
-            if let ours, let reported, reported != ours {
+            guard let ours else {
+                throw LocalServerNeverAnswered(
+                    port: port,
+                    reason: "a server answered /health but this process has no loaded model to identify it"
+                )
+            }
+            guard let reported else {
+                throw LocalServerNeverAnswered(
+                    port: port, reason: "/health answered 200 with no model field"
+                )
+            }
+            if reported != ours {
                 throw LocalServerPortHeldByAnotherProcess(port: port, reportedModel: reported)
             }
             return

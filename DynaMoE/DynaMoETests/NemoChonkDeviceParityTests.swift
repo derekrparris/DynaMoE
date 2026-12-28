@@ -18,10 +18,12 @@
 //    * the logits' argmax and top-5 set are exact, and the max abs difference
 //      is within the host's own 0.5 bar.
 //
-//  Opt-in: it loads the 63 GB checkpoint and runs a 16-token prefill twice
-//  (host ~27 s, device a few seconds). Gated on
-//  /tmp/dynamoe_nemochonk_tool_turn existing, like the other real-checkpoint
-//  gates.
+//  The real-checkpoint parity cases are opt-in: they load the 63 GB checkpoint
+//  and run a 16-token prefill twice (host ~27 s, device a few seconds), gated
+//  on /tmp/dynamoe_nemochonk_tool_turn existing, like the other
+//  real-checkpoint gates. The pure logic and isolated device-kernel cases
+//  (router staging, group reduce, span validation, ...) run by default with no
+//  checkpoint.
 //
 
 import XCTest
@@ -47,7 +49,7 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -106,6 +108,7 @@ final class NemoChonkDeviceParityTests: XCTestCase {
     }
 
     private func absDiff(_ actual: [Float], _ expected: [Float]) -> (max: Float, mean: Float) {
+        XCTAssertEqual(actual.count, expected.count, "the two vectors must be the same length")
         let n = min(actual.count, expected.count)
         var worst: Float = 0
         var total: Float = 0
@@ -243,8 +246,14 @@ final class NemoChonkDeviceParityTests: XCTestCase {
 
         // 7. The logits: argmax and the top-5 set exact, then the calibrated bar.
         XCTAssertEqual(deviceLogits.count, hostLogits.count)
-        let deviceArgmax = deviceLogits.enumerated().max(by: { $0.element < $1.element })!.offset
-        let hostArgmax = hostLogits.enumerated().max(by: { $0.element < $1.element })!.offset
+        let deviceArgmax = try XCTUnwrap(
+            deviceLogits.indices.max(by: { deviceLogits[$0] < deviceLogits[$1] }),
+            "empty device logits"
+        )
+        let hostArgmax = try XCTUnwrap(
+            hostLogits.indices.max(by: { hostLogits[$0] < hostLogits[$1] }),
+            "empty host logits"
+        )
         XCTAssertEqual(deviceArgmax, hostArgmax, "argmax")
         let deviceTop5 = Set(deviceLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
         let hostTop5 = Set(hostLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
@@ -353,9 +362,14 @@ final class NemoChonkDeviceParityTests: XCTestCase {
 
         // 5. The logits and the final hidden row.
         XCTAssertEqual(blockLogits.count, referenceLogits.count)
-        let blockArgmax = blockLogits.enumerated().max(by: { $0.element < $1.element })!.offset
-        let referenceArgmax = referenceLogits.enumerated()
-            .max(by: { $0.element < $1.element })!.offset
+        let blockArgmax = try XCTUnwrap(
+            blockLogits.indices.max(by: { blockLogits[$0] < blockLogits[$1] }),
+            "empty block logits"
+        )
+        let referenceArgmax = try XCTUnwrap(
+            referenceLogits.indices.max(by: { referenceLogits[$0] < referenceLogits[$1] }),
+            "empty reference logits"
+        )
         XCTAssertEqual(blockArgmax, referenceArgmax, "argmax")
         let blockTop5 = Set(
             blockLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
@@ -985,6 +999,35 @@ final class NemoChonkDeviceParityTests: XCTestCase {
                     results[slot * width + d], expected,
                     "slot \(slot) d \(d)"
                 )
+            }
+        }
+    }
+
+    /// The device MXFP8 conversion refuses the scales the host reference
+    /// refuses (zero, negative, NaN, infinite), instead of the shader's silent
+    /// 0 for `s <= 0`.
+    func testTheDeviceRefusesTheNonPositiveScalesTheHostDoes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        func scales(_ values: [Float]) -> MTLBuffer? {
+            values.withUnsafeBytes { bytes in
+                device.makeBuffer(
+                    bytes: bytes.baseAddress!, length: bytes.count,
+                    options: .storageModeShared
+                )
+            }
+        }
+        let good = try XCTUnwrap(scales([1, 2, 0.5, 4]))
+        XCTAssertNoThrow(try NemoChonkDeviceWeights.validateMXFP8Scales(
+            scaleName: "s", buffer: good, offset: 0, shape: [2, 2]
+        ))
+        for bad in [Float(0), -1, .nan, .infinity] {
+            let buffer = try XCTUnwrap(scales([1, 2, bad, 4]))
+            XCTAssertThrowsError(try NemoChonkDeviceWeights.validateMXFP8Scales(
+                scaleName: "s", buffer: buffer, offset: 0, shape: [2, 2]
+            )) { error in
+                XCTAssertTrue("\(error)".contains("s has scale"), "\(error)")
             }
         }
     }

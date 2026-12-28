@@ -1676,6 +1676,18 @@ final class ServerController: ObservableObject {
         return info
     }
 
+    /// Whether the family declares its tools inside its own template.
+    ///
+    /// Inkling 2's template renders its own declaration message and Mistral 5
+    /// Nano's v15 template renders `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`;
+    /// the generic tagged-form paragraph would teach both a call shape they
+    /// were not post-trained to emit, so it is withheld from their system
+    /// prompt. Every other family keeps it. ONE rule, so a test can drive the
+    /// decision the planner makes rather than only the renderer's output.
+    nonisolated static func declaresToolsInTemplate(_ config: ModelConfig?) -> Bool {
+        config?.isInkling2Model == true || config?.isNemoChonkModel == true
+    }
+
     /// Does this server answer to `modelID`?
     ///
     /// The served id is what `/v1/models` advertises and therefore the only name a
@@ -1696,7 +1708,21 @@ final class ServerController: ObservableObject {
     /// the generic localized description.
     nonisolated static func mappingPlanningError(_ error: Error) -> Error {
         if let promptError = error as? NemoChonkPromptError {
-            return ServerAPIError.badRequest("Invalid tool declaration: \(promptError)")
+            // The client-facing message may echo the schema text back to the
+            // client so it can debug its own wire usage, but the request log
+            // must not persist it when body capture is off.
+            let logSafe: String
+            switch promptError {
+            case .emptyToolName:
+                logSafe = "Invalid tool declaration: a NemoChonk tool call must name a tool"
+            case .invalidArgumentsJSON:
+                logSafe = "Invalid tool declaration: NemoChonk tool arguments are not valid JSON"
+            case .markerInToolName:
+                logSafe = "Invalid tool declaration: a NemoChonk tool name spells a prompt marker"
+            }
+            return ServerAPIError.badRequest(
+                "Invalid tool declaration: \(promptError)", logSafeMessage: logSafe
+            )
         }
         if let visionError = error as? NemoChonkVisionError {
             return ServerAPIError.badRequest(
@@ -2084,8 +2110,7 @@ final class ServerController: ObservableObject {
         // the generic tagged-form paragraph is withheld there: it teaches a call
         // shape this model was not post-trained to emit. Every other family
         // keeps it in the system prompt, where it has always lived.
-        let declaresToolsInTemplate = engine.promptModelConfig?.isInkling2Model == true
-            || engine.promptModelConfig?.isNemoChonkModel == true
+        let declaresToolsInTemplate = Self.declaresToolsInTemplate(engine.promptModelConfig)
         if inputs.hasTools, !declaresToolsInTemplate, let declaration = inputs.toolDeclaration {
             cleanSystem = cleanSystem.isEmpty ? declaration : cleanSystem + "\n\n" + declaration
         }
@@ -2258,9 +2283,12 @@ final class ServerController: ObservableObject {
                         imageTokenID: visionSpec.imageTokenID
                     )
                 } catch {
-                    throw ServerAPIError.badRequest(
-                        "The attached image could not be placed in the prompt: \(error.localizedDescription)"
-                    )
+                    // `NemoChonkVisionError` and `NemoChonkVisionBindingError`
+                    // are `CustomStringConvertible`, not `LocalizedError`, so
+                    // `localizedDescription` gave clients the generic NSError
+                    // text. `mappingPlanningError` renders the error's own
+                    // description.
+                    throw mappingPlanningError(error)
                 }
             } else if engine.promptModelConfig?.isInkling2Model == true {
                 // One placeholder per picture expands to one marker per 40-pixel

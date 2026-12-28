@@ -195,7 +195,9 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
             }
             var index = lanes * 8
             while index < count {
-                base[index] = NemoChonkElement.bf16ToFloat(source[index])
+                base[index] = NemoChonkElement.bf16ToFloat(
+                    pointer.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
+                )
                 index += 1
             }
         }
@@ -424,14 +426,37 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         }
         let rows = ref.shape[0]
         let columns = ref.shape[1]
+        // `cblas_sgemv` takes Int32 dimensions and the per-chunk decode count
+        // is a product of them: refuse out-of-range shapes by name instead of
+        // trapping at the conversion.
+        guard rows >= 0, columns >= 0,
+              rows <= Int(Int32.max), columns <= Int(Int32.max) else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "the unembedding is \(ref.shape), past cblas_sgemv's Int32 dimensions"
+            )
+        }
         let pointer = try bytes(of: ref)
         var logits = [Float](repeating: 0, count: rows)
         var rowStart = 0
         while rowStart < rows {
             let chunk = min(Self.headChunkRows, rows - rowStart)
-            let count = chunk * columns
+            let (count, countOverflow) = chunk.multipliedReportingOverflow(by: columns)
+            guard !countOverflow else {
+                throw NemoChonkForwardError.shapeMismatch(
+                    "the unembedding's \(chunk) x \(columns) chunk does not fit"
+                )
+            }
+            let (rowOffset, rowOffsetOverflow) = rowStart.multipliedReportingOverflow(by: columns)
+            let (byteOffset, byteOffsetOverflow) = rowOffset.multipliedReportingOverflow(
+                by: ref.elementWidth
+            )
+            guard !rowOffsetOverflow, !byteOffsetOverflow else {
+                throw NemoChonkForwardError.shapeMismatch(
+                    "the unembedding's row \(rowStart) offset does not fit"
+                )
+            }
             let decoded = Self.decode(
-                pointer.advanced(by: rowStart * columns * ref.elementWidth),
+                pointer.advanced(by: byteOffset),
                 dtype: ref.dtype, count: count
             )
             // The dot runs through BLAS for the same reason `matvec` does: the

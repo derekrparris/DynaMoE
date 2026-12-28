@@ -126,6 +126,26 @@ nonisolated public struct NemoChonkExpertSlotGeometry: Sendable, Equatable {
     public var w2ScaleOffset: Int { w2WeightOffset + w2WeightBytes }
     public var slotBytes: Int { w2ScaleOffset + w2ScaleBytes }
 
+    /// Whether every region is non-negative and every offset and total fits
+    /// in an `Int`.
+    ///
+    /// The offsets are sums of the four region widths, and `make` checks them
+    /// so a geometry it returns cannot trap in `w2ScaleOffset` or
+    /// `slotBytes`. `NemoChonkExpertArena.init` checks this too, because the
+    /// memberwise initializer is public and a hand-built geometry could
+    /// otherwise overflow `capacity * slotBytes` before Metal sees anything.
+    public var offsetsFit: Bool {
+        let parts = [w1WeightBytes, w1ScaleBytes, w2WeightBytes, w2ScaleBytes]
+        guard parts.allSatisfy({ $0 >= 0 }) else { return false }
+        var sum = 0
+        for part in parts {
+            let (next, overflow) = sum.addingReportingOverflow(part)
+            if overflow { return false }
+            sum = next
+        }
+        return true
+    }
+
     public init(
         w1WeightBytes: Int, w1ScaleBytes: Int, w2WeightBytes: Int, w2ScaleBytes: Int
     ) {
@@ -138,9 +158,14 @@ nonisolated public struct NemoChonkExpertSlotGeometry: Sendable, Equatable {
     /// The geometry the config implies: packed MXFP4 is two nibbles per byte,
     /// the scale bank is one e8m0 byte per 32 logical columns.
     public static func make(config: NemoChonkConfig) -> NemoChonkExpertSlotGeometry? {
-        let moe = config.moe
-        let hidden = moe.expertHiddenDim
-        let latent = moe.expertLatentDim
+        make(hidden: config.moe.expertHiddenDim, latent: config.moe.expertLatentDim)
+    }
+
+    /// The geometry for one expert's hidden and latent widths.
+    ///
+    /// Separate from the config overload so the overflow refusal can be tested
+    /// without building a whole config.
+    public static func make(hidden: Int, latent: Int) -> NemoChonkExpertSlotGeometry? {
         guard hidden > 0, latent > 0, latent % 32 == 0, hidden % 32 == 0 else { return nil }
         // Checked: the geometry is derived from a downloaded `params.json`, and
         // an unchecked product traps the process instead of refusing.
@@ -152,10 +177,14 @@ nonisolated public struct NemoChonkExpertSlotGeometry: Sendable, Equatable {
               let w1Scale = product(hidden, latent / 32),
               let w2Weight = product(latent, hidden / 2),
               let w2Scale = product(latent, hidden / 32) else { return nil }
-        return NemoChonkExpertSlotGeometry(
+        let geometry = NemoChonkExpertSlotGeometry(
             w1WeightBytes: w1Weight, w1ScaleBytes: w1Scale,
             w2WeightBytes: w2Weight, w2ScaleBytes: w2Scale
         )
+        // The four regions individually fitting does not mean their sum does;
+        // the offsets are checked additions.
+        guard geometry.offsetsFit else { return nil }
+        return geometry
     }
 }
 
@@ -240,7 +269,9 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         /// mapping whose `length` or `fileOffset` runs past its own
         /// `MTLBuffer` must never be `memcpy`'d from.
         public var isUsable: Bool {
-            fileOffset >= 0 && length >= 0 && length <= buffer.length
+            guard fileOffset >= 0, length >= 0 else { return false }
+            let (end, overflow) = fileOffset.addingReportingOverflow(length)
+            return !overflow && end <= buffer.length
         }
 
         public init(buffer: MTLBuffer, fileOffset: Int, length: Int) {
@@ -467,26 +498,52 @@ nonisolated public struct NemoChonkExpertOffsets: Sendable, Equatable {
         guard w1WeightShard == w1ScaleShard,
               w1WeightShard == w2WeightShard,
               w1WeightShard == w2ScaleShard else { return nil }
-        guard w1WeightOffset + geometry.w1WeightBytes == w1ScaleOffset,
-              w1ScaleOffset + geometry.w1ScaleBytes == w2WeightOffset,
-              w2WeightOffset + geometry.w2WeightBytes == w2ScaleOffset else { return nil }
+        let (w1End, o1) = w1WeightOffset.addingReportingOverflow(geometry.w1WeightBytes)
+        let (w1ScaleEnd, o2) = w1ScaleOffset.addingReportingOverflow(geometry.w1ScaleBytes)
+        let (w2End, o3) = w2WeightOffset.addingReportingOverflow(geometry.w2WeightBytes)
+        guard !o1, !o2, !o3,
+              w1End == w1ScaleOffset,
+              w1ScaleEnd == w2WeightOffset,
+              w2End == w2ScaleOffset else { return nil }
         return (w1WeightShard, w1WeightOffset, geometry.slotBytes)
     }
 
     /// Resolves one expert's four tensors from the catalog.
+    ///
+    /// `shardFileOrigins` is where each mapped shard's buffer starts inside
+    /// the file it came from (`InferenceEngine.shardFileOrigins`): after
+    /// segmentation a tensor's catalog offset is segment-relative, and a
+    /// `pread` addresses the FILE. A segmented shard's offsets therefore need
+    /// the origin added back; an unsplit shard's origin is 0 and can be absent
+    /// from the map.
     public static func resolve(
-        layer: Int, expert: Int, catalog: NemoChonkWeightCatalog
+        layer: Int, expert: Int, catalog: NemoChonkWeightCatalog,
+        shardFileOrigins: [UInt32: UInt64] = [:]
     ) -> NemoChonkExpertOffsets? {
         let base = "layers.\(layer).experts.\(expert)"
         guard let w1 = catalog.tensor("\(base).w1.weight"),
               let w1s = catalog.tensor("\(base).w1.weight_scale"),
               let w2 = catalog.tensor("\(base).w2.weight"),
               let w2s = catalog.tensor("\(base).w2.weight_scale") else { return nil }
+        func fileOffset(_ ref: NemoChonkTensorRef) -> Int? {
+            let origin = shardFileOrigins[ref.shardIndex] ?? 0
+            let (offset, overflow) = ref.byteOffset.addingReportingOverflow(origin)
+            guard !overflow else { return nil }
+            return Int(exactly: offset)
+        }
+        guard let w1Shard = Int(exactly: w1.shardIndex),
+              let w1sShard = Int(exactly: w1s.shardIndex),
+              let w2Shard = Int(exactly: w2.shardIndex),
+              let w2sShard = Int(exactly: w2s.shardIndex),
+              let w1Offset = fileOffset(w1),
+              let w1sOffset = fileOffset(w1s),
+              let w2Offset = fileOffset(w2),
+              let w2sOffset = fileOffset(w2s) else { return nil }
         return NemoChonkExpertOffsets(
-            w1WeightShard: Int(w1.shardIndex), w1WeightOffset: Int(w1.byteOffset),
-            w1ScaleShard: Int(w1s.shardIndex), w1ScaleOffset: Int(w1s.byteOffset),
-            w2WeightShard: Int(w2.shardIndex), w2WeightOffset: Int(w2.byteOffset),
-            w2ScaleShard: Int(w2s.shardIndex), w2ScaleOffset: Int(w2s.byteOffset)
+            w1WeightShard: w1Shard, w1WeightOffset: w1Offset,
+            w1ScaleShard: w1sShard, w1ScaleOffset: w1sOffset,
+            w2WeightShard: w2Shard, w2WeightOffset: w2Offset,
+            w2ScaleShard: w2sShard, w2ScaleOffset: w2sOffset
         )
     }
 }
@@ -686,9 +743,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         device: MTLDevice
     ) throws {
         let capacity = max(1, capacity)
+        let (bytes, overflow) = capacity.multipliedReportingOverflow(by: geometry.slotBytes)
+        guard geometry.offsetsFit, !overflow, bytes > 0 else {
+            throw NemoChonkArenaError.noSlotBuffer
+        }
         self.capacity = capacity
         self.geometry = geometry
-        let bytes = capacity * geometry.slotBytes
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
             throw NemoChonkArenaError.noSlotBuffer
         }
@@ -1014,7 +1074,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         let slots: [Int]
         /// The arena that created this fill: a fill handed to another arena
         /// must not unpin that arena's slots.
-        let arenaIdentity: ObjectIdentifier
+        ///
+        /// Held STRONGLY on purpose. `ranges` carries raw destination pointers
+        /// into this arena's `slotBuffer`, so a fill that outlived its arena
+        /// would write freed memory -- and `ObjectIdentifier` (an address) is
+        /// reused as soon as the object is freed, so the ownership check
+        /// could pass against an unrelated new arena at the same address.
+        /// Retaining the arena keeps the buffer mapped and makes the identity
+        /// comparison exact.
+        let arena: NemoChonkExpertArena
         /// One-shot latch: a second `finishPrefill` must not unpin twice.
         let latch: NemoChonkFillLatch
         /// (layer, expert) -> slot for the pairs THIS fill reserved.
@@ -1055,7 +1123,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func reservedSlot(
         _ fill: PendingFill, layer: Int, expert: Int
     ) -> Int? {
-        guard fill.arenaIdentity == ObjectIdentifier(self),
+        guard fill.arena === self,
               Self.pairKeyIsRepresentable(layer: layer, expert: expert) else { return nil }
         lock.lock()
         defer { lock.unlock() }
@@ -1116,7 +1184,13 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 truncated = true
                 break
             }
-            guard let slot = take(layer: layer, expert: expert) else { break }
+            guard let slot = take(layer: layer, expert: expert) else {
+                // Every slot is pinned by another in-flight fill: the block
+                // cannot be fully reserved, which is a truncation like the
+                // capacity case and must be counted.
+                truncated = true
+                break
+            }
             // Pin the slot so no concurrent `slot()`/`evictAll()` can reuse it
             // while the background read writes it.
             slotPins[slot] += 1
@@ -1179,7 +1253,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         }
         return PendingFill(
             ranges: ranges, reader: reader, slots: pending.map(\.slot),
-            arenaIdentity: ObjectIdentifier(self), latch: NemoChonkFillLatch(),
+            arena: self, latch: NemoChonkFillLatch(),
             reserved: reserved
         )
     }
@@ -1190,7 +1264,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// it against another arena used to unpin that arena's slots at the same
     /// indices, and finishing it twice unpinned twice.
     public func finishPrefill(_ fill: PendingFill) throws {
-        guard fill.arenaIdentity == ObjectIdentifier(self) else {
+        guard fill.arena === self else {
             throw NemoChonkArenaError.fillBelongsToAnotherArena
         }
         guard fill.latch.claim() else {

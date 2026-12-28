@@ -46,7 +46,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         }
         guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             .first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+                nemoChonkSnapshotIsComplete($0)
             }) else {
             throw XCTSkip("the NemoChonk snapshot is not downloaded")
         }
@@ -84,6 +84,8 @@ final class NemoChonkReleaseGateTests: XCTestCase {
                   ) else { continue }
             buffers[shard.index] = buffer
         }
+        savedEngineConfiguration = CompletionEngine.shared.configurationSnapshot()
+        savedOperatorDefaults = NemoChonkOperatorDefaults.neutralize()
         CompletionEngine.shared.configure(
             summary: segmented, modelConfig: try bridgedConfig(),
             tokenizer: try tokenizer(snapshot), shardBuffers: buffers,
@@ -92,11 +94,21 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         return engine
     }
 
+    private var savedEngineConfiguration: CompletionEngine.ConfigurationSnapshot?
+    private var savedOperatorDefaults: (() -> Void)?
+
     private func unconfigure() {
-        CompletionEngine.shared.configure(
-            summary: nil, modelConfig: nil, tokenizer: nil,
-            shardBuffers: [:], activeLoadedModelPath: nil
-        )
+        savedOperatorDefaults?()
+        savedOperatorDefaults = nil
+        if let savedEngineConfiguration {
+            CompletionEngine.shared.restoreConfiguration(savedEngineConfiguration)
+            self.savedEngineConfiguration = nil
+        } else {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
     }
 
     /// The server's own fixture: the checkpoint loaded the way the app loads
@@ -130,18 +142,6 @@ final class NemoChonkReleaseGateTests: XCTestCase {
             ServerRequestLogRecorder.shared.useOverrideStore(nil)
         }
 
-        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
-        // app-hosted test host shares this defaults domain with the operator's
-        // installed app -- writing it wakes that app's Settings window, whose
-        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
-        // suite's port from the shared `dynamoe_server_port`.
-        defaults.set(port, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(false, forKey: ServerController.inlineReasoningKey)
-        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
-        for (key, value) in settings { defaults.set(value, forKey: key) }
-        ServerRequestLogRecorder.shared.useOverrideStore(store)
-
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
         // The app-hosted test host shares `UserDefaults.standard` with the
         // operator's installed app, so a run that left `dynamoe_server_port` set
@@ -156,6 +156,18 @@ final class NemoChonkReleaseGateTests: XCTestCase {
                 port: port, reportedModel: await testServerHealthModel(port)
             )
         }
+        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
+        // app-hosted test host shares this defaults domain with the operator's
+        // installed app -- writing it wakes that app's Settings window, whose
+        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
+        // suite's port from the shared `dynamoe_server_port`. Written AFTER
+        // the port check so a refused run leaves the defaults alone.
+        defaults.set(port, forKey: ServerController.portKey)
+        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        defaults.set(false, forKey: ServerController.inlineReasoningKey)
+        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
+        for (key, value) in settings { defaults.set(value, forKey: key) }
+        ServerRequestLogRecorder.shared.useOverrideStore(store)
         ServerController.shared.start()
         do {
             try await testServerWaitUntilListening(port: port)
@@ -302,7 +314,10 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         let port = TestServerPort.nemochonkResumedSession
         // The prefix pin is process-global and no fixture resets it, so a case
         // that ran earlier could leave turn one reporting a cache split it did
-        // not earn.
+        // not earn. Saved and restored so this case does not wipe another
+        // case's pin.
+        let priorPin = PrefixCacheManager.shared.stateSnapshot()
+        defer { PrefixCacheManager.shared.restoreState(priorPin) }
         PrefixCacheManager.shared.invalidate()
         try await withServer(on: port) { store in
             let question = "Name three primary colours."
@@ -506,7 +521,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         }
         let watchdogState = Watchdog()
         let watchdog = Task.detached {
-            do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 300_000_000_000) } catch { return }
             watchdogState.noteFired()
             turnTask.cancel()
         }
@@ -544,18 +559,15 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         XCTAssertEqual(stop.kind, .cancelled)
         XCTAssertTrue(stop.cancelled)
         XCTAssertLessThan(stop.tokensGenerated, budget, "the turn ran to completion instead of being stopped")
-        if frames == 0 {
-            XCTAssertTrue(
-                watchdogState.didFire,
-                "no frame arrived and the watchdog did not fire, so nothing stopped the turn"
-            )
-            print(
-                "🔎 [nemochonk dogfood] the watchdog stopped this during prefill, so the "
-                    + "post-frame cancellation path was not exercised"
-            )
-        } else {
-            XCTAssertNotNil(firstFrameAt, "a post-frame stop must have timed its first frame")
-        }
+        // A turn that never framed was stopped during prefill by the watchdog,
+        // so the post-frame cancellation path this case exists for was never
+        // exercised: fail rather than pass on the watchdog.
+        XCTAssertGreaterThan(frames, 0, "the turn must emit at least one frame before cancellation")
+        XCTAssertFalse(
+            watchdogState.didFire,
+            "the watchdog stopped this during prefill, so the post-frame cancellation path was not exercised"
+        )
+        XCTAssertNotNil(firstFrameAt, "a post-frame stop must have timed its first frame")
         let idle = await CompletionEngine.shared.awaitIdle(boundedBy: 15)
         XCTAssertTrue(idle, "a stopped turn must give the single-flight slot back")
         XCTAssertFalse(CompletionEngine.shared.isActive)

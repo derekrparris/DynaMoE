@@ -256,9 +256,16 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
         var mtp = 0
         var converted = 0
         var unrepresentable = false
+        var missingTensor: String?
         if let catalog {
             for (name, _) in NemoChonkWeightCatalog.requiredTensors(config: config) {
-                guard let ref = catalog.tensor(name) else { continue }
+                guard let ref = catalog.tensor(name) else {
+                    // A required tensor the catalog does not hold is a REFUSAL,
+                    // not a zero-byte term: skipping it under-priced the dense and
+                    // routed totals and the per-expert slot.
+                    missingTensor = name
+                    break
+                }
                 let bytes = Int(clamping: ref.byteLength)
                 if NemoChonkContextBudget.isRoutedExpert(name) {
                     guard let next = Self.sum([routed, bytes]) else {
@@ -406,7 +413,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             visionDecodedBytes: includesVisionDecodedWeights ? visionDecoded : 0
         )
         // A term that does not fit an Int is a refusal by name, not a trap.
-        if unrepresentable || perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
+        if let missingTensor {
+            plan.refusal = "required tensor \(missingTensor) is missing from the catalog"
+        } else if unrepresentable || perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
             plan.refusal = "the checkpoint's geometry does not price into a memory plan"
         }
         return plan

@@ -481,12 +481,18 @@ public nonisolated final class StreamingToolParser {
     ) -> String {
         let ranges = jsonPayloadRanges(in: text)
         guard !ranges.isEmpty else { return transform(text) }
+        // The sentinel must not already occur in the text: if it did,
+        // `replacingOccurrences(of: sentinel, with: original)` would also
+        // rewrite the model's own copy, duplicating the payload. Grow the
+        // prefix until it is absent.
+        var prefix = "\u{E000}NEMO_JSON_"
+        while text.contains(prefix) { prefix += "_" }
         var masked = ""
         var originals: [(String, String)] = []
         var cursor = text.startIndex
         for (index, range) in ranges.enumerated() {
             masked += text[cursor..<range.lowerBound]
-            let sentinel = "\u{E000}NEMO_JSON_\(index)\u{E001}"
+            let sentinel = "\(prefix)\(index)\u{E001}"
             originals.append((sentinel, String(text[range])))
             masked += sentinel
             cursor = range.upperBound
@@ -552,32 +558,38 @@ public nonisolated final class StreamingToolParser {
         guard start < text.endIndex, text[start] == "{" || text[start] == "[" else {
             return nil
         }
-        var expected: [Character] = []
+        // UTF-8 byte scan: a Character is a grapheme cluster, and a string
+        // value beginning with a combining mark merges its opening quote into
+        // one cluster, so a Character walk misses the quote and reports the
+        // object unterminated. ASCII bytes never appear inside a multi-byte
+        // UTF-8 sequence, so byte comparison is exact.
+        let utf8 = text.utf8
+        var expected: [UInt8] = []
         var inString = false
         var escaped = false
         var index = start
         while index < text.endIndex {
-            let ch = text[index]
+            let byte = utf8[index]
             if inString {
                 if escaped {
                     escaped = false
-                } else if ch == "\\" {
+                } else if byte == 0x5C {
                     escaped = true
-                } else if ch == "\"" {
+                } else if byte == 0x22 {
                     inString = false
                 }
             } else {
-                switch ch {
-                case "\"": inString = true
-                case "{": expected.append("}")
-                case "[": expected.append("]")
-                case "}", "]":
-                    guard let want = expected.popLast(), want == ch else { return nil }
-                    if expected.isEmpty { return text.index(after: index) }
+                switch byte {
+                case 0x22: inString = true
+                case 0x7B: expected.append(0x7D)   // {
+                case 0x5B: expected.append(0x5D)   // [
+                case 0x7D, 0x5D:                   // } ]
+                    guard let want = expected.popLast(), want == byte else { return nil }
+                    if expected.isEmpty { return utf8.index(after: index) }
                 default: break
                 }
             }
-            index = text.index(after: index)
+            index = utf8.index(after: index)
         }
         return nil
     }
@@ -1022,8 +1034,15 @@ public nonisolated final class StreamingToolParser {
             }
         }
 
-        // 2. First try standard AgentHarness XML parser
-        let agentCalls = AgentHarness.shared.parseToolCalls(from: text)
+        // 2. First try standard AgentHarness XML parser. The pure static body
+        // is used rather than `AgentHarness.shared.parseToolCalls`, because
+        // this parser is `nonisolated` and runs in detached turn tasks: reading
+        // the MainActor-isolated harness (and its `tools` dictionary) from here
+        // is a data race. The known tool names come from the registry's
+        // lock-protected mirror.
+        let agentCalls = AgentHarness.parseToolCalls(
+            from: text, knownToolNames: RegisteredToolNames.shared.snapshot
+        )
         if !agentCalls.calls.isEmpty {
             return agentCalls
         }

@@ -8,6 +8,7 @@
 //
 
 import XCTest
+import HTTPTypes
 @testable import DynaMoE
 
 final class NemoChonkToolDialectTests: XCTestCase {
@@ -332,5 +333,91 @@ final class NemoChonkToolDialectTests: XCTestCase {
         XCTAssertTrue(body.contains("[AVAILABLE_TOOLS]"), body)
         XCTAssertTrue(body.contains("\"name\": \"get_weather\""), body)
         XCTAssertTrue(body.contains("[MODEL_SETTINGS]"), body)
+        // The withholding itself: `buildTurnPlan` asks this one rule whether
+        // to drop the generic tagged-form paragraph. A test that only rendered
+        // the body would stay green if the NemoChonk arm were removed.
+        XCTAssertTrue(
+            ServerController.declaresToolsInTemplate(model),
+            "the v15 template declares tools itself"
+        )
+        XCTAssertTrue(
+            ServerController.declaresToolsInTemplate(try config("inkling2_loop")),
+            "Inkling 2's template declares tools itself"
+        )
+        XCTAssertFalse(
+            ServerController.declaresToolsInTemplate(try config("llama")),
+            "every other family keeps the generic declaration in the system prompt"
+        )
+        XCTAssertFalse(ServerController.declaresToolsInTemplate(nil))
+    }
+
+    /// A live `tools_load`/`tools_unload` rewrites BOTH the harness `<tools>`
+    /// section and the v15 `[AVAILABLE_TOOLS]` block, so the two surfaces
+    /// cannot disagree mid-run.
+    @MainActor
+    func testRefreshingLoadedToolsRewritesTheV15DeclarationBlock() throws {
+        let harness = AgentHarness.shared
+        let prompt = NemoChonkPrompt()
+        let baseSystem = harness.buildSystemPrompt(
+            baseSystem: "You are helpful.", isNemoChonkModel: true
+        )
+        // Rendered with NO tools: the v15 prompt has the settings block but no
+        // declarations.
+        let rendered = try prompt.render(turns: [.system(baseSystem), .user("Hello")])
+        XCTAssertFalse(rendered.contains("[AVAILABLE_TOOLS]"), "precondition")
+        // The harness has its core tools loaded, so the refresh must insert a
+        // declaration block before the settings block.
+        let refreshed = harness.refreshingLoadedToolsSection(
+            inPrompt: rendered, mode: .code, isNemoChonkModel: true
+        )
+        XCTAssertTrue(refreshed.contains("[AVAILABLE_TOOLS]"), refreshed)
+        XCTAssertTrue(refreshed.contains("\"name\": \"shell_run\""), refreshed)
+        let settingsIndex = try XCTUnwrap(refreshed.range(of: "[MODEL_SETTINGS]")?.lowerBound)
+        let toolsIndex = try XCTUnwrap(refreshed.range(of: "[AVAILABLE_TOOLS]")?.lowerBound)
+        XCTAssertLessThan(toolsIndex, settingsIndex, "tools come before settings")
+        // Other families do not get the v15 block.
+        let other = harness.refreshingLoadedToolsSection(
+            inPrompt: rendered, mode: .code, isNemoChonkModel: false
+        )
+        XCTAssertFalse(other.contains("[AVAILABLE_TOOLS]"), other)
+        // A second refresh is idempotent.
+        XCTAssertEqual(
+            harness.refreshingLoadedToolsSection(
+                inPrompt: refreshed, mode: .code, isNemoChonkModel: true
+            ),
+            refreshed
+        )
+    }
+
+    /// The protocol mapping of a malformed tool declaration: the client-facing
+    /// message may echo the schema text, but the log-safe message (what the
+    /// request log persists even when body capture is off) must not.
+    func testAMalformedToolDeclarationIsMappedToABadRequestWithALogSafeMessage() throws {
+        let schemaText = "SECRET_SCHEMA_TEXT"
+        let mapped = try XCTUnwrap(
+            ServerController.mappingPlanningError(
+                NemoChonkPromptError.invalidArgumentsJSON(schemaText)
+            ) as? ServerAPIError
+        )
+        XCTAssertEqual(mapped.status.code, 400)
+        XCTAssertTrue(mapped.message.contains(schemaText), mapped.message)
+        XCTAssertFalse(
+            mapped.recordableMessage.contains(schemaText),
+            "the request log must not persist the schema text: \(mapped.recordableMessage)"
+        )
+        // Vision/binding errors are CustomStringConvertible, not LocalizedError:
+        // the mapping must render their own description, not the generic
+        // NSError text.
+        let vision = try XCTUnwrap(
+            ServerController.mappingPlanningError(
+                NemoChonkVisionError.invalidImageTokenID(-1)
+            ) as? ServerAPIError
+        )
+        XCTAssertEqual(vision.status.code, 400)
+        XCTAssertTrue(
+            vision.message.contains(String(describing: NemoChonkVisionError.invalidImageTokenID(-1))),
+            vision.message
+        )
+        XCTAssertFalse(vision.message.contains("The operation couldn’t be completed"), vision.message)
     }
 }
