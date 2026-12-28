@@ -64,15 +64,21 @@ final class AgentRunGuardStateTests: XCTestCase {
         XCTAssertFalse(turnB.webSearchDisabled, "B still has its whole budget")
     }
 
-    /// Repeated-call fingerprints are per turn too: the same call issued once by
-    /// each of two turns is one repeat each, not two against one guard.
+    /// Repeated-call fingerprints are per turn too: the same failing call issued
+    /// once by each of two turns is one repeat each, not two against one guard.
     func testRepeatedCallCountsDoNotLeakBetweenTurns() {
         var turnA = AgentRunGuardState()
         let turnB = AgentRunGuardState()
         let command = ["command": "ls"]
 
-        XCTAssertEqual(turnA.recordToolCallFingerprint(toolName: "shell_run", arguments: command), 1)
-        XCTAssertEqual(turnA.recordToolCallFingerprint(toolName: "shell_run", arguments: command), 2)
+        XCTAssertEqual(
+            turnA.recordToolCallFingerprint(toolName: "shell_run", arguments: command, outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            turnA.recordToolCallFingerprint(toolName: "shell_run", arguments: command, outcome: .failed),
+            2
+        )
         XCTAssertEqual(turnA.maxRepeatedToolCallCount, 2)
 
         XCTAssertEqual(turnB.maxRepeatedToolCallCount, 0, "B never saw those calls")
@@ -90,21 +96,24 @@ final class AgentRunGuardStateTests: XCTestCase {
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 2, "same-tool failures accumulate")
-        XCTAssertEqual(state.totalFailedToolCalls, 2, "the total counts failures too")
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 2, "the no-progress window counts failures too")
 
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .succeeded)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 0, "a success resets the streak")
-        XCTAssertEqual(state.totalFailedToolCalls, 2, "but the total survives interspersed successes")
+        XCTAssertEqual(
+            state.failedToolCallsSinceProgress, 2,
+            "but a successful shell command is not progress and leaves the no-progress window alone"
+        )
 
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         state.recordToolCallOutcome(toolName: "web_fetch", outcome: .failed)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 1, "switching tools restarts the streak")
-        XCTAssertEqual(state.totalFailedToolCalls, 4)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 4)
     }
 
-    /// A withheld call charges the TOTAL budget and leaves the same-tool streak
-    /// alone: the tool did not fail, the mode declined to run it.
-    func testAWithheldCallChargesTheTotalButNotTheStreak() {
+    /// A withheld call charges the no-progress window and leaves the same-tool
+    /// streak alone: the tool did not fail, the mode declined to run it.
+    func testAWithheldCallChargesTheNoProgressWindowButNotTheStreak() {
         var state = AgentRunGuardState()
         state.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
         state.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
@@ -112,61 +121,127 @@ final class AgentRunGuardStateTests: XCTestCase {
 
         state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 2, "the mode declining is not the tool failing")
-        XCTAssertEqual(state.totalFailedToolCalls, 3, "but it still spends the run's total budget")
+        XCTAssertEqual(
+            state.failedToolCallsSinceProgress, 3,
+            "but it still spends the no-progress failure window"
+        )
     }
 
-    /// A stuck model re-issues the SAME successful call (observed: the same
-    /// header-reading `sed`/`wc` inspection repeated while it narrated "now I
-    /// understand the structure"). The failure streaks miss it because it
-    /// succeeds, so identical calls are counted separately and cleared when a
-    /// mutation runs.
+    /// Only a call that did NOT succeed is counted as a repeat: polling a build
+    /// with the same status command, or waiting on the same subagent, is how an
+    /// agent waits. Identical FAILING calls are counted and cleared when a
+    /// state-mutating call makes progress.
     func testRepeatedIdenticalToolCallGuard() {
         var state = AgentRunGuardState()
         let command = "wc -l /Users/me/Downloads/survey.csv"
 
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 2)
+        // A successful call is never a repeat, however often it is issued.
+        for _ in 0..<10 {
+            XCTAssertEqual(
+                state.recordToolCallFingerprint(
+                    toolName: "shell_run",
+                    arguments: ["command": "tail -n 20 build.log"],
+                    outcome: .succeeded
+                ),
+                0
+            )
+        }
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 0, "successful status polls are not repeats")
+
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            2
+        )
         // A case/whitespace variant is a DIFFERENT command in a shell, so it must
-        // not count as the same call — three semantic variants would otherwise
-        // collate and force synthesis.
+        // not count as the same call.
         XCTAssertEqual(
             state.recordToolCallFingerprint(
                 toolName: "shell_run",
-                arguments: ["command": "wc  -l   /users/me/downloads/survey.csv"]
+                arguments: ["command": "wc  -l   /users/me/downloads/survey.csv"],
+                outcome: .failed
             ),
             1
         )
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 3)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            3
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
 
         // A different call does not inflate the identical-call count.
-        _ = state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"])
+        _ = state.recordToolCallFingerprint(
+            toolName: "shell_run",
+            arguments: ["command": "ls"],
+            outcome: .failed
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
 
-        // A state-mutating tool clears the counts: a re-read after an edit is legit.
-        _ = state.recordToolCallFingerprint(toolName: "file_edit", arguments: ["path": "survey.csv"])
+        // A successful state-mutating call is progress: a re-read after an edit is legit.
+        _ = state.recordToolCallFingerprint(
+            toolName: "file_edit",
+            arguments: ["path": "survey.csv"],
+            outcome: .succeeded
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 0)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 1)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            1
+        )
     }
 
-    /// A shell command can rewrite what the model read, so a read repeated after
-    /// one must not be treated as the same observation; but an identical (or
-    /// alternating) SHELL loop must still accumulate.
+    /// A shell command can rewrite what the model read, so a failed read repeated
+    /// after one must not be treated as the same observation; but an identical (or
+    /// alternating) failing SHELL loop must still accumulate.
     func testRepeatedToolCallGuardInvalidatesReadsAfterShellButNotShellLoops() {
         var state = AgentRunGuardState()
         let read = ["path": "survey.csv"]
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 2)
-        _ = state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "python3 gen.py"])
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 1)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            2
+        )
+        _ = state.recordToolCallFingerprint(
+            toolName: "shell_run",
+            arguments: ["command": "python3 gen.py"],
+            outcome: .failed
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            1
+        )
 
         state = AgentRunGuardState()
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 2)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 2)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 3)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 3)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            2
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            2
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            3
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            3
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
     }
 
@@ -175,13 +250,13 @@ final class AgentRunGuardStateTests: XCTestCase {
     func testAWithheldCallCountsAsARepeatWithoutClearingFingerprints() {
         var state = AgentRunGuardState()
         let args = ["path": "a.swift"]
-        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: args)
-        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: args)
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: args, outcome: .failed)
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: args, outcome: .failed)
         XCTAssertEqual(state.maxRepeatedToolCallCount, 2)
 
         XCTAssertEqual(state.recordWithheldToolCall(toolName: "shell_run", arguments: ["command": "ls"]), 1)
         XCTAssertEqual(
-            state.recordToolCallFingerprint(toolName: "file_read", arguments: args), 3,
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: args, outcome: .failed), 3,
             "a refused shell_run must not drop the read fingerprints"
         )
     }

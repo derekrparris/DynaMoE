@@ -116,10 +116,9 @@ final class AgentRunContext {
                 arguments: call.arguments.mapValues { String(describing: $0) },
                 rawArguments: call.rawArguments,
                 // WITHHELD, not `.rejected`: nothing ran and the user declined
-                // nothing. `.rejected` counts as a failure AND still runs
-                // `recordToolCallFingerprint`, which CLEARS the repeat counts of
-                // every mutating tool — so a Stop landing here reset the
-                // repeated-call guard on the way out.
+                // nothing. `.rejected` counts as a failure and charges the
+                // same-tool failure streak, so a Stop landing here would be
+                // blamed on the model.
                 status: .withheld,
                 output: AgentHarness.renderToolResultForModel(json),
                 error: error
@@ -192,34 +191,35 @@ final class AgentRunContext {
 
     func noteToolOutcome(_ record: ToolCallRecord, call: AgentToolCall) {
         mutateGuardState { state in
-            state.recordToolCallOutcome(toolName: record.name, outcome: record.status.toolCallOutcome)
-            if record.status.didNotRun {
-                // Neither ran, so neither can have mutated state or invalidated
-                // an earlier read; count as a repeat without clearing any
-                // fingerprints. The rule is the status's, not this file's — see
-                // `ToolExecutionStatus.didNotRun`.
-                state.recordWithheldToolCall(toolName: record.name, arguments: call.arguments)
-            } else {
-                state.recordToolCallFingerprint(toolName: record.name, arguments: call.arguments)
-            }
+            // A malformed or empty-argument call is a degenerate scaffold, not a
+            // failed task. Counted here so the shared loop-guard verdict can
+            // stop a run that keeps emitting them, the same way the in-app
+            // loops do.
+            let hadUsableArguments = !call.argumentsMalformed
+                && !AgentHarness.hasEmptyRequiredArguments(
+                    toolName: call.name,
+                    arguments: call.arguments,
+                    harness: harness
+                )
+            state.recordToolCallValidity(hadUsableArguments)
+            // The same per-status rule the in-app loops apply: a call that
+            // never ran counts as a refused repeat without clearing anything
+            // (`ToolExecutionStatus.didNotRun`), and one that ran charges its
+            // own outcome and fingerprint.
+            state.recordFinishedToolCall(
+                toolName: record.name,
+                arguments: call.arguments,
+                status: record.status
+            )
         }
     }
 
     /// Why the loop guards should end this run, or nil while it may continue.
     ///
     /// The LIMITS are the harness's settings and the COUNTS are this run's own;
-    /// both are read here so the answer names the figures that actually applied.
+    /// the shared `ToolLoopGuardPolicy` rule is applied here so this loop and
+    /// the two in-app loops cannot disagree.
     func trippedGuard() -> String? {
-        let state = currentGuardState()
-        if state.consecutiveFailedToolCalls >= harness.failedToolCallLimit {
-            return "\(state.consecutiveFailedToolCalls) consecutive tool failures (limit \(harness.failedToolCallLimit))"
-        }
-        if state.totalFailedToolCalls >= harness.failedToolCallTotalLimit {
-            return "\(state.totalFailedToolCalls) total tool failures (limit \(harness.failedToolCallTotalLimit))"
-        }
-        if state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit {
-            return "the same tool call repeated \(state.maxRepeatedToolCallCount) times (limit \(harness.repeatedToolCallLimit))"
-        }
-        return nil
+        currentGuardState().tripReason(limits: harness.loopGuardLimits)
     }
 }

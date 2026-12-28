@@ -352,7 +352,7 @@ final class PlanModeTests: XCTestCase {
         )
     }
 
-    func testAWithheldCallChargesTheTotalBudgetButNotTheStreak() {
+    func testAWithheldCallChargesTheNoProgressWindowButNotTheStreak() {
         let harness = AgentHarness.shared
         var state = AgentRunGuardState()
 
@@ -365,15 +365,15 @@ final class PlanModeTests: XCTestCase {
         // alternate real failures with refusals forever).
         state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 2)
-        XCTAssertEqual(state.totalFailedToolCalls, 3)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 3)
 
-        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        let limit = harness.loopGuardLimits.failedToolCallProgressLimit
+        while state.failedToolCallsSinceProgress < limit {
+            state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        }
         XCTAssertGreaterThanOrEqual(
-            state.totalFailedToolCalls, harness.failedToolCallTotalLimit,
-            "the total budget is what bounds a loop the mode keeps refusing"
+            state.failedToolCallsSinceProgress, harness.failedToolCallProgressLimit,
+            "the no-progress window is what bounds a loop the mode keeps refusing"
         )
     }
 

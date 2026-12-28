@@ -11334,79 +11334,143 @@ final class DynaMoETests: XCTestCase {
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 2, "same-tool failures accumulate")
-        XCTAssertEqual(state.totalFailedToolCalls, 2, "the total counts failures too")
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 2, "the no-progress window counts failures too")
 
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .succeeded)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 0, "a success resets the streak")
-        XCTAssertEqual(state.totalFailedToolCalls, 2, "but the total survives interspersed successes")
+        XCTAssertEqual(
+            state.failedToolCallsSinceProgress, 2,
+            "but a successful shell command is not progress and leaves the no-progress window alone"
+        )
 
         state.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         state.recordToolCallOutcome(toolName: "web_fetch", outcome: .failed)
         XCTAssertEqual(state.consecutiveFailedToolCalls, 1, "switching tools restarts the streak")
-        XCTAssertEqual(state.totalFailedToolCalls, 4)
+        XCTAssertEqual(state.failedToolCallsSinceProgress, 4)
 
         XCTAssertGreaterThanOrEqual(harness.failedToolCallLimit, 2)
-        XCTAssertGreaterThanOrEqual(harness.failedToolCallTotalLimit, 2)
+        XCTAssertGreaterThanOrEqual(harness.failedToolCallProgressLimit, 2)
     }
 
-    /// A stuck model re-issues the SAME successful call (observed: the same
-    /// header-reading `sed`/`wc` inspection repeated while it narrated "now I
-    /// understand the structure"). The failure streaks miss it because it succeeds,
-    /// so identical calls are counted separately and cleared when a mutation runs.
+    /// Only a call that did NOT succeed is counted as a repeat: polling a build
+    /// with the same status command is how an agent waits. Identical FAILING
+    /// calls are counted and cleared when a state-mutating call makes progress.
     func testRepeatedIdenticalToolCallGuard() {
         let harness = AgentHarness.shared
         var state = AgentRunGuardState()
 
         let command = "wc -l /Users/me/Downloads/survey.csv"
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 2)
+        for _ in 0..<8 {
+            XCTAssertEqual(
+                state.recordToolCallFingerprint(
+                    toolName: "shell_run",
+                    arguments: ["command": command],
+                    outcome: .succeeded
+                ),
+                0
+            )
+        }
+        XCTAssertEqual(state.maxRepeatedToolCallCount, 0, "successful status polls are not repeats")
+
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            2
+        )
         // A case/whitespace variant is a DIFFERENT command in a shell, so it must not
-        // count as the same call — three semantic variants would otherwise collate and
-        // force synthesis. Only the exact text repeats, and it keeps accumulating.
+        // count as the same call. Only the exact text repeats, and it keeps accumulating.
         XCTAssertEqual(
             state.recordToolCallFingerprint(
                 toolName: "shell_run",
-                arguments: ["command": "wc  -l   /users/me/downloads/survey.csv"]
+                arguments: ["command": "wc  -l   /users/me/downloads/survey.csv"],
+                outcome: .failed
             ),
             1
         )
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 3)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            3
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
-        XCTAssertGreaterThanOrEqual(harness.repeatedToolCallLimit, 3)
-        XCTAssertGreaterThanOrEqual(state.maxRepeatedToolCallCount, harness.repeatedToolCallLimit)
+        XCTAssertGreaterThanOrEqual(harness.loopGuardLimits.repeatedToolCallLimit, 3)
 
         // A different call does not inflate the identical-call count.
-        _ = state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"])
+        _ = state.recordToolCallFingerprint(
+            toolName: "shell_run",
+            arguments: ["command": "ls"],
+            outcome: .failed
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
 
-        // A state-mutating tool clears the counts: a re-read after an edit is legit.
-        _ = state.recordToolCallFingerprint(toolName: "file_edit", arguments: ["path": "survey.csv"])
+        // A state-mutating success clears the counts: a re-read after an edit is legit.
+        _ = state.recordToolCallFingerprint(
+            toolName: "file_edit",
+            arguments: ["path": "survey.csv"],
+            outcome: .succeeded
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 0)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command]), 1)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": command], outcome: .failed),
+            1
+        )
     }
 
-    /// A shell command can rewrite what the model read, so a read repeated after one
-    /// must not be treated as the same observation; the pre-mutation count would
-    /// otherwise escalate on the first legitimate post-mutation read. But an identical
-    /// (or alternating) SHELL loop must still accumulate, or the guard could never
+    /// A shell command can rewrite what the model read, so a failed read repeated
+    /// after one must not be treated as the same observation; the pre-mutation count
+    /// would otherwise escalate on a read after a shell command. But an identical (or
+    /// alternating) failing SHELL loop must still accumulate, or the guard could never
     /// fire on the pattern it exists for.
     func testRepeatedToolCallGuardInvalidatesReadsAfterShellButNotShellLoops() {
         // read → read → shell mutation → read: the third read is a fresh observation.
         var state = AgentRunGuardState()
         let read = ["path": "survey.csv"]
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 2)
-        _ = state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "python3 gen.py"])
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "file_read", arguments: read), 1)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            2
+        )
+        _ = state.recordToolCallFingerprint(
+            toolName: "shell_run",
+            arguments: ["command": "python3 gen.py"],
+            outcome: .failed
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: read, outcome: .failed),
+            1
+        )
 
-        // An alternating shell loop keeps accumulating even though each command is new.
+        // An alternating failing shell loop keeps accumulating even though each command is new.
         state = AgentRunGuardState()
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 1)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 2)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 2)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"]), 3)
-        XCTAssertEqual(state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"]), 3)
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            1
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            2
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            2
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "ls"], outcome: .failed),
+            3
+        )
+        XCTAssertEqual(
+            state.recordToolCallFingerprint(toolName: "shell_run", arguments: ["command": "cat a.txt"], outcome: .failed),
+            3
+        )
         XCTAssertEqual(state.maxRepeatedToolCallCount, 3)
     }
 
@@ -11972,12 +12036,15 @@ final class DynaMoETests: XCTestCase {
         let harness = AgentHarness.shared
         // The counters are the TURN's as of slice 4b; the limit is the harness's.
         var state = AgentRunGuardState()
+        let limit = harness.webFetchFailureLimit
 
         let failedResult = AgentHarness.toolErrorJSON(tool: "web_fetch", error: "Failed to retrieve content")
 
         // Below the limit: untouched.
-        state.recordWebFetchOutcome(succeeded: false)
-        XCTAssertEqual(state.consecutiveWebFetchFailures, 1)
+        for _ in 0..<(limit - 1) {
+            state.recordWebFetchOutcome(succeeded: false)
+        }
+        XCTAssertEqual(state.consecutiveWebFetchFailures, limit - 1)
         XCTAssertFalse(harness.applyWebFetchFailureGuard(to: failedResult, guardState: state).contains("guardrail"))
 
         // At the limit: the notice lists the URLs the search returned.
@@ -11990,8 +12057,9 @@ final class DynaMoETests: XCTestCase {
 
         // With no search results yet, it says so rather than listing nothing.
         state = AgentRunGuardState()
-        state.recordWebFetchOutcome(succeeded: false)
-        state.recordWebFetchOutcome(succeeded: false)
+        for _ in 0..<limit {
+            state.recordWebFetchOutcome(succeeded: false)
+        }
         XCTAssertTrue(harness.applyWebFetchFailureGuard(to: failedResult, guardState: state).contains("call web_search first"))
 
         // A success resets the counter, so one-off failures never trigger it.

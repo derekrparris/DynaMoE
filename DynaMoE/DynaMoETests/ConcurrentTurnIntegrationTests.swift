@@ -217,8 +217,8 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
         let (resultA1, resultB1) = await (a1, b1)
 
         var stateA = resultA1.guardState
-        stateA.recordToolCallFingerprint(toolName: call.name, arguments: call.arguments)
-        stateA.recordToolCallFingerprint(toolName: call.name, arguments: call.arguments)
+        stateA.recordToolCallFingerprint(toolName: call.name, arguments: call.arguments, outcome: .failed)
+        stateA.recordToolCallFingerprint(toolName: call.name, arguments: call.arguments, outcome: .failed)
         let stateB = resultB1.guardState
 
         XCTAssertEqual(
@@ -229,7 +229,7 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
             stateB.maxRepeatedToolCallCount, 0,
             "B ran the call once and must not be charged for A's repeats"
         )
-        XCTAssertEqual(stateB.totalFailedToolCalls, 0)
+        XCTAssertEqual(stateB.failedToolCallsSinceProgress, 0)
     }
 
     /// The refusal loop the counters exist to break, on the real path: a call
@@ -260,8 +260,8 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
         // Now apply the rule the loops apply, and check it counted without
         // clearing: seed a read streak, then charge the refusal.
         var state = result.guardState
-        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/a"])
-        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/a"])
+        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/a"], outcome: .failed)
+        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/a"], outcome: .failed)
         XCTAssertEqual(state.maxRepeatedToolCallCount, 2, "two identical reads")
 
         // The refusal of a MUTATING tool must not clear those read counts.
@@ -284,8 +284,8 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
         XCTAssertFalse(ToolExecutionStatus.error.didNotRun)
 
         var state = AgentRunGuardState()
-        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/b"])
-        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/b"])
+        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/b"], outcome: .failed)
+        state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "/tmp/b"], outcome: .failed)
         XCTAssertEqual(state.maxRepeatedToolCallCount, 2)
 
         state.recordWithheldToolCall(toolName: "file_write", arguments: ["path": "/tmp/b"])

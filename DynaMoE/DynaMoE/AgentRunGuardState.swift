@@ -5,14 +5,14 @@
 //  ONE agent turn's loop-guard counters, as a value the turn carries.
 //
 //  Every guard below exists to stop a model that has stopped making progress:
-//  the same failing call re-issued, the same query searched again, the same
-//  read repeated, a fetch of a host that does not exist. They were twelve
-//  stored properties on `AgentHarness.shared` — one set for the whole process —
-//  which was correct while `TurnStore.hasAgentTurn` admitted exactly one agent
-//  turn at a time. Slice 4b lifts that limit, and the moment two turns run at
-//  once a single set is not merely imprecise, it is destructive: turn B's
-//  reset zeroes the streaks turn A is still accumulating, so a loop these
-//  guards exist to break runs to the step cap instead.
+//  the same failing call re-issued, the same query searched again, a failure
+//  storm with no state change, a fetch of a host that does not exist. They
+//  were twelve stored properties on `AgentHarness.shared` — one set for the
+//  whole process — which was correct while `TurnStore.hasAgentTurn` admitted
+//  exactly one agent turn at a time. Slice 4b lifts that limit, and the moment
+//  two turns run at once a single set is not merely imprecise, it is
+//  destructive: turn B's reset zeroes the streaks turn A is still accumulating,
+//  so a loop these guards exist to break runs to the step cap instead.
 //
 //  So the state is a VALUE. A turn owns one, mutates it between steps, and
 //  carries it forward; nothing is shared, so nothing can be reset out from
@@ -28,8 +28,8 @@
 //     that decided its own verdict would have to own the LIMIT, and the limits
 //     are harness settings (`failedToolCallLimit` and friends) read at the
 //     moment of the decision. Keeping the numbers here and the thresholds
-//     there is what lets a test drive a two-step streak against a limit of
-//     four without owning any settings.
+//     there is what lets a test drive a two-step streak against a real limit
+//     without owning any settings.
 //  3. **The web-search unload is reported, not performed.**
 //     `webSearchDisabled` is a guard fact; removing `web_search` from the
 //     loaded set is a registry mutation owned by `AgentHarness`. The state
@@ -80,21 +80,37 @@ nonisolated public struct AgentRunGuardState: Equatable, Sendable {
     // MARK: - Tool failure streaks
 
     /// Consecutive tool calls that all FAILED and all targeted the same tool.
+    /// Reset by any successful call.
     public var consecutiveFailedToolCalls: Int = 0
     /// The tool that streak is about. Optional rather than an empty string so a
     /// tool genuinely named "" cannot match the initial state.
     public var lastFailedToolName: String? = nil
-    /// ALL failed calls in the turn, regardless of interspersed successes: a
-    /// model can thrash with a success every few steps, so the consecutive
-    /// streak alone never trips.
-    public var totalFailedToolCalls: Int = 0
+    /// Failed or refused calls since the last PROGRESS: a successful call to a
+    /// state-changing tool (`file_write`, `file_edit`, `git_commit`,
+    /// `apply_subagent_changes`, or the first success of a `shell_run` / MCP
+    /// command). A successful read or a repeated status poll is not progress,
+    /// so a model that alternates failing builds with status checks still
+    /// trips, while an edit → build → test cycle never does.
+    public var failedToolCallsSinceProgress: Int = 0
 
     // MARK: - Redundant tool call guard
 
-    /// Identical calls re-issued within the turn, keyed by fingerprint.
+    /// Calls that did NOT succeed, re-issued within the turn, keyed by
+    /// fingerprint. A call that succeeded is never counted: repeating a status
+    /// command while a build runs is how an agent waits, not a loop.
     public var repeatedToolCallCounts: [String: Int] = [:]
-    /// The highest still-valid repeat count (cleared when a mutation resets it).
+    /// The highest still-valid repeat count (cleared when progress resets it).
     public var maxRepeatedToolCallCount: Int = 0
+    /// Fingerprints of state-changing calls that have already succeeded in this
+    /// run: `shell_run`, `mcp__*` and `apply_subagent_changes`, i.e. everything
+    /// `AgentHarness.isStateChanging` covers that is not a file mutation.
+    ///
+    /// A state-changing call that succeeds for the FIRST time is progress (a
+    /// model editing through `shell_run` must clear the counts the way a
+    /// `file_edit` does), while repeating the same successful status command
+    /// is not. File mutations are in `AgentHarness.mutatingToolNames` and
+    /// always count as progress, so they are not stored here.
+    private var successfulStateChangingFingerprints: Set<String> = []
 
     // MARK: - view_image budget
 
@@ -185,17 +201,17 @@ nonisolated extension AgentRunGuardState {
     /// `.rejected` is the operator declining a confirmation, which the call
     /// sites have always charged as a failure: a model that keeps proposing the
     /// same rejected action should be reeled in like one whose calls error.
-    /// `.withheld` is the MODE refusing before execution — it charges the total
-    /// budget (a turn cannot spend its whole step allowance on calls the mode
-    /// will never allow) and leaves the same-tool streak alone, because the
-    /// tool did not fail, the mode declined.
+    /// `.withheld` is the MODE refusing before execution — it charges the
+    /// no-progress failure window (a turn cannot spend its whole step allowance
+    /// on calls the mode will never allow) and leaves the same-tool streak alone,
+    /// because the tool did not fail, the mode declined.
     public mutating func recordToolCallOutcome(toolName: String, outcome: ToolCallOutcome) {
         switch outcome {
         case .succeeded:
             consecutiveFailedToolCalls = 0
             lastFailedToolName = nil
         case .failed:
-            totalFailedToolCalls += 1
+            failedToolCallsSinceProgress += 1
             if lastFailedToolName == toolName {
                 consecutiveFailedToolCalls += 1
             } else {
@@ -203,50 +219,137 @@ nonisolated extension AgentRunGuardState {
                 lastFailedToolName = toolName
             }
         case .withheld:
-            totalFailedToolCalls += 1
+            failedToolCallsSinceProgress += 1
         }
     }
 
-    /// Records an executed call and returns how many times this exact call has
-    /// now run since the last state-mutating tool. Callers escalate when the
-    /// returned count (or `maxRepeatedToolCallCount`) reaches
-    /// `AgentHarness.repeatedToolCallLimit`.
+    /// Charges one finished call against every loop counter, from its own
+    /// execution status.
+    ///
+    /// The ONE entry point the three agent loops (both in-app ones and the
+    /// subagent `HeadlessAgentLoop`) use for a call that reached the execution
+    /// layer, so they cannot disagree about what a status counts as:
+    ///
+    ///   * `.success` is not a repeat, and a state-changing success is
+    ///     progress (`recordToolCallFingerprint`).
+    ///   * `.error` charges the failure streaks and bumps the call's failed
+    ///     fingerprint (`recordToolCallFingerprint`).
+    ///   * `.withheld` / `.rejected` never ran, so they charge the no-progress
+    ///     window (the latter as a failure) and bump the fingerprint without
+    ///     clearing anything (`recordWithheldToolCall`).
+    public mutating func recordFinishedToolCall(
+        toolName: String,
+        arguments: [String: Any],
+        status: ToolExecutionStatus
+    ) {
+        recordToolCallOutcome(toolName: toolName, outcome: status.toolCallOutcome)
+        if status.didNotRun {
+            recordWithheldToolCall(toolName: toolName, arguments: arguments)
+        } else {
+            recordToolCallFingerprint(
+                toolName: toolName,
+                arguments: arguments,
+                outcome: status.toolCallOutcome
+            )
+        }
+    }
+
+    /// Charges a call rejected before execution because its required arguments
+    /// were empty or its argument JSON could not be parsed.
+    ///
+    /// One shape in every loop: the empty-argument streak is charged, the call
+    /// counts as a failure, and its fingerprint is bumped as a failed call
+    /// without clearing anything (it never ran, so it changed nothing).
+    public mutating func recordMalformedToolCall(toolName: String, arguments: [String: Any]) {
+        recordToolCallValidity(false)
+        recordFinishedToolCall(toolName: toolName, arguments: arguments, status: .error)
+    }
+
+    /// Records an executed call for the repeated-call and no-progress guards.
+    ///
+    /// A call that SUCCEEDED is never charged as a repeat: polling a build with
+    /// the same command, or waiting on the same subagent, is how an agent waits
+    /// rather than a loop. Only a call that did not succeed is counted, and a
+    /// refusal routed through `recordWithheldToolCall` counts the same way.
+    ///
+    /// A successful state-changing call is PROGRESS and clears every count,
+    /// including the no-progress failure window:
+    ///
+    ///   * `file_write`, `file_edit` and `git_commit` always are progress.
+    ///   * `shell_run`, an `mcp__*` tool and `apply_subagent_changes` are
+    ///     progress the first time that exact call succeeds in this run,
+    ///     because a shell command is the one state-changing tool with no
+    ///     separate file-write verb: an edit through `shell_run` must clear the
+    ///     counts like a `file_edit`, while a REPEATED status poll must not.
+    ///   * A read, a search or a repeated status command is not progress: it
+    ///     leaves the failure window alone.
+    ///
+    /// - Parameter outcome: What the call did; pass the same
+    ///   `ToolExecutionStatus.toolCallOutcome` the call site gave
+    ///   `recordToolCallOutcome`.
+    /// - Returns: how many times this exact call has failed since the last
+    ///   progress (0 for a call that succeeded).
     @discardableResult
-    public mutating func recordToolCallFingerprint(toolName: String, arguments: [String: Any]) -> Int {
-        if AgentHarness.mutatingToolNames.contains(toolName) {
-            repeatedToolCallCounts.removeAll()
-            maxRepeatedToolCallCount = 0
+    public mutating func recordToolCallFingerprint(
+        toolName: String,
+        arguments: [String: Any],
+        outcome: ToolCallOutcome
+    ) -> Int {
+        let fingerprint = AgentHarness.toolCallFingerprint(toolName: toolName, arguments: arguments)
+        if outcome == .succeeded {
+            let isFileMutation = AgentHarness.mutatingToolNames.contains(toolName)
+            let isNewStateChange = !isFileMutation
+                && AgentHarness.isStateChanging(toolName: toolName)
+                && successfulStateChangingFingerprints.insert(fingerprint).inserted
+            if isFileMutation || isNewStateChange {
+                repeatedToolCallCounts.removeAll()
+                maxRepeatedToolCallCount = 0
+                failedToolCallsSinceProgress = 0
+                return 0
+            }
+            // A shell command may have rewritten anything the model read, so a
+            // re-issued read afterwards is legitimate. Drop the READ fingerprints
+            // so that case cannot force synthesis. Shell fingerprints are kept:
+            // an identical (or alternating) failing shell loop is the pattern
+            // this guard most needs to catch, and clearing them here would reset
+            // the count on every new command and never fire.
+            if toolName == "shell_run" {
+                dropReadFingerprints()
+            }
             return 0
         }
-        // A shell command may have rewritten anything the model read, so a
-        // re-issued read afterwards is legitimate. Drop the READ fingerprints so
-        // that case cannot force synthesis. Shell fingerprints are kept: an
-        // identical (or alternating) shell loop is the pattern this guard most
-        // needs to catch, and clearing them here would reset the count on every
-        // new command and never fire.
         if toolName == "shell_run" {
-            repeatedToolCallCounts = repeatedToolCallCounts.filter { $0.key.hasPrefix("shell_run|") }
-            maxRepeatedToolCallCount = repeatedToolCallCounts.values.max() ?? 0
+            dropReadFingerprints()
         }
-        return bumpFingerprint(toolName: toolName, arguments: arguments)
+        return bumpFingerprint(fingerprint: fingerprint)
     }
 
     /// Counts an identical call that DID NOT RUN (`.withheld` or `.rejected`),
     /// without clearing any fingerprints.
     ///
-    /// `recordToolCallFingerprint` clears counts when a mutating tool or
-    /// `shell_run` executes, because a real write can invalidate an earlier
-    /// read. A withheld or rejected call changed nothing, so routing it through
-    /// that method reset the repeat guard on every refusal (or dropped read
-    /// fingerprints for a refused `shell_run`). Counting directly for all tool
-    /// names lets the repeat limit trip on refusal loops.
+    /// `recordToolCallFingerprint` clears counts when a state-changing call makes
+    /// progress, because a real write can invalidate an earlier read. A withheld
+    /// or rejected call changed nothing, so routing it through that method reset
+    /// the repeat guard on every refusal (or dropped read fingerprints for a
+    /// refused `shell_run`). Counting directly for all tool names lets the
+    /// repeat limit trip on refusal loops.
     @discardableResult
     public mutating func recordWithheldToolCall(toolName: String, arguments: [String: Any]) -> Int {
-        bumpFingerprint(toolName: toolName, arguments: arguments)
+        let fingerprint = AgentHarness.toolCallFingerprint(toolName: toolName, arguments: arguments)
+        return bumpFingerprint(fingerprint: fingerprint)
     }
 
-    private mutating func bumpFingerprint(toolName: String, arguments: [String: Any]) -> Int {
-        let fingerprint = AgentHarness.toolCallFingerprint(toolName: toolName, arguments: arguments)
+    /// Drops every fingerprint that is not the shell's own.
+    ///
+    /// A shell command may have rewritten anything the model read, so a
+    /// re-issued read afterwards is legitimate. Shell fingerprints are kept so
+    /// an identical shell command that keeps failing still accumulates.
+    private mutating func dropReadFingerprints() {
+        repeatedToolCallCounts = repeatedToolCallCounts.filter { $0.key.hasPrefix("shell_run|") }
+        maxRepeatedToolCallCount = repeatedToolCallCounts.values.max() ?? 0
+    }
+
+    private mutating func bumpFingerprint(fingerprint: String) -> Int {
         let count = (repeatedToolCallCounts[fingerprint] ?? 0) + 1
         repeatedToolCallCounts[fingerprint] = count
         maxRepeatedToolCallCount = max(maxRepeatedToolCallCount, count)

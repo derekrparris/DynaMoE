@@ -9475,8 +9475,7 @@ struct ContentView: View {
                     ),
                     error: error
                 ))
-                guardState.recordToolCallValidity(false)
-                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordMalformedToolCall(toolName: call.name, arguments: [:])
             }
         }
 
@@ -9516,8 +9515,7 @@ struct ContentView: View {
             // A call whose required arguments are all empty is a broken
             // scaffold: reject it without executing and without a HITL prompt.
             if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: parsedCall.arguments) {
-                guardState.recordToolCallValidity(false)
-                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordMalformedToolCall(toolName: call.name, arguments: parsedCall.arguments)
                 let emptyArgJSON = AgentHarness.toolErrorJSON(
                     tool: call.name,
                     error: "Empty arguments — this call carried no usable parameters and was not executed. Either provide real arguments, or stop calling tools and answer the user directly from what you already know."
@@ -9611,7 +9609,14 @@ struct ContentView: View {
                 }
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
-                    guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                    // It never ran, so it counts as a rejected call: a failure,
+                    // and a refused repeat that clears nothing (see
+                    // `AgentRunGuardState.recordFinishedToolCall`).
+                    guardState.recordFinishedToolCall(
+                        toolName: call.name,
+                        arguments: parsedCall.arguments,
+                        status: .rejected
+                    )
                     updateRecord(record.id) { rec in
                         rec.status = .rejected
                         rec.error = "Action rejected by user."
@@ -9662,20 +9667,18 @@ struct ContentView: View {
                 }
             }
             guardState = execResult.guardState
-            guardState.recordToolCallOutcome(
+            // Outcome, failure streaks and the repeated-call fingerprint in one
+            // place. A call that never ran is counted WITHOUT clearing: see
+            // `ToolExecutionStatus.didNotRun` and
+            // `AgentRunGuardState.recordFinishedToolCall`. `recordToolCallFingerprint`
+            // CLEARS every count for the mutating tools, so fingerprinting a
+            // refused `file_write` would reset the repeat guard on each attempt
+            // and leave only the step budget bounding the loop.
+            guardState.recordFinishedToolCall(
                 toolName: call.name,
-                outcome: execResult.record.status.toolCallOutcome
+                arguments: parsedCall.arguments,
+                status: execResult.record.status
             )
-            // A call that never ran is counted WITHOUT clearing: see
-            // `ToolExecutionStatus.didNotRun`. `recordToolCallFingerprint` CLEARS
-            // every count for the mutating tools, so fingerprinting a refused
-            // `file_write` would reset the repeat guard on each attempt and leave
-            // only the step budget bounding the loop.
-            if execResult.record.status.didNotRun {
-                guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
-            } else {
-                guardState.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
-            }
             // `isCompleted` covers every tool that ends the run (the harness's
             // loop guards set it too), matching the weights path. The rule lives
             // on the status so both turn loops read it the same way — a withheld
@@ -9694,9 +9697,8 @@ struct ContentView: View {
         }
 
         // The COUNTS are this turn's; the LIMITS are the harness's settings.
-        let failureLoop = guardState.consecutiveFailedToolCalls >= agent.failedToolCallLimit
-            || guardState.totalFailedToolCalls >= agent.failedToolCallTotalLimit
-            || guardState.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
+        // One rule for every loop: see `ToolLoopGuardPolicy`.
+        let failureLoop = guardState.tripReason(limits: agent.loopGuardLimits) != nil
 
         return (
             Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId),
@@ -10985,13 +10987,16 @@ struct ContentView: View {
             // turn could have moved. The post-turn decision below re-reads the
             // record instead of reusing this value, because the tool phase
             // between the two writes its own counters back.
-            let stepGuardState = await MainActor.run {
-                self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+            let (stepGuardState, emptyToolCallLimit) = await MainActor.run {
+                (
+                    self.turns.guardState(for: turnSessionId, generationId: myGenerationId),
+                    AgentHarness.shared.loopGuardLimits.emptyToolCallLimit
+                )
             }
             let shouldForceSynthesis = runAgentTools && !willContinueAgent && !Task.isCancelled
                 && (
                     (gestureOnlyTurn && !responseHasAnswer)
-                    || (stepGuardState.consecutiveEmptyToolCalls >= 2
+                    || (stepGuardState.consecutiveEmptyToolCalls >= emptyToolCallLimit
                         && finalResp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
                 && (priorContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -11303,8 +11308,7 @@ struct ContentView: View {
                         // are all empty WITHOUT executing (and without a HITL prompt), so a
                         // broken scaffold never burns an execution step or an approval.
                         if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: call.arguments) {
-                            guardState.recordToolCallValidity(false)
-                            guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                            guardState.recordMalformedToolCall(toolName: call.name, arguments: call.arguments)
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -11423,7 +11427,15 @@ struct ContentView: View {
                                 }
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
-                                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                                // It never ran, so it counts as a rejected call:
+                                // a failure, and a refused repeat that clears
+                                // nothing (see
+                                // `AgentRunGuardState.recordFinishedToolCall`).
+                                guardState.recordFinishedToolCall(
+                                    toolName: call.name,
+                                    arguments: call.arguments,
+                                    status: .rejected
+                                )
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
@@ -11474,30 +11486,21 @@ struct ContentView: View {
                         if let refs = execResult.record.attachments, !refs.isEmpty {
                             responseImages[actionableCallIndices[idx]] = refs
                         }
-                        guardState.recordToolCallOutcome(
+                        // Outcome, failure streaks and the repeated-call
+                        // fingerprint in one place. A call that never ran is
+                        // counted WITHOUT clearing the repeat guard on the
+                        // mutating tools (`ToolExecutionStatus.didNotRun`).
+                        guardState.recordFinishedToolCall(
                             toolName: call.name,
-                            outcome: execResult.record.status.toolCallOutcome
+                            arguments: call.arguments,
+                            status: execResult.record.status
                         )
-                        // See the cloud path: a call that never ran is counted
-                        // without clearing the repeat guard on the mutating
-                        // tools (`ToolExecutionStatus.didNotRun`), and it ends
-                        // nothing either — plan mode withholds `complete` so the
-                        // turn can finish with a plan, and reading the refusal as
-                        // completion would end the run with no plan and no
-                        // handoff.
-                        if execResult.record.status.didNotRun {
-                            guardState.recordWithheldToolCall(
-                                toolName: call.name,
-                                arguments: call.arguments
-                            )
-                        } else {
-                            guardState.recordToolCallFingerprint(
-                                toolName: call.name,
-                                arguments: call.arguments
-                            )
-                            if execResult.isCompleted {
-                                anyCompleted = true
-                            }
+                        // A call that never ran ends nothing either — plan mode
+                        // withholds `complete` so the turn can finish with a
+                        // plan, and reading the refusal as completion would end
+                        // the run with no plan and no handoff.
+                        if !execResult.record.status.didNotRun, execResult.isCompleted {
+                            anyCompleted = true
                         }
                         if execResult.record.status.endsAgentRun(
                             toolName: call.name,
@@ -11540,9 +11543,10 @@ struct ContentView: View {
                         return responseImages[index] ?? []
                     }
 
-                    // A same-tool failure streak, too many failed calls overall, or one
-                    // identical call re-issued past its limit means the model is stuck;
-                    // stop spending steps and force a synthesis turn instead.
+                    // A failure streak, failures piling up with no progress, or an
+                    // identical failing call re-issued past its limit means the model
+                    // is stuck; stop spending steps and force a synthesis turn
+                    // instead.
                     //
                     // The COUNTS come from the step's own guardState, which is
                     // local to this task. Only the LIMITS need the harness, and
@@ -11554,10 +11558,7 @@ struct ContentView: View {
                     // about to be handed back anyway, so the copy is exact.
                     let stepEndState = guardState
                     let toolFailureLoop = await MainActor.run {
-                        let harness = AgentHarness.shared
-                        return stepEndState.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                            || stepEndState.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                            || stepEndState.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                        stepEndState.tripReason(limits: AgentHarness.shared.loopGuardLimits) != nil
                     }
 
                     // The step is over: hand its counters back to the record so
@@ -11800,9 +11801,11 @@ struct ContentView: View {
                         return
                     } else {
                         // All steps finished or complete tool called. If the search loop guard
-                        // hard-stopped the run — or the model kept emitting tool calls with
-                        // empty arguments — give the model one final synthesis turn with
-                        // tool calling disabled so it actually answers instead of spinning.
+                        // hard-stopped the run — or any loop guard tripped (the shared
+                        // `tripReason` rule: failures without progress, a repeated failing
+                        // call, empty arguments) — give the model one final synthesis turn
+                        // with tool calling disabled so it actually answers instead of
+                        // spinning.
                         //
                         // The COUNTS and the guard action are this turn's own; only
                         // the LIMITS are harness settings, which is why the read is
@@ -11815,10 +11818,7 @@ struct ContentView: View {
                             )
                             return (
                                 state.lastSearchGuardAction == .forceSynthesis,
-                                state.consecutiveEmptyToolCalls >= 2
-                                    || state.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                                    || state.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                                    || state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                                state.tripReason(limits: harness.loopGuardLimits) != nil
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
