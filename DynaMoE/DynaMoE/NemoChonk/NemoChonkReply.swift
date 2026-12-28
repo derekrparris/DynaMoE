@@ -786,21 +786,35 @@ nonisolated public enum NemoChonkReply {
         // freeze derived from the raw text would stop the turn with nothing to
         // parse. The system prompt's own worked example is a `[TOOL_CALLS]`
         // block a thinking model can echo. Scan only outside
-        // `[THINK]...[/THINK]`.
+        // `[THINK]...[/THINK]` -- and only a LEADING `[THINK]` block counts:
+        // `split` treats a `[THINK]` after visible output as literal prose (the
+        // model writing about the marker), so a call after one is live text
+        // that `split` will canonicalize and the engine will execute. Hiding it
+        // here made the freeze and the canonicalization disagree.
         //
         // The walk is the splitter's own: a canonical `[tool_call]` block is
-        // opaque (its argument JSON is data), a think block hides what it
-        // encloses, and a call's region is `callBoundary`'s -- which holds an
+        // opaque (its argument JSON is data), a leading think block hides what
+        // it encloses, and a call's region is `callBoundary`'s -- which holds an
         // OPEN payload to the end of the text, so a `[TOOL_CALLS]` spelled
         // inside a still-streaming argument string cannot freeze the turn on
         // the nested call.
-        var cursor = text.startIndex
+        var cursor = text.index(
+            text.startIndex, offsetBy: framingLength(text, markers: markers)
+        )
+        var hasContent = false
         while cursor < text.endIndex {
             if let blockEnd = canonicalBlockEnd(in: text, from: cursor) {
+                hasContent = true
                 cursor = blockEnd
                 continue
             }
             if text[cursor...].hasPrefix(markers.beginThink) {
+                if hasContent {
+                    // Literal prose after visible output: `split` keeps it in
+                    // `content`, so the scan continues past the whole marker.
+                    cursor = text.index(cursor, offsetBy: markers.beginThink.count)
+                    continue
+                }
                 let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
                 guard let close = text.range(
                     of: markers.endThink, range: bodyStart..<text.endIndex
@@ -812,10 +826,16 @@ nonisolated public enum NemoChonkReply {
                 let bodyStart = text.index(cursor, offsetBy: markers.toolCalls.count)
                 let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
                 if parseCall(text[bodyStart..<callEnd], markers: markers) != nil { return true }
+                hasContent = true
                 cursor = max(callEnd, bodyStart)
                 continue
             }
             let next = nextMarker(in: text, from: cursor, markers: markers)
+            if next > cursor {
+                // Any text before the next marker is visible output, so a later
+                // `[THINK]` is prose.
+                hasContent = true
+            }
             cursor = next > cursor ? next : text.index(after: cursor)
         }
         return false
@@ -937,7 +957,7 @@ nonisolated public enum NemoChonkReply {
         return (calls: unescapedCalls(parsed.calls), brokenFragments: parsed.brokenFragments)
     }
 
-    /// `text` with every `[THINK]...[/THINK]` block removed.
+    /// `text` with every LEADING `[THINK]...[/THINK]` block removed.
     ///
     /// A thinking model reasons about the syntax it was shown -- the system
     /// prompt's own worked example is a `[TOOL_CALLS]` block -- so a recovery
@@ -945,24 +965,24 @@ nonisolated public enum NemoChonkReply {
     /// answer that quoted the example into a "truncated call" turn. An
     /// unterminated `[THINK]` hides everything after it: that part is still
     /// reasoning.
+    ///
+    /// Only the leading blocks are reasoning: `split` treats a `[THINK]` after
+    /// visible output as literal prose, so a call marker after one is live text
+    /// and must stay visible to the recovery check.
     static func textOutsideThinking(
         in text: String, markers: NemoChonkPromptMarkers = .familyDefault
     ) -> String {
-        var out = ""
-        var cursor = text.startIndex
-        while cursor < text.endIndex {
-            guard let open = text.range(of: markers.beginThink, range: cursor..<text.endIndex) else {
-                out += text[cursor...]
-                break
-            }
-            out += text[cursor..<open.lowerBound]
-            let bodyStart = open.upperBound
+        var cursor = text.index(
+            text.startIndex, offsetBy: framingLength(text, markers: markers)
+        )
+        while cursor < text.endIndex, text[cursor...].hasPrefix(markers.beginThink) {
+            let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
             guard let close = text.range(of: markers.endThink, range: bodyStart..<text.endIndex) else {
-                break
+                return ""
             }
             cursor = close.upperBound
         }
-        return out
+        return String(text[cursor...])
     }
 
     /// The canonical call blocks in `content`, as tool calls with their

@@ -483,8 +483,14 @@ nonisolated public enum DeepSeekV41DevicePlan {
     /// 16 bytes, and `lanes` is the pipeline's own max: a kernel whose limit is
     /// 32 or 64 threads would otherwise stage 4 or 8 bytes. The driver runs an
     /// unrounded length, so only the debug layer names it.
+    ///
+    /// The SIMD-group count is CEIL(lanes / 32), not `lanes / 32`: a
+    /// threadgroup whose lane count is not a multiple of 32 still has a
+    /// trailing partial SIMD group, and `simdIdx` can reach it. Flooring the
+    /// count under-allocated the staging for e.g. 129 lanes (16 bytes for 5
+    /// groups = 20 bytes).
     public static func reductionStagingBytes(lanes: Int) -> Int {
-        let partials = (max(32, lanes) / 32) * MemoryLayout<Float>.stride
+        let partials = ((max(1, lanes) + 31) / 32) * MemoryLayout<Float>.stride
         return (partials + 15) & ~15
     }
 

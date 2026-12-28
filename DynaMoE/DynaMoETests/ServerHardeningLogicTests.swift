@@ -63,6 +63,38 @@ final class ServerHardeningLogicTests: XCTestCase {
         XCTAssertEqual(ServerController.resolvedMaxPromptTokens, Int.max)
     }
 
+    /// `/v1/models` advertises the SMALLER of the server's cap and the
+    /// checkpoint's own position ceiling, because both refuse a prompt.
+    /// NemoChonk's bridged config publishes 32,768 positions while the server
+    /// default cap is 262,144, so advertising the cap alone invited requests
+    /// the engine's preflight then refused.
+    func testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext() {
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 32_768),
+            32_768
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 1_048_576),
+            262_144
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 4_096, contextLength: 32_768),
+            4_096
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: nil),
+            262_144
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 0),
+            262_144
+        )
+        // A disabled cap stays nil (no cap), never a sentinel.
+        XCTAssertNil(
+            ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: 32_768)
+        )
+    }
+
     func testServerAPIErrorFactoryStatuses() {
         XCTAssertEqual(ServerAPIError.badRequest("m").status, .badRequest)
         XCTAssertEqual(ServerAPIError.badRequest("m").wireType, .invalidRequest)

@@ -557,20 +557,26 @@ final class DeepSeekV41NormDispatchTests: XCTestCase {
     /// 16 bytes, and `lanes` is the pipeline's own max: a kernel whose limit is
     /// 32 or 64 threads would stage 4 or 8 bytes. The driver runs an unrounded
     /// length, so only the debug layer names it.
+    ///
+    /// The SIMD-group count is CEIL(lanes / 32): a lane count that is not a
+    /// multiple of 32 (129, 161, ...) still has a trailing partial group, so a
+    /// floor formula under-allocates and the kernel writes past the staging.
     func testTheNormStagingIsAMultipleOfSixteenBytes() {
-        for lanes in [32, 64, 128, 256, 512] {
+        for lanes in [1, 32, 33, 64, 128, 129, 160, 161, 256, 512] {
             let bytes = DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes)
             XCTAssertEqual(
                 bytes % 16, 0,
                 "lanes \(lanes) stages \(bytes) bytes, which Metal refuses"
             )
+            let simdGroups = (max(1, lanes) + 31) / 32
             XCTAssertGreaterThanOrEqual(
-                bytes, (max(32, lanes) / 32) * MemoryLayout<Float>.stride,
-                "the staging must still hold one float per SIMD group"
+                bytes, simdGroups * MemoryLayout<Float>.stride,
+                "the staging must hold one float per SIMD group (\(simdGroups) for \(lanes) lanes)"
             )
         }
         XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 32), 16)
         XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 64), 16)
+        XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 129), 32)
         XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 256), 32)
     }
 

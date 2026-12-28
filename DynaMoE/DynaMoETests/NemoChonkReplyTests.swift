@@ -273,6 +273,31 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertTrue(NemoChonkReply.shouldFreeze(after))
     }
 
+    /// A `[THINK]` after visible output is prose for `split`, and the freeze
+    /// and truncated-call recovery checks apply the SAME rule: a complete call
+    /// after one freezes and stays visible to `textOutsideThinking` instead of
+    /// being hidden while `parsedCalls` still executes it.
+    func testAMidTextThinkMarkerDoesNotHideACallFromTheFreeze() {
+        let text = "Answer " + markers.beginThink + " "
+            + markers.toolCalls + "foo" + markers.args + "{\"x\": 1} "
+            + markers.endThink
+        let parts = split(text)
+        XCTAssertEqual(parts.reasoning, "")
+        XCTAssertTrue(parts.content.contains("<function=foo>"), parts.content)
+        XCTAssertTrue(NemoChonkReply.shouldFreeze(text))
+        XCTAssertTrue(
+            NemoChonkReply.textOutsideThinking(in: text).contains(markers.toolCalls)
+        )
+        // A call inside the turn's OPENING reasoning block still does not
+        // freeze and is still hidden from the recovery check.
+        let inside = markers.beginThink + "I should call " + markers.toolCalls + "foo"
+            + markers.args + "{} then answer" + markers.endThink + "Done"
+        XCTAssertFalse(NemoChonkReply.shouldFreeze(inside))
+        XCTAssertFalse(
+            NemoChonkReply.textOutsideThinking(in: inside).contains(markers.toolCalls)
+        )
+    }
+
     /// A second `[TOOL_CALLS]` with no `[ARGS]` between them ends the first
     /// call's region: the first call has no arguments, the second parses.
     func testASecondCallMarkerEndsTheFirstCallsRegion() {

@@ -1159,6 +1159,24 @@ final class ServerController: ObservableObject {
         return stored > 0 ? stored : Int.max
     }
 
+    /// What `/v1/models` advertises as `max_prompt_tokens` for a loaded
+    /// checkpoint: the smaller of the server's cap and the checkpoint's own
+    /// position ceiling, because BOTH refuse a prompt.
+    ///
+    /// Mistral 5 Nano is why this exists: its bridged config publishes the
+    /// 32,768-position provisioned ceiling as `max_position_embeddings`, while
+    /// the server's default cap is 262,144, so advertising the cap alone
+    /// invited requests the engine's own preflight then refused with
+    /// `context_length_exceeded`. A disabled cap (`Int.max`) still advertises
+    /// nil (no cap), and a nil unknown context advertises the cap as before.
+    nonisolated static func advertisedMaxPromptTokens(
+        promptCap: Int, contextLength: Int?
+    ) -> Int? {
+        guard promptCap != Int.max else { return nil }
+        guard let contextLength, contextLength > 0 else { return promptCap }
+        return min(promptCap, contextLength)
+    }
+
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
     /// canonical think tags instead of reporting it out-of-band as
     /// `reasoning_content`. Most OpenAI-compatible clients ignore that
@@ -1317,15 +1335,18 @@ final class ServerController: ObservableObject {
             // cap" sentinel) is reported as nil so neither is mistaken for the
             // other after a client's JSON float conversion.
             let promptCap = ServerController.resolvedMaxPromptTokens
+            let contextLength = CompletionEngine.shared.promptModelConfig?
+                .effectiveMaxPositionEmbeddings
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
                     OpenAIModelList(data: [
                         OpenAIModelList.entry(
                             for: info,
-                            contextLength: CompletionEngine.shared.promptModelConfig?
-                                .effectiveMaxPositionEmbeddings,
-                            maxPromptTokens: promptCap == Int.max ? nil : promptCap,
+                            contextLength: contextLength,
+                            maxPromptTokens: ServerController.advertisedMaxPromptTokens(
+                                promptCap: promptCap, contextLength: contextLength
+                            ),
                             created: Int(now.timeIntervalSince1970)
                         )
                     ]),
@@ -1372,15 +1393,18 @@ final class ServerController: ObservableObject {
                 throw ServerAPIError.modelNotFound(requested ?? "")
             }
             let promptCap = ServerController.resolvedMaxPromptTokens
+            let contextLength = CompletionEngine.shared.promptModelConfig?
+                .effectiveMaxPositionEmbeddings
             let now = Date()
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
                     OpenAIModelList.entry(
                         for: info,
-                        contextLength: CompletionEngine.shared.promptModelConfig?
-                            .effectiveMaxPositionEmbeddings,
-                        maxPromptTokens: promptCap == Int.max ? nil : promptCap,
+                        contextLength: contextLength,
+                        maxPromptTokens: ServerController.advertisedMaxPromptTokens(
+                            promptCap: promptCap, contextLength: contextLength
+                        ),
                         created: Int(now.timeIntervalSince1970)
                     ),
                     from: request,

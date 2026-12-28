@@ -187,6 +187,7 @@ change the answer.
 * **Two mixers.** 32 blocks are GDP (a gated delta-rule linear attention: causal width-4 convolution, softplus decay, 3 Householder steps, gated RMSNorm); 8 are sparse MQA with a lightning indexer that scores every reachable row and keeps the causal top-2,048. No RoPE anywhere.
 * **Latent-shortcut MoE.** The router reads a second wide-residual read (`shortcut_moe_reader`), not the FFN-normed input; the shared experts read the FFN input. Routed experts are packed MXFP4, the dense projections MXFP8.
 * **The routed-expert bank is 47.92 GB — 76% of the checkpoint.** It streams through an arena of 2,048 wired slots fed by `pread`, capped at its measured saturation point (53.7% hit rate, 6.46 GB read on the reference prompt); past 2,048 slots the arena reads the same bytes and costs more.
+* **Context is provisioned to 32,768 positions, not the checkpoint's 1,048,576.** `ModelConfig.nemoChonkBridge` publishes `NemoChonkContextBudget.provisionedCeilingRows` (32,768) as the bridged config's `max_position_embeddings`, so the KV plan, the Settings slider, the `/v1/models` `context_length` and the prompt-fit refusal all agree on it (and a prompt past it is refused as `400` + `context_length_exceeded`).
 
 What it supports today:
 

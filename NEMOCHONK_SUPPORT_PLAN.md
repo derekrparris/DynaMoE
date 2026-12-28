@@ -283,12 +283,12 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 | `NemoChonkVision.swift` | 1,305 | The Pixtral tower from the checkpoint's own vision tensors |
 | `NemoChonkVisionBinding.swift` | 419 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 23 files, 352 cases:
+Tests — 23 files, 353 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
 | `NemoChonkPromptTests.swift` | 65 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling (including the integral-double distinction), empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence, the config type schema (fractional integers, nulls) |
-| `NemoChonkReplyTests.swift` | 33 | thinking/answer split, canonical call blocks, append-only across every prefix, the closer shed once, the gesture guard's marker-built regex, mid-text closer data, open-payload nested markers, canonical-closer round trip |
+| `NemoChonkReplyTests.swift` | 34 | thinking/answer split, canonical call blocks, append-only across every prefix, the closer shed once, the gesture guard's marker-built regex, mid-text closer data, open-payload nested markers, canonical-closer round trip, the mid-text `[THINK]` freeze/recovery rule |
 | `NemoChonkTurnTests.swift` | 15 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip, image turns never resuming a prefix |
 | `NemoChonkFormatterTests.swift` | 27 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip, raw-generation verbatim replay and session round-trip, canonical-closer replay, template-spelled echoed object arguments |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
@@ -3405,6 +3405,60 @@ fill is the long pole in ~70 cold-arena blocks) and 13 ms before the router at
 the block-of-8 boundary (the head readback). No cheap lever was found beyond
 these; the next would be the fill's cold-page read cost or the 729 ms
 routed-experts GPU window, which the plan records as at its measured ceiling.
+
+### The PR #144 review at `91efaa9`: the floored SIMD-group count, the dead buffer, and the mid-text `[THINK]` rule
+
+Reviewed at HEAD `91efaa9` (working tree clean). No P1/P2 found. The low-severity findings were addressed:
+
+- **`DeepSeekV41DevicePlan.reductionStagingBytes(lanes:)` floored the SIMD-group count.**
+  `(max(32, lanes) / 32) * 4` gave 16 bytes for 129 lanes where `ceil(129/32) = 5` SIMD groups
+  need 20, under-allocating the threadgroup staging that the kernel's `partials[simdIdx]` writes.
+  It is now `((max(1, lanes) + 31) / 32) * 4`, rounded up to Metal's 16-byte granularity exactly
+  like `NemoChonkMetalForward.reductionStagingBytes`. Latent only: both call sites clamp to
+  `max(32, min(256, pipeline.maxTotalThreadsPerThreadgroup))` and Apple GPU maxima are multiples
+  of 32, so no live failure. `testTheNormStagingIsAMultipleOfSixteenBytes` now sweeps
+  1, 32, 33, 64, 128, 129, 160, 161, 256, 512 and requires at least one float per CEIL group
+  (129 -> 32).
+- **`NemoChonkMetalForward.expertAct` was a dead allocation.** Declared and allocated
+  (`slotBuffer(moe.expertHiddenDim, "expertAct")`, 128 KB at the published shape) and never
+  bound; removed, as its `expertPost`/`sharedAct`/`denseAct` siblings already were.
+- **`NemoChonkExpertBank`'s `Sendable` conformance warned** about its `MTLBuffer` stored
+  properties (an error in the Swift 6 language mode). It is `@unchecked Sendable` now, with the
+  reason recorded: the buffers are immutable references bound read-only on one in-order queue.
+- **`NemoChonkVisionPrompt.validate` swapped the counts in `spanCountMismatch`.** It passed
+  `spans: spans.count, ranges: grids.count`, but `spans` is the recorded span list and `grids`
+  the supplied grids, so the message read backwards. Now `spans: grids.count, ranges: spans.count`,
+  matching `NemoChonkVisionBinding.place`.
+  `testValidateChecksTheSpansGridAndPlaceRefusesARangeOutsideTheMatrix` asserts
+  `.spanCountMismatch(spans: 2, ranges: 1)`.
+- **`shouldFreeze` and `textOutsideThinking` disagreed with `split` on a mid-text `[THINK]`.**
+  Since the review at `357b00d`, `split` treats a `[THINK]` after visible output as literal prose
+  and still canonicalizes a following `[TOOL_CALLS]`, while the freeze and recovery walks still
+  skipped every `[THINK]` to its `[/THINK]`. A complete call after a mid-answer `[THINK]`
+  therefore did not freeze the turn yet was executed at its end. Both walks now apply `split`'s
+  rule: only a LEADING `[THINK]` block (before any visible content) is reasoning. Gate:
+  `NemoChonkReplyTests.testAMidTextThinkMarkerDoesNotHideACallFromTheFreeze`.
+- **The models route advertised a `max_prompt_tokens` larger than the model's context.** For
+  NemoChonk the bridged config publishes 32,768 positions while the server default cap is
+  262,144, so `/v1/models` advertised `context_length: 32768` beside `max_prompt_tokens: 262144`;
+  a client trusting the latter got a `400 context_length_exceeded` from the engine preflight.
+  `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:)` now advertises
+  `min(cap, contextLength)` (nil for a disabled cap), used by both the list and retrieve routes.
+  Gate: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`.
+- **`ChatPromptFormatter.openAIToolCallEchoPrefix` and `anthropicToolCallEchoPrefix`** were
+  MainActor-isolated static properties read from the new nonisolated `nemoChonkEchoedToolCalls`
+  (and `ServerController.isToolCallEcho`), which produced Swift 6 errors in Swift 5 mode. Both are
+  `nonisolated public static let` now.
+- **Docs.** `SETTINGS_GUIDE.md` and `README.md` now say the NemoChonk context is clamped to the
+  32,768-position provisioned ceiling, not the 1,048,576 architectural declaration.
+
+**The tally at `91efaa9`.** `cd core && cargo test` 42/42; `-O build-for-testing` succeeded;
+21 fast NemoChonk/shared classes 306 executed, 13 skipped, 0 failures; 34 shared-code classes
+624 executed, 2 skipped, 0 failures; opt-in device batch (DeviceParity/DeviceResume/ExpertArena/
+ExpertReuse) 28 executed, 0 failures; VisionGate + ReleaseGate 17 executed, 0 failures;
+StageTiming + ToolTurn 39 executed, 0 failures; `DynaMoETests` 153 executed, 10 skipped,
+1 failure (the pre-existing model-bound `testQwen38FlashNextForward`); `Tools/plan_lint.py` 0
+findings on both plans; `Tools/nemochonk_goldens.py --selftest` ok.
 
 
 ## 5. Verification commands

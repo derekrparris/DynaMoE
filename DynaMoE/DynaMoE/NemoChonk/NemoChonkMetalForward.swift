@@ -249,7 +249,11 @@ nonisolated public enum NemoChonkKernels {
 // MARK: - Device weights
 
 /// One routed expert's packed MXFP4 bank, as a kernel addresses it.
-nonisolated public struct NemoChonkExpertBank: Sendable {
+///
+/// `@unchecked Sendable` because `MTLBuffer` is not marked `Sendable` but is
+/// an immutable reference here: the two buffers are bound read-only by the
+/// graph on its one in-order command queue, and no code mutates them.
+nonisolated public struct NemoChonkExpertBank: @unchecked Sendable {
     public let weight: MTLBuffer
     public let weightOffset: UInt64
     public let scale: MTLBuffer
@@ -735,7 +739,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private let routedInput: MTLBuffer
     private let routedAccum: MTLBuffer
     private let expertPre: MTLBuffer
-    private let expertAct: MTLBuffer
     private let routedNormed: MTLBuffer
     private let routedOut: MTLBuffer
     private let sharedPre: MTLBuffer
@@ -1551,7 +1554,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.routedInput = try slotBuffer(moe.expertLatentDim, "routedInput")
         self.routedAccum = try slotBuffer(moe.expertLatentDim, "routedAccum")
         self.expertPre = try slotBuffer(moe.expertHiddenDim, "expertPre")
-        self.expertAct = try slotBuffer(moe.expertHiddenDim, "expertAct")
         self.routedNormed = try slotBuffer(moe.expertLatentDim, "routedNormed")
         self.routedOut = try slotBuffer(dim, "routedOut")
         self.sharedPre = try slotBuffer(moe.expertHiddenDim, "sharedPre")

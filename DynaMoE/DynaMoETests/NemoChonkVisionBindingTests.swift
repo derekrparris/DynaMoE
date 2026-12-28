@@ -257,6 +257,12 @@ final class NemoChonkVisionBindingTests: XCTestCase {
         let span = NemoChonkVisionSpan(grid: large, range: 1..<7, rows: rows)
         let prompt = [1, 10, 10, 12, 10, 10, 13, 4]
         XCTAssertThrowsError(try NemoChonkVisionPrompt.validate(
+            promptTokenIds: prompt, spans: [span], grids: [small, small],
+            imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
+        )) { error in
+            XCTAssertEqual(error as? NemoChonkVisionError, .spanCountMismatch(spans: 2, ranges: 1))
+        }
+        XCTAssertThrowsError(try NemoChonkVisionPrompt.validate(
             promptTokenIds: prompt, spans: [span], grids: [small],
             imageTokenID: imageToken, breakTokenID: breakToken, endTokenID: endToken
         )) { error in

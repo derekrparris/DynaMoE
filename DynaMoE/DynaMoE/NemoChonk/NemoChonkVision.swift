@@ -492,7 +492,9 @@ nonisolated public enum NemoChonkVisionPrompt {
         imageTokenID: Int, breakTokenID: Int, endTokenID: Int
     ) throws {
         guard spans.count == grids.count else {
-            throw NemoChonkVisionError.spanCountMismatch(spans: spans.count, ranges: grids.count)
+            throw NemoChonkVisionError.spanCountMismatch(
+                spans: grids.count, ranges: spans.count
+            )
         }
         var previousEnd = 0
         for (image, span) in spans.enumerated() {

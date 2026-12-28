@@ -415,8 +415,8 @@ public enum ChatPromptFormatter {
         return calls.isEmpty ? nil : (calls, leading)
     }
 
-    public static let openAIToolCallEchoPrefix = "Function calls made:"
-    public static let anthropicToolCallEchoPrefix = "Tool calls made:"
+    nonisolated public static let openAIToolCallEchoPrefix = "Function calls made:"
+    nonisolated public static let anthropicToolCallEchoPrefix = "Tool calls made:"
 
     /// The reasoning suffix a family's assistant prefix carries when its
     /// reasoning block is open, and when it is empty (opened and immediately
