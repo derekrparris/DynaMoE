@@ -28,51 +28,59 @@ final class ChatKeyboardPolicyTests: XCTestCase {
     // MARK: - Arrow keys
 
     func testPlainArrowsNeverStealTextEditing() {
-        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.numericPad], focus: .composer))
-        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, [.numericPad], focus: .composer))
-        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, focus: .elsewhere))
-        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, focus: .elsewhere))
+        // What AppKit really sends for an arrow key carries `.numericPad` and
+        // `.function`; neither means a modifier was held.
+        let plainArrowFlags: [NSEvent.ModifierFlags] = [[], [.numericPad], [.function, .numericPad]]
+        for flags in plainArrowFlags {
+            XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, flags, focus: .composer))
+            XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, flags, focus: .composer))
+            XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, flags, focus: .elsewhere))
+            XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, flags, focus: .elsewhere))
+        }
     }
 
     func testPlainArrowsScrollOnlyTheFocusedTranscript() {
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, focus: .transcript), .scroll(.lineUp))
-        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, focus: .transcript), .scroll(.lineDown))
-        // The numeric-pad flag rides on every arrow key and must not matter.
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, [.numericPad], focus: .transcript), .scroll(.lineUp))
-        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, [.numericPad], focus: .transcript), .scroll(.lineDown))
+        // The real arrow-key event carries `.function` too -- it marks function
+        // keys in general, not the Fn key -- and must still be a line scroll.
+        let plainArrowFlags: [NSEvent.ModifierFlags] = [[], [.numericPad], [.function, .numericPad]]
+        for flags in plainArrowFlags {
+            XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, flags, focus: .transcript), .scroll(.lineUp))
+            XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, flags, focus: .transcript), .scroll(.lineDown))
+        }
     }
 
     func testCommandArrowsJumpOnlyTheFocusedTranscript() {
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, [.command], focus: .transcript), .scroll(.toTop))
-        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, [.command], focus: .transcript), .scroll(.toBottom))
-        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.command], focus: .composer))
-        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, [.command], focus: .composer))
-        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.command], focus: .elsewhere))
+        // Same flags AppKit adds to a real Cmd+arrow event.
+        let commandArrow: NSEvent.ModifierFlags = [.command, .function, .numericPad]
+        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, commandArrow, focus: .transcript), .scroll(.toTop))
+        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, commandArrow, focus: .transcript), .scroll(.toBottom))
+        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, commandArrow, focus: .composer))
+        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, commandArrow, focus: .composer))
+        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, commandArrow, focus: .elsewhere))
+        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, commandArrow, focus: .elsewhere))
     }
 
-    // MARK: - Fn + arrows
+    // MARK: - Fn + arrows (delivered as Page Up / Page Down)
 
-    func testFunctionArrowsSwitchChatsOutsideTheTranscript() {
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, [.function], focus: .composer), .selectPreviousChat)
-        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, [.function], focus: .composer), .selectNextChat)
-        XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.function], focus: .elsewhere))
-        XCTAssertNil(action(ChatKeyboardPolicy.downArrowKeyCode, [.function], focus: .elsewhere))
+    func testPageKeysSwitchChatsOutsideTheTranscript() {
+        XCTAssertEqual(action(ChatKeyboardPolicy.pageUpKeyCode, focus: .composer), .selectPreviousChat)
+        XCTAssertEqual(action(ChatKeyboardPolicy.pageDownKeyCode, focus: .composer), .selectNextChat)
+        XCTAssertNil(action(ChatKeyboardPolicy.pageUpKeyCode, focus: .elsewhere))
+        XCTAssertNil(action(ChatKeyboardPolicy.pageDownKeyCode, focus: .elsewhere))
     }
 
-    func testFunctionArrowsPageTheFocusedTranscript() {
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, [.function], focus: .transcript), .scroll(.pageUp))
-        XCTAssertEqual(action(ChatKeyboardPolicy.downArrowKeyCode, [.function], focus: .transcript), .scroll(.pageDown))
-        // `.numericPad` also rides on the arrow keys here.
-        XCTAssertEqual(action(ChatKeyboardPolicy.upArrowKeyCode, [.function, .numericPad], focus: .transcript), .scroll(.pageUp))
+    func testPageKeysPageTheFocusedTranscript() {
+        XCTAssertEqual(action(ChatKeyboardPolicy.pageUpKeyCode, focus: .transcript), .scroll(.pageUp))
+        XCTAssertEqual(action(ChatKeyboardPolicy.pageDownKeyCode, focus: .transcript), .scroll(.pageDown))
     }
 
-    func testPageKeysBehaveAsFunctionArrowsWithOrWithoutTheFunctionFlag() {
-        // Apple keyboards translate Fn + ↑/↓ into Page Up / Page Down, and the
-        // translated event does not keep `.function` on every keyboard.
-        let modifiers: [NSEvent.ModifierFlags] = [
-            [], [.function], [.function, .numericPad], [.numericPad]
+    func testPageKeysBehaveTheSameWithOrWithoutTheFlagsAppKitAdds() {
+        // Page Up / Page Down may arrive with `.function` and/or `.numericPad`
+        // set; neither changes what the key means.
+        let pageFlags: [NSEvent.ModifierFlags] = [
+            [], [.numericPad], [.function], [.function, .numericPad]
         ]
-        for flags in modifiers {
+        for flags in pageFlags {
             XCTAssertEqual(action(ChatKeyboardPolicy.pageUpKeyCode, flags, focus: .composer), .selectPreviousChat)
             XCTAssertEqual(action(ChatKeyboardPolicy.pageDownKeyCode, flags, focus: .composer), .selectNextChat)
             XCTAssertEqual(action(ChatKeyboardPolicy.pageUpKeyCode, flags, focus: .transcript), .scroll(.pageUp))
@@ -113,7 +121,6 @@ final class ChatKeyboardPolicyTests: XCTestCase {
             XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.shift], focus: focus))
             XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.control], focus: focus))
             XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.command, .shift], focus: focus))
-            XCTAssertNil(action(ChatKeyboardPolicy.upArrowKeyCode, [.command, .function], focus: focus))
             XCTAssertNil(action(ChatKeyboardPolicy.pageUpKeyCode, [.command], focus: focus))
         }
     }

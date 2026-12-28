@@ -61,11 +61,17 @@ nonisolated enum ChatKeyboardPolicy {
     static let downArrowKeyCode: UInt16 = 125
     static let upArrowKeyCode: UInt16 = 126
 
-    /// The modifiers that change what a key means. `.numericPad` rides on every
-    /// arrow and page key, and `.capsLock` can be on for reasons that have
-    /// nothing to do with navigation, so both are masked away.
+    /// The modifiers that change what a key means. Three flags macOS sets for
+    /// reasons unrelated to what was pressed are masked away:
+    /// - `.numericPad` rides on every arrow and page key;
+    /// - `.capsLock` can be on independently of navigation;
+    /// - `.function` is set on EVERY function key, arrow keys included (they
+    ///   produce `NSUpArrowFunctionKey` and friends), so it cannot be read as
+    ///   "the Fn key is held". Fn + arrow reaches the app as Page Up / Page
+    ///   Down -- macOS translates it before delivery -- which the table below
+    ///   handles by key code.
     private static let meaningfulModifiers: NSEvent.ModifierFlags = [
-        .shift, .control, .option, .command, .function
+        .shift, .control, .option, .command
     ]
 
     /// The action a key press means, or nil when the press belongs to whoever
@@ -90,11 +96,6 @@ nonisolated enum ChatKeyboardPolicy {
 
         case upArrowKeyCode, downArrowKeyCode:
             let isUp = keyCode == upArrowKeyCode
-            if flags == [.function] {
-                // Keyboards that report the Fn key as a modifier on the arrow
-                // itself, rather than translating it to Page Up / Page Down.
-                return functionArrowAction(isUp: isUp, focus: focus)
-            }
             if flags == [.command] {
                 guard focus == .transcript else { return nil }
                 return .scroll(isUp ? .toTop : .toBottom)
@@ -106,20 +107,20 @@ nonisolated enum ChatKeyboardPolicy {
             return nil
 
         case pageUpKeyCode, pageDownKeyCode:
-            // Fn + arrow as the HID system translates it on Apple keyboards.
-            // Accepted with or without `.function`, because the translated event
-            // does not keep that flag on every keyboard.
-            guard flags.isEmpty || flags == [.function] else { return nil }
-            return functionArrowAction(isUp: keyCode == pageUpKeyCode, focus: focus)
+            // Fn + arrow as macOS delivers it (Page Up / Page Down). The
+            // `.function` flag may or may not tag the event and is masked out
+            // above, so only real modifiers can keep it out of this branch.
+            guard flags.isEmpty else { return nil }
+            return pageKeyAction(isUp: keyCode == pageUpKeyCode, focus: focus)
 
         default:
             return nil
         }
     }
 
-    /// Fn + ↑/↓: pages the transcript while it holds focus, and moves the sidebar
-    /// selection everywhere else.
-    private static func functionArrowAction(
+    /// Fn + ↑/↓ (delivered as Page Up / Page Down): pages the transcript while
+    /// it holds focus, and moves the sidebar selection everywhere else.
+    private static func pageKeyAction(
         isUp: Bool,
         focus: ChatKeyboardFocus
     ) -> ChatKeyboardAction? {
