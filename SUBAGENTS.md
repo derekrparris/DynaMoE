@@ -411,14 +411,25 @@ struct AgentBackendTurn {
   non-empty (the spawn path passes an empty list), and the reasoning channel is
   the local families' own convention. A future cloud reasoning switch belongs
   here, not in the request struct.
+- **The reply budget is clamped before sending** with
+  `CloudContextPolicy.replyBudgetResolution` — 20% of the model's context
+  window and its published output limit both bind, and a model with no recorded
+  capacity is held to `unknownWindowReplyCeiling` (16,384) — the same clamp the
+  chat path uses. The per-turn cap is `AgentSampling.default.maxTokens` = 8,192.
+  A provider that still refuses the number with a 400/422 naming `max_tokens` is
+  recovered once: the retry carries the smaller budget, and the named cap is
+  recorded as the model's observed output limit so the next turn does not ask
+  again (mirroring the chat path's reply-budget recovery).
 - Cost from `CloudCostModel`; persisted per run.
 - **No engine lease.** Parallel-safe. Default pool size 3 per provider, global
   fan-out 6.
 - Retries: exactly one, and only for a failure that proves nothing was billed —
-  a transport error the transport reports as unsent, or a `429`. A 4xx never
-  retries. A 5xx never retries either: the transport records `spent: true` for
-  every 5xx (the provider answered, so the prompt may already have run), and a
-  retry can be invoiced a second time for a turn nobody sees.
+  a transport error the transport reports as unsent, or a `429`. A 5xx never
+  retries either: the transport records `spent: true` for every 5xx (the
+  provider answered, so the prompt may already have run), and a retry can be
+  invoiced a second time for a turn nobody sees. A 4xx never retries the same
+  request; the one exception is an output-budget rejection (400/422 naming
+  `max_tokens`), which is retried once with the smaller budget above.
 
 ### LocalAgentBackend
 
@@ -505,9 +516,10 @@ enum AgentApprovalPolicy {
 
 - **Spawn approval** is the primary card. It shows: role, backend and model,
   tool set, working directory, isolation, budgets, and whether the run can
-  write. A read-only LOCAL spawn runs without a card unless it asks for a wall
-  clock above its preset's default; a spawn that sends work off-device always
-  gets one, including in plan mode.
+  write. A read-only LOCAL spawn runs without a card, and a wall clock above
+  the preset default is refused by name at resolution rather than carded (the
+  preset default IS the clamp); a spawn that sends work off-device always gets
+  one, including in plan mode.
 - **Per-call approval** applies to state-changing calls when the policy says
   every change, when the workspace is not isolated, or when an isolated call's
   writes cannot be PROVED to stay inside its worktree. Isolation is a promise
@@ -530,11 +542,13 @@ enum AgentApprovalPolicy {
   retired: `web_fetch`, `web_search` and `subq_decide` are not carded because
   of something the run read. The earlier rationale (closing a prompt-injection
   chain that ended in "read `~/.ssh/id_ed25519`, post it out") was
-  consciously retired with the decision. The write half of containment, a
-  `shell_run`, a `.git` metadata WRITE and `apply_subagent_changes` keep their
-  cards; `subq_decide`'s own approval rules still apply. The legacy canned
-  pipelines (`SubagentManager.SubagentToolExecutor`) still refuse reads outside
-  their working directory by name — that path has no card to raise.
+  consciously retired with the decision. The worker prompts say so: reads
+  anywhere are allowed, and only the write rules stay inside the worktree. The
+  write half of containment, a `shell_run`, a `.git` metadata WRITE and
+  `apply_subagent_changes` keep their cards; `subq_decide`'s own approval rules
+  still apply. The legacy canned pipelines
+  (`SubagentManager.SubagentToolExecutor`) still refuse reads outside their
+  working directory by name — that path has no card to raise.
 - The card is an `ActionApprovalManager` record rendered in the run's INSPECTOR
   (and the run list's approval stack). It is not injected into the coordinator's
   tool timeline: the coordinator is blocked waiting for the tool, so a row there
@@ -631,9 +645,12 @@ from a child is refused by name.
   starve a class that still has capacity. A queued run can be cancelled while
   waiting, and the wait is bounded by `dynamoe_subagent_queue_timeout`
   (default 120 s; every class's ticket is held for its holder's whole life, so
-  admission is floored at 87,000 s — a standard 86,400 s run plus its 600 s
-  approval park — and the configured value can only raise it); a timeout is a refusal
-  that names the class. `AgentSchedulingPriority` keeps all three classes because
+  admission is floored at 87,000 s — a standard 86,400 s run plus the approval
+  park, 600 s by default or `dynamoe_subagent_approval_timeout` when set, capped
+  at 86,400 s — and the configured value can only raise that floor, never lower
+  it); a timeout is a refusal that names the class. The waiter's poll backs off
+  from 20 ms to 1 s while it waits, so a run parked behind a long holder does
+  not spin. `AgentSchedulingPriority` keeps all three classes because
   the scheduler's ordering is written against them, but every spawn resolves to
   `.userRequested`: nothing in the spawn schema or Settings produces
   `.interactive` or `.speculative`, so their arms are ordering vocabulary rather
@@ -686,7 +703,10 @@ Every preset defaults to `AgentBudget`'s own clamps (`maximumSteps = 1_000`,
 and the per-turn reply cap is 8,192 tokens (`AgentSampling.default`). The
 operator wants results rather than hard caps: a run ends on `complete`, a loop
 guard, its context limit or Stop. A spawn's explicit `budget` override still
-wins, clamped to the same maximums.
+wins when it is within the clamps; an override ABOVE a clamp is refused by name
+(`AgentSpawnError.budgetAboveClamp`) rather than carded or silently clamped,
+because every preset already defaults to the clamp and the old wall-clock card
+asked the operator to approve a number the run never received.
 
 Isolation is not preset data: it is the spawn's own argument (`isolation`,
 default none) and a worktree is cut only when the run asks for one and its tool
@@ -992,8 +1012,9 @@ the write-spawn approval rule and the tool schema.
   state-changing, so the operator approves the delegation once with the role and
   tool set in front of them. A read-only LOCAL spawn at its preset's wall clock
   needs no card; a spawn that resolves to cloud (even in plan mode), a legacy
-  Test Runner, an inflated wall clock, or a write-capable tool set gets one, and
-  Turbo still bypasses routine writes.
+  Test Runner, or a write-capable tool set gets one, and Turbo still bypasses
+  routine writes. An inflated wall clock is no longer a card: it is refused by
+  name at resolution (`AgentSpawnError.budgetAboveClamp`).
 - **Per-call approval in a run lives in the Task Manager.** A run's card cannot
   ride the coordinator's tool timeline (the spawning step may already be over),
   so `SubagentApprovalCenter` renders it in the drawer from the same
@@ -1276,6 +1297,7 @@ Append one line per session so the next session knows where work stopped.
 
 | Date | Session | Result |
 |---|---|---|
+| 2026-12-29 | PR #150 review round 1 | **Both majors, both mediums and the nits closed.** **M1:** the worker prompts no longer forbid reads outside the worktree — `workerWorkspaceSection` states the write rule and "Reads anywhere are allowed", and `buildCloudWorkerSystemPrompt`'s `pathRule` is the write rule on both branches, so every line agrees. **M2:** `CloudAgentBackend` now clamps `max_tokens` with `CloudContextPolicy.replyBudgetResolution` (window 20% and published output limit bind; an unrecorded model is held to 16,384) and recovers once from a 400/422 naming `max_tokens` via `replyBudgetRecovery`, recording the named cap; `CloudAgentBackendLogicTests` pins all four. **Med-1:** the approval park in the 87,000 s admission floor now follows `dynamoe_subagent_approval_timeout` (capped at 86,400 s), `dynamoe_subagent_queue_timeout` is documented as raising the floor only, and the waiter's poll backs off from 20 ms to 1 s. **Med-2:** stale comments corrected (`approvalDestination`, `SubagentManager` legacy refusal, `spawnSubagentRequiresApproval`, `AgentScheduler`, `ContentView`, `SettingsSheetView`, `SubagentInspectorView`, `SubagentPR104ReviewFixesTests`). **Nits:** the 86,401 s wall-clock card is replaced by a by-name refusal (`AgentSpawnError.budgetAboveClamp`) because the preset default IS the clamp; `AgentSampling.default.maxTokens` is pinned by the cloud clamp tests; the redundant preset budget fields are documented as the clamps. Tests: 301 executed across 12 suites (2 opt-in skips), 0 failures; 182 more across the Cloud/Store/Projection suites, 0 failures; 46 across the CloudContextPolicy/CloudTurnFailure/CloudChatRequest/CloudTextCompletion suites, 0 failures. |
 | 2026-12-28 | Fine-tune subagents (#127) | **Read approvals removed and budgets raised to the clamps** (operator decisions, asked and answered in this session). **Reads:** `AgentHarness.runScopeDecision` no longer cards a read outside the run's workspace or touching `.git` in any policy, and the egress taint (`runReadOutsideWorkspace`, `egressToolNames`, `runHasReadOutsideWorkspace`) is deleted; `containmentEscapeReason` lost its read variant. Writes, `shell_run`, `.git` writes, `apply_subagent_changes` and `subq_decide` keep their cards; the legacy pipeline containment refusal in `SubagentManager` is unchanged. **Budgets:** every preset and `AgentBudget.standard` default to the clamps (1,000 steps / 10,000,000 completion tokens / 86,400 s); `AgentSampling.default.maxTokens` 2,048 → 8,192; `AgentSchedulerLimits.standardRunLifetimeWithApproval` = 86,400 + 600 = 87,000 s; the coordinator delegation policy gained a "do not ration a subagent's budget" bullet naming those numbers (the `spawn_subagent` schema descriptions are unchanged, per the operator's choice); the spawn card for a wall clock above the preset default is kept. **Tests:** `SubagentLoopTests` now proves out-of-workspace and `.git` reads are cardless in every policy and that egress stays cardless after an out-of-workspace read; `SubagentApprovalCenterTests` lists the remaining containment-escape tools; `AgentSpawnPolicyTests` pins the clamped preset budgets and the 86,401 card boundary; `AgentSchedulerTests` pins the 87,000 s floor; `SubagentEnablementTests` pins the budget bullet on both coordinator prompts. **Docs:** §4, §7, §8, §9 and §12 updated. |
 | 2026-11-20 | PR #104 review round 13 | The clean-defaults blocker, two majors and the should-fix batch. **Blocker: a spawn-approval test read the operator's defaults.** `testAWriteCapableSpawnNeedsApproval` called `spawnSubagentRequiresApproval` without a `backend`, so on a clean domain the decision resolved LEGACY (where only the Test Runner is gated) and both assertions failed; the test (and its read-only twin) now pass `backend: local`, which pins the model-backed tool-set rule. **Major: a cancelled run with no partial was owed by the relay forever.** `cancel` writes a terminal record whose `error` is the stop reason before the loop's partial exists, and the index kept every terminal-unrelayed record, so every later send decoded it (`load(runIds:)` on the main-actor path) and the inspector badged it UNREAD even though the relay's own rule refuses to inject a bare stop reason. `AgentRunRecord.relaySummaryText` is now the ONE definition of owed (terminal, unrelayed, and for a cancelled run only a partial distinct from the stop reason), asked by the store's scan and save hook, both send paths and both inspector badges; a partial that lands later re-adds the record on its own save. **A cancellation's partial is also kept when its record settles**: nothing marks `summaryRelayed` behind the loop's back, so the unwind's write re-opens it. **Major: the preemption relaunch killed a running turn's spinner.** Its `defer` cleared the thinking placeholder unconditionally; it now tracks `launched` like the sibling slot-wait branch. Should-fixes: `testOutcomes` requires a named runner (`ls tests/` no longer reports a passing suite); a wall-clock timeout carries the backend's partial as `AgentLoopError.wallClockExceededAfterPartial` and the loop appends it; a directory-fsync failure AFTER the rename is logged rather than reported as a failed write (so a completed rescue is not treated as undone); a model-supplied `max_wall_clock_seconds` above its preset's default raises the spawn card, so an unattended run cannot hold the single local slot for a budget nobody approved; `SubagentNotifier.withdraw` guards before touching `UNUserNotificationCenter`; inspector totals use the conversation selection and `liveInstance` rather than `allRecords`; `trimRetainedTerminalInstances` waits for the unwind; `WorkspaceIsolation.cleanup` proves the recorded repository owns the worktree before its git commands, and `safeURL` now refuses a path that RESOLVES into `.git` through a symlink (the raw component check could not see it). Tests: `AgentSpawnPolicyTests` pins the budget card, `AgentRunStoreTests` pins owed-vs-settled and the `rescueFailed` branch (injected write fault), `SubagentApprovalCenterTests` exercises the real queue cap through `request`, `SubagentRelayWaitTests` checks the session it asks about, `SubagentLoopTests` switches two tracker sleeps for arrival signals and pins `ls tests/`, `TurnToolMaskTests` restores the sampler/mode it changes, `AgentRunIntegrationTests` asserts the LOCAL ticket and cleans every session it mints. Docs: the `complete` row, the mask-scope description and the `CloudRetryAfter` doc corrected; the `--numstat -z` rename limitation recorded. |
 | 2026-11-20 | PR #104 review round 12 | The queue-identity bug and the apply-card gap, plus the round's nits. **1 — a Stop on a queued fresh send cancelled the PREVIOUS turn's background runs.** `activeAgentTurnId` outlives a finished turn on purpose (its continuations carry it), and it was minted only at the launch — so a fresh send that deferred behind a background turn published `isGeneratingText` with the OLD identity still set, and `stopGeneration` read `stoppedLiveTurn == true` with `activeAgentTurnId == T1` and cancelled R1, destroying work for a send that never launched. The identity is now minted ABOVE both queued-send branches, so a fresh send replaces the stale one before anything can read it; the identity it mints has spawned nothing, so a Stop during the wait cancels the send and no run. §6 records the rule. **2 — the apply tool bound its destination AFTER the card.** The card names the destination branch (resolved from the record's repository root) and the run's REPORTED diff; the tool then re-read the branch at execute time, so a `git checkout` while the card sat open landed the patch on a branch the operator never saw. `ApplySubagentChangesTool.approvalExpectation(arguments:)` resolves that branch and both `ContentView` turn loops pin it next to the SubQ endpoint; `executeTool(approvedApplyDestination:)` binds it as `$pinnedDestination` and `execute` verifies the CARD's branch. The PATCH digest stays execute-time on purpose and says why: the card previews `record.report?.diff` (bounded, possibly truncated), not a live snapshot, so a card-time digest would bind bytes that were never displayed. A headless caller raises no card, pins nothing, and resolves the branch exactly as before. Tests: `testTheApplyToolBindsTheDestinationTheCardDisplayed` (pins `main`, checks out `other`, asserts the refusal names both and nothing is written) and `testEveryPathReadToolNamesItsOwnDestination`. Nits: `approvalDestination` now matches every `pathReadToolNames` entry, so `lint_diagnostics`/`git_diff`/`git_status` name the escaped path instead of the sandbox; `AgentRunStore.loadAll` dedups on the FILE's modification date (the rule `loadAny`/`existingRecordURL` already used) because a rescued already-terminal run keeps a bit-identical `completedAt`, so the old `sortDate` dedup fell back to directory order; `clearableRuns`/`liveInstances` (inspector) and `clearCompleted` (manager) drop the `sessionId == nil ||` short-circuit so the confirmation's count, the store's selection and the in-memory removal agree; the two contradictory comments (`sessionCloudCostCeiling`, the apply tool's nil-session guard) now say what the code does; four `NSLock` sites in `SubagentManager`'s async methods moved into synchronous helpers, `synthesized` is read back from the mutation's answer instead of a captured `@Sendable` var, `tokenize` is awaited instead of called from `Task.detached`, the tool-call delimiters and `executingInRunScope` are `nonisolated`, and `AgentSchedulerTests`' never-mutated `var` is a `let`. |

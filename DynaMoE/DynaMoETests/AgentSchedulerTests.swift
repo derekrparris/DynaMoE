@@ -59,6 +59,57 @@ final class AgentSchedulerTests: XCTestCase {
         XCTAssertEqual(limits.queueTimeout(for: .local), 100_000, "the configured value can raise the wait")
     }
 
+    /// The approval park the floor covers follows the same
+    /// `dynamoe_subagent_approval_timeout` key the approval center reads, capped
+    /// at the 86,400 s the approval center itself caps at, so raising the
+    /// approval timeout also raises the admission floor.
+    func testTheApprovalParkFollowsTheConfiguredApprovalTimeout() {
+        let name = "dynamoe-tests-scheduler-approval-park-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 600)
+        defaults.set(1_800.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 1_800)
+        let configured = AgentSchedulerLimits.configured(defaults: defaults)
+        XCTAssertEqual(
+            configured.queueTimeout(for: .local),
+            TimeInterval(AgentBudget.maximumWallClockSeconds) + 1_800,
+            "a raised approval timeout raises the admission floor too"
+        )
+        defaults.set(1_000_000.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            86_400,
+            "the park is capped at the approval center's own 86,400 s ceiling"
+        )
+        defaults.set(-5.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            600,
+            "a broken value falls back to the 600 s default"
+        )
+    }
+
+    /// The poll backs off from the base interval to the cap with the time
+    /// waited, so a waiter parked behind a 24 h holder does not spin at 20 ms.
+    func testTheQueuePollBacksOffToItsCap() {
+        XCTAssertEqual(
+            AgentScheduler.pollDelay(waited: 0, base: 20_000_000, maximum: 1_000_000_000),
+            20_000_000
+        )
+        XCTAssertGreaterThan(
+            AgentScheduler.pollDelay(waited: 10, base: 20_000_000, maximum: 1_000_000_000),
+            20_000_000,
+            "a waiter parked for ten seconds sleeps longer than the base interval"
+        )
+        XCTAssertEqual(
+            AgentScheduler.pollDelay(waited: 3_600, base: 20_000_000, maximum: 1_000_000_000),
+            1_000_000_000,
+            "a waiter parked for an hour is capped at one second"
+        )
+    }
+
     /// A released ticket is gone: the admission cap is what a later spawn
     /// waits on, so a ticket that outlived its run would silently shrink the
     /// class's capacity. Release is idempotent (a defer plus a cancel path can

@@ -2689,6 +2689,36 @@ final class SubagentLoopTests: XCTestCase {
         )
     }
 
+    /// Reads are cardless in every policy, so no worker prompt may tell the
+    /// model to keep reads inside its worktree or never to touch the
+    /// coordinator's main repository. The write rules stay.
+    func testWorkerPromptsAllowReadsOutsideTheWorktree() throws {
+        let worktree = URL(fileURLWithPath: "/tmp/dynamoe-worktree-test", isDirectory: true)
+        let repoRoot = URL(fileURLWithPath: "/tmp/dynamoe-main-repo", isDirectory: true)
+        let harness = AgentHarness.makeRunScoped()
+        try harness.configureRunScope(
+            runId: UUID(),
+            toolNames: ["file_write", "file_read", "complete"],
+            workingDirectory: worktree,
+            mode: .code,
+            approvalPolicy: .spawnOnly,
+            workspaceIsolated: true,
+            workspaceRepositoryRoot: repoRoot,
+            workspaceBranch: "dynamoe/agent/test-branch",
+            approvalHandler: nil
+        )
+
+        let localPrompt = harness.buildWorkerSystemPrompt(baseSystem: "", role: "Implementer", mode: .code)
+        let cloudPrompt = harness.buildCloudWorkerSystemPrompt(baseSystem: "", role: "Implementer", mode: .code)
+        for prompt in [localPrompt, cloudPrompt] {
+            XCTAssertTrue(prompt.contains("Reads anywhere are allowed"), prompt)
+            XCTAssertFalse(prompt.contains("Keep every file read"), prompt)
+            XCTAssertFalse(prompt.contains("Never pass paths under the coordinator's main repository"), prompt)
+            XCTAssertTrue(prompt.contains("Do NOT write paths under the coordinator's main repository"), prompt)
+            XCTAssertTrue(prompt.contains("only files inside the worktree are part of your diff"), prompt)
+        }
+    }
+
     func testIsolatedEscapeCardNamesWorktreeAndMainRepositoryWarning() async throws {
         let worktree = try makeWorkspace()
         let repoRoot = try makeWorkspace()

@@ -342,7 +342,9 @@ struct SettingsSheetView: View {
 
             subagentSettingRow("Concurrency") {
                 // The engine is single-flight, so a local permit above one only
-                // queues runs at the engine until their 120 s wait expires.
+                // queues runs at the engine until their admission wait expires
+                // (the 87,000 s floor, or dynamoe_subagent_queue_timeout when
+                // that is higher).
                 Text("Local 1 (one engine turn at a time)")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)

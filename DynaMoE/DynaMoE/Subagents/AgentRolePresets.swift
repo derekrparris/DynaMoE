@@ -78,6 +78,10 @@ nonisolated enum AgentRolePresetCatalog {
     /// with hard caps on subagents and wants results: a run should end on
     /// `complete`, a loop guard, its context limit or Stop, not on a preset's
     /// arbitrary number. The clamps still bound a model-supplied override.
+    ///
+    /// The three budget fields on `AgentPresetDefinition` are kept so a
+    /// preset can still be given its own numbers later; today they are the
+    /// clamps for every preset.
     private static func defaultDefinition(
         preset: AgentRolePreset,
         toolNames: [String]

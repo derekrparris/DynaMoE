@@ -47,6 +47,12 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             defer { lock.unlock() }
             return calls.map(\.1)
         }
+
+        var maxTokens: [Int?] {
+            lock.lock()
+            defer { lock.unlock() }
+            return calls.map(\.3.maxTokens)
+        }
     }
 
     private final class ScriptedService: CloudChatServicing, @unchecked Sendable {
@@ -84,7 +90,10 @@ final class CloudAgentBackendLogicTests: XCTestCase {
         openAIBaseURL: URL(string: "https://example.invalid/v1")!
     )
 
-    private static func backend(script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void)
+    private static func backend(
+        script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void,
+        defaults: UserDefaults = .standard
+    )
         -> (CloudAgentBackend, RequestRecorder)
     {
         let recorder = RequestRecorder()
@@ -93,22 +102,33 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             provider: provider,
             providerModelId: "test-model",
             client: client,
-            displayName: "Test Model"
+            displayName: "Test Model",
+            defaults: defaults
         )
         return (backend, recorder)
+    }
+
+    private func scratchDefaults() -> UserDefaults {
+        let name = "dynamoe-tests-cloud-backend-budget-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: name)
+        }
+        return defaults
     }
 
     private static func request(
         messages: [AgentBackendMessage] = [.user("hello")],
         tools: [ToolDefinition] = [],
-        onDelta: (@Sendable (String, Bool) -> Void)? = nil
+        onDelta: (@Sendable (String, Bool) -> Void)? = nil,
+        maxTokens: Int = 128
     ) -> AgentBackendRequest {
         AgentBackendRequest(
             systemPrompt: "you are a worker",
             messages: messages,
             tools: tools,
             sampling: .default,
-            maxTokens: 128,
+            maxTokens: maxTokens,
             stopSequences: [],
             thinking: false,
             sessionId: UUID(),
@@ -448,6 +468,102 @@ final class CloudAgentBackendLogicTests: XCTestCase {
         _ = try await backend.runTurn(Self.request(tools: [tool]))
         XCTAssertEqual(recorder.tools.first.flatMap { $0 }?.first?.function.name, "file_read")
         XCTAssertEqual(recorder.count, 1)
+    }
+
+    // MARK: - Reply budget
+
+    /// `AgentSampling.default.maxTokens` is 8,192, which is above the output
+    /// cap of some cloud models and above the whole window of a few. The
+    /// backend clamps the reply budget the same way the chat path does
+    /// (`CloudContextPolicy.replyBudgetResolution`) so a model with a smaller
+    /// published cap never receives a 400 for a number it never published.
+    func testTheReplyBudgetIsClampedToTheModelsPublishedOutputLimit() async throws {
+        XCTAssertEqual(AgentSampling.default.maxTokens, 8_192)
+        let defaults = scratchDefaults()
+        CloudContextPolicy.recordObservedOutputLimit(
+            4_096,
+            forModelId: "test-model",
+            providerId: Self.provider.id,
+            defaults: defaults
+        )
+        let (backend, recorder) = Self.backend(script: { _, continuation in
+            continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            continuation.finish()
+        }, defaults: defaults)
+        _ = try await backend.runTurn(Self.request(maxTokens: AgentSampling.default.maxTokens))
+        XCTAssertEqual(
+            recorder.maxTokens,
+            [4_096],
+            "the request must carry the model's published output limit, not the raw 8,192"
+        )
+    }
+
+    /// A recorded context window binds at 20% of the window even when no
+    /// output limit was published.
+    func testTheReplyBudgetIsClampedToAFifthOfTheModelsWindow() async throws {
+        let defaults = scratchDefaults()
+        CloudContextPolicy.setOverride(
+            model: "test-model",
+            window: 16_000,
+            providerId: Self.provider.id,
+            defaults: defaults
+        )
+        let (backend, recorder) = Self.backend(script: { _, continuation in
+            continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            continuation.finish()
+        }, defaults: defaults)
+        _ = try await backend.runTurn(Self.request(maxTokens: 8_192))
+        XCTAssertEqual(
+            recorder.maxTokens,
+            [3_200],
+            "20% of a 16,000-token window is 3,200, and that is what the request may carry"
+        )
+    }
+
+    /// A model with no recorded capacity is held to the conservative ceiling
+    /// rather than sent an arbitrary number.
+    func testAnUnrecordedModelIsHeldToTheUnknownWindowCeiling() async throws {
+        let defaults = scratchDefaults()
+        let (backend, recorder) = Self.backend(script: { _, continuation in
+            continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            continuation.finish()
+        }, defaults: defaults)
+        _ = try await backend.runTurn(Self.request(maxTokens: 100_000))
+        XCTAssertEqual(
+            recorder.maxTokens,
+            [CloudContextPolicy.unknownWindowReplyCeiling],
+            "with no capacity evidence the reply budget is capped at the conservative ceiling"
+        )
+    }
+
+    /// A 400 that names `max_tokens` and a lower limit recovers once: the turn
+    /// is retried with the smaller budget, and the named cap is recorded so the
+    /// next turn does not ask again.
+    func testAProviderOutputBudgetRejectionIsRetriedWithASmallerBudget() async throws {
+        let defaults = scratchDefaults()
+        let (backend, recorder) = Self.backend(script: { attempt, continuation in
+            if attempt == 1 {
+                continuation.yield(.failed(.httpStatus(
+                    code: 400,
+                    summary: "max_tokens: 8192 > 4096, which is the maximum allowed for this model"
+                )))
+            } else {
+                continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            }
+            continuation.finish()
+        }, defaults: defaults)
+        let turn = try await backend.runTurn(Self.request(maxTokens: 8_192))
+        XCTAssertEqual(turn.text, "ok")
+        XCTAssertEqual(recorder.maxTokens, [8_192, 4_096], "the retry carries the provider's named cap")
+        XCTAssertEqual(
+            CloudContextPolicy.observedLimit(
+                forModelId: "test-model",
+                providerId: Self.provider.id,
+                defaults: defaults
+            )?.maxOutput,
+            4_096,
+            "the named cap is recorded for the next turn"
+        )
     }
 
     // MARK: - Preferred-model resolution

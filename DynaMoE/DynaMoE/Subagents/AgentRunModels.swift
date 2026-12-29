@@ -112,11 +112,14 @@ nonisolated public struct AgentBudget: Codable, Equatable, Sendable {
         maxCostUSD: nil
     )
 
-    /// Model-supplied overrides are clamped into these bounds at resolution.
-    /// A huge `max_wall_clock_seconds` traps the loop's nanosecond conversion
-    /// and takes the app down; a runaway `max_steps` or token budget outlives
-    /// every real task. Clamping keeps the spawn's promise bounded without
-    /// refusing the spawn over a number the model inflated.
+    /// Model-supplied overrides are bounded by these clamps. A huge
+    /// `max_wall_clock_seconds` traps the loop's nanosecond conversion and
+    /// takes the app down; a runaway `max_steps` or token budget outlives
+    /// every real task. `AgentSpawnResolver.resolve` refuses an override ABOVE
+    /// one of them by name (`AgentSpawnError.budgetAboveClamp`) rather than
+    /// clamping it, because every preset already defaults to the clamp;
+    /// `AgentRolePresetCatalog.budget` still folds any other caller's number
+    /// into these bounds.
     static let maximumSteps = 1_000
     static let maximumCompletionTokens = 10_000_000
     static let maximumWallClockSeconds = 86_400

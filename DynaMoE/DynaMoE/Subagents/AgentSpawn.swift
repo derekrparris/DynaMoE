@@ -28,6 +28,11 @@ nonisolated enum AgentSpawnError: LocalizedError, Equatable {
     case sessionCloudBudgetExhausted(spent: Double, ceiling: Double)
     case sessionCloudBudgetExceeded(requested: Double, remaining: Double, ceiling: Double)
     case invalidBudgetOverride(String)
+    /// A spawn asked for more than `AgentBudget`'s own clamp for a budget field.
+    /// The preset default IS the clamp, so an override above it would be
+    /// silently clamped back to the same number; refusing it by name is
+    /// honest about what the run would have received.
+    case budgetAboveClamp(field: String, requested: Int, maximum: Int)
 
     var errorDescription: String? {
         switch self {
@@ -74,6 +79,8 @@ nonisolated enum AgentSpawnError: LocalizedError, Equatable {
             )
         case .invalidBudgetOverride(let detail):
             return "The spawn's budget was refused: \(detail) The run was not started."
+        case .budgetAboveClamp(let field, let requested, let maximum):
+            return "This spawn asks for \(field) \(requested), above the maximum of \(maximum). Every preset already defaults to that maximum, so omit the field (or use \(maximum)). The run was not started."
         }
     }
 }
@@ -246,6 +253,32 @@ enum AgentSpawnResolver {
             guard ceiling.isFinite, ceiling > 0 else {
                 throw AgentSpawnError.invalidBudgetOverride(
                     "max_cost_usd must be a finite dollar amount greater than 0; '\(ceiling)' cannot be enforced as a ceiling."
+                )
+            }
+        }
+        // A budget above the clamp is refused by name rather than carded: the
+        // preset default IS the clamp, so the card asked the operator to
+        // approve a number the run would never receive.
+        if let overrides = request.budgetOverrides {
+            if let value = overrides.maxSteps, value > AgentBudget.maximumSteps {
+                throw AgentSpawnError.budgetAboveClamp(
+                    field: "max_steps",
+                    requested: value,
+                    maximum: AgentBudget.maximumSteps
+                )
+            }
+            if let value = overrides.maxCompletionTokens, value > AgentBudget.maximumCompletionTokens {
+                throw AgentSpawnError.budgetAboveClamp(
+                    field: "max_completion_tokens",
+                    requested: value,
+                    maximum: AgentBudget.maximumCompletionTokens
+                )
+            }
+            if let value = overrides.maxWallClockSeconds, value > AgentBudget.maximumWallClockSeconds {
+                throw AgentSpawnError.budgetAboveClamp(
+                    field: "max_wall_clock_seconds",
+                    requested: value,
+                    maximum: AgentBudget.maximumWallClockSeconds
                 )
             }
         }

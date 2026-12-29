@@ -270,26 +270,25 @@ final class AgentSpawnPolicyTests: XCTestCase {
         ))
     }
 
-    func testAModelChosenWallClockPastThePresetDefaultNeedsACard() {
-        // A read-only LOCAL spawn is otherwise routine: no write tools, no
-        // off-device work. A model-chosen wall clock above the preset's
-        // default is not routine: the local engine is single-flight and a
-        // scheduler ticket is held for the run's whole life, so one unattended
-        // run blocks every later local spawn for the queue's admission budget
-        // with nothing the operator ever saw behind it.
+    /// Every preset defaults to the wall-clock clamp (86,400 s), so a value
+    /// above it is not a budget anyone can receive: `AgentRolePresetCatalog`
+    /// would clamp it back to 86,400 s. The old spawn card asked the operator
+    /// to approve 86,401 s while the run got 86,400 s, so the resolver now
+    /// refuses an over-clamp override by name instead.
+    func testAModelChosenWallClockPastTheClampIsRefusedNotCarded() async {
         let excessive: [String: Any] = [
             "role": "Codebase Researcher",
             "task_description": "look",
             "backend": "local",
             "budget": ["max_wall_clock_seconds": 86_401]
         ]
-        XCTAssertTrue(
+        XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: excessive, mode: .code),
-            "the card is where a budget past the preset's default becomes the operator's choice"
+            "an over-clamp wall clock is refused by name, so there is no card to raise"
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: excessive, mode: .plan),
-            "a plan-mode local run still holds the single engine for its whole budget"
+            "plan mode refuses it the same way, so it needs no card either"
         )
         let within: [String: Any] = [
             "role": "Codebase Researcher",
@@ -301,6 +300,30 @@ final class AgentSpawnPolicyTests: XCTestCase {
             AgentHarness.spawnSubagentRequiresApproval(arguments: within, mode: .code),
             "the preset's own default (the wall-clock clamp) is the unattended bound, so it needs no card"
         )
+        do {
+            _ = try await AgentSpawnResolver.resolve(
+                AgentSpawnRequest(
+                    role: "Codebase Researcher",
+                    taskDescription: "look",
+                    explicitToolNames: ["file_read"],
+                    budgetOverrides: AgentBudgetOverrides(maxWallClockSeconds: 86_401),
+                    workingDirectory: workingDirectory
+                ),
+                runId: UUID(),
+                sessionId: UUID(),
+                defaults: UserDefaults(suiteName: "dynamoe-tests-spawn-over-clamp-\(UUID().uuidString)")!
+            )
+            XCTFail("resolve must refuse a wall clock above the clamp")
+        } catch {
+            XCTAssertEqual(
+                error as? AgentSpawnError,
+                .budgetAboveClamp(
+                    field: "max_wall_clock_seconds",
+                    requested: 86_401,
+                    maximum: AgentBudget.maximumWallClockSeconds
+                )
+            )
+        }
     }
 
     func testAReadOnlySpawnThatForcesCloudNeedsAnOffDeviceCard() {

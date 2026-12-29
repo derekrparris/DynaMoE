@@ -11,22 +11,72 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
     let descriptor: AgentBackendDescriptor
     private let client: CloudChatClient
     private let providerModelId: String
+    private let providerId: String
     private let pricing: CloudPricing?
+    /// The UserDefaults domain the reply-budget clamps read and the provider's
+    /// published output limit is recorded in. Injected so a test can pin the
+    /// clamped `max_tokens` without touching the operator's real defaults.
+    private let defaults: UserDefaults
 
     init(
         provider: CloudProvider,
         providerModelId: String,
         client: CloudChatClient,
-        displayName: String? = nil
+        displayName: String? = nil,
+        defaults: UserDefaults = .standard
     ) {
         self.client = client
         self.providerModelId = providerModelId
+        self.providerId = provider.id
+        self.defaults = defaults
         self.pricing = CloudPricingStore.pricing(forModel: providerModelId, providerId: provider.id)
         self.descriptor = AgentBackendDescriptor(
             kind: .cloud,
             providerId: provider.id,
             modelId: providerModelId,
             displayName: displayName ?? CloudModelRegistry.defaultDisplayName(provider: provider, providerModelId: providerModelId)
+        )
+    }
+
+    /// The reply budget this turn may carry, clamped to what the model can
+    /// take.
+    ///
+    /// `AgentSampling.default.maxTokens` is 8,192, which is above the output
+    /// cap of some models and above the whole window of a few. The chat path
+    /// clamps the same way before sending
+    /// (`CloudContextPolicy.replyBudgetResolution`), but this backend used to
+    /// pass the request's number straight through, so a cloud model with a
+    /// smaller cap answered a 400 the run could not recover from. The model's
+    /// own published output limit and 20% of its context window both bind,
+    /// and a model with no recorded capacity is held to
+    /// `unknownWindowReplyCeiling` rather than sent an arbitrary number.
+    func resolvedReplyBudget(for requested: Int) -> CloudContextPolicy.ReplyBudget {
+        let window = CloudContextPolicy.window(
+            forModelId: providerModelId,
+            providerId: providerId,
+            defaults: defaults
+        )
+        let outputLimit = CloudContextPolicy.observedLimit(
+            forModelId: providerModelId,
+            providerId: providerId,
+            defaults: defaults
+        )?.maxOutput
+        return CloudContextPolicy.replyBudgetResolution(
+            requested: requested,
+            window: window,
+            outputLimit: outputLimit
+        )
+    }
+
+    /// Records an output cap the provider named in a rejection, so the next
+    /// turn of this run (and every later run) asks for a number the model
+    /// accepts instead of discovering it again.
+    func recordOutputLimit(_ limit: Int) {
+        CloudContextPolicy.recordObservedOutputLimit(
+            limit,
+            forModelId: providerModelId,
+            providerId: providerId,
+            defaults: defaults
         )
     }
 
@@ -60,6 +110,9 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
 
     @concurrent func runTurn(_ request: AgentBackendRequest) async throws -> AgentBackendTurn {
         var attempt = 0
+        var transportRetries = 0
+        var didRetryWithSmallerOutputBudget = false
+        var activeBudget = resolvedReplyBudget(for: request.maxTokens)
         while true {
             attempt += 1
             // Every attempt gets its own receipt. A failure or a Stop can end
@@ -85,11 +138,12 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                 if attempt > 1 {
                     streamed.onDelta = nil
                 }
-                return try await performTurn(streamed, receipt: receipt)
+                return try await performTurn(streamed, maxTokens: activeBudget.effective, receipt: receipt)
             } catch let failure as CloudTurnFailure
-                where attempt < 2
+                where transportRetries < 1
                     && !receipt.streamedAnything
                     && Self.isRetryable(failure, spentRequest: receipt.spentRequest) {
+                transportRetries += 1
                 Self.recordSpentUsage(receipt, pricing: pricing, into: request.usageLedger)
                 await Self.backoffBeforeRetry(failure, receipt: receipt)
                 // A cancelled run does not retry: `backoffBeforeRetry` returns
@@ -98,6 +152,29 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                 if Task.isCancelled { throw AgentBackendError.cancelled }
                 continue
             } catch let failure as CloudTurnFailure {
+                // An over-large `max_tokens` is recoverable, mirroring the
+                // chat path (`ContentView.swift`'s reply-budget recovery): a
+                // provider can refuse a number its catalog never published.
+                // Lower the reply budget once and retry this turn with it;
+                // when the provider names the cap it is recorded as the
+                // model's observed output limit, so the later steps of this
+                // run and every later run clamp to it without asking again.
+                if !didRetryWithSmallerOutputBudget,
+                   !receipt.streamedAnything,
+                   case .httpStatus(let code, let summary) = failure,
+                   code == 400 || code == 422,
+                   let recovery = CloudContextPolicy.replyBudgetRecovery(
+                       afterRejectionOf: activeBudget,
+                       body: summary
+                   ) {
+                    didRetryWithSmallerOutputBudget = true
+                    activeBudget = recovery.budget
+                    if let published = recovery.publishedLimit {
+                        recordOutputLimit(published)
+                    }
+                    Self.recordSpentUsage(receipt, pricing: pricing, into: request.usageLedger)
+                    continue
+                }
                 Self.recordSpentUsage(receipt, pricing: pricing, into: request.usageLedger)
                 throw Self.agentError(from: failure)
             } catch {
@@ -126,6 +203,7 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
 
     private func performTurn(
         _ request: AgentBackendRequest,
+        maxTokens: Int,
         receipt: CloudTurnReceipt
     ) async throws -> AgentBackendTurn {
         // A Stop between two steps cancels the run's task; without this the
@@ -144,7 +222,7 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
             temperature: request.sampling.temperature,
             topP: request.sampling.topP,
             presencePenalty: nil,
-            maxTokens: request.maxTokens,
+            maxTokens: maxTokens,
             stop: request.stopSequences.isEmpty ? nil : request.stopSequences,
             sessionKey: CloudSessionKey.hashed(request.sessionId)
         )

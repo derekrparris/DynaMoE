@@ -296,9 +296,9 @@ struct SubagentInspectorView: View {
     }
 
     /// The conversation's cost and usage at a glance. A run's cost is only
-    /// meaningful in aggregate (one web search costs less than a reviewer's
-    /// forty steps), so this is the dashboard the design doc asks for without a
-    /// second window to keep in sync with the list.
+    /// meaningful in aggregate (one web search costs less than a whole
+    /// reviewer run), so this is the dashboard the design doc asks for without
+    /// a second window to keep in sync with the list.
     private var usageStrip: some View {
         let totals = sessionTotals
         return HStack(spacing: 16) {

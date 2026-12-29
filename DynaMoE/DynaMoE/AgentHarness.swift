@@ -4693,8 +4693,10 @@ public final class AgentHarness {
     /// A run-scoped read of any path is cardless (the operator's decision: a
     /// subagent handed a review or analysis task must not stop on an approval
     /// screen every time it opens a file). The set is still load-bearing for
-    /// `approvalDestination` (which names the path a card is about) and for
-    /// the legacy canned-pipeline containment refusal in `SubagentManager`.
+    /// `approvalDestination` (which names the path a card would be about) and
+    /// for the legacy canned-pipeline containment refusal in `SubagentManager`.
+    /// The comments on the members below describe the original reason each
+    /// tool joined the set; they are kept as history.
     static let pathReadToolNames: Set<String> = [
         "file_read", "find_files", "grep_search", "find_symbol_definition", "find_references",
         // Same `path` argument and the same `resolvePath` call as `file_read`:
@@ -5385,9 +5387,11 @@ public final class AgentHarness {
     /// operator makes once, with the role, backend and tool set in front of
     /// them, rather than a stream of per-call cards they cannot attribute to a
     /// background run. A read-only LOCAL spawn, and any local spawn in plan
-    /// mode, runs without a card, unless it asks for a wall-clock budget above
-    /// its preset's default, which is the one unattended number that can hold
-    /// the single local engine for hours.
+    /// mode, runs without a card: every preset defaults to the wall-clock clamp
+    /// (86,400 s), so a wall clock above the preset default is above the clamp
+    /// and `AgentRolePresetCatalog.budget` would clamp it back to 86,400 s. The
+    /// spawn resolver refuses such a value by name instead of carding it
+    /// (`AgentSpawnError.budgetAboveClamp`), so there is no card to raise here.
     ///
     /// Plan mode is not a blanket exemption. Its write tools are withheld, but
     /// the READ tools stay available, so a run that works off-device uploads
@@ -5401,14 +5405,12 @@ public final class AgentHarness {
         defaults: UserDefaults = .standard
     ) -> Bool {
         if mode == .plan {
-            // Plan mode's local runs are read-only, but they still hold the
-            // single local engine for their whole budget, so an inflated
-            // wall clock is carded here too. Legacy pipelines do not run the
-            // model loop and never hold that engine, so their budget is not a
-            // reason for a card.
+            // Plan mode's local runs are read-only and hold the single local
+            // engine for their whole budget, but every preset's default is
+            // already the wall-clock clamp, so there is no larger wall clock
+            // left to card: the resolver refuses an over-clamp value by name.
             if spawnResolvesToCloud(arguments: arguments, defaults: defaults) { return true }
-            let selection = SpawnSubagentTool.backendSelection(from: arguments, defaults: defaults)
-            return selection.modelBacked && requestsWallClockAbovePresetDefault(arguments)
+            return false
         }
         // Sending a run off-device is a decision the operator makes in
         // Settings or on a card that says so. A read-only run is still a run:
@@ -5429,40 +5431,18 @@ public final class AgentHarness {
             role: arguments["role"] as? String ?? ""
         )
         let definition = AgentRolePresetCatalog.definition(for: preset)
-        // A WALL-CLOCK BUDGET THE MODEL CHOSE is a decision the operator makes.
-        // The local engine is single-flight and a scheduler ticket is held for
-        // the run's WHOLE life, so one unattended 24 h run blocks every later
-        // local spawn for the queue's whole admission budget, a wait nothing
-        // the operator ever saw can justify. The preset's own default is the
-        // unattended bound; above it the card appears with the number on it.
-        if requestsWallClockAbovePresetDefault(arguments) { return true }
+        // The wall-clock card is gone: every preset defaults to the wall-clock
+        // clamp (86,400 s), so any value above it would be clamped back to the
+        // same number and the card asked the operator to approve a budget the
+        // run never receives. `AgentSpawnResolver.resolve` refuses an
+        // over-clamp override by name instead
+        // (`AgentSpawnError.budgetAboveClamp`), so an inflated wall clock
+        // cannot become an unattended run at all.
         let explicit = ((arguments["allowed_tools"] as? [String]) ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let intended = explicit.isEmpty ? definition.toolNames : explicit
         return !Set(intended).isDisjoint(with: AgentToolSurface.writeCapable)
-    }
-
-    /// Whether a spawn asked for more wall clock than its preset's default.
-    /// The number is read the same way `budgetOverrides` reads it, so the
-    /// approval decision and the budget the run actually gets cannot disagree.
-    private static func requestsWallClockAbovePresetDefault(_ arguments: [String: Any]) -> Bool {
-        guard let requested = requestedWallClockSeconds(from: arguments) else { return false }
-        let preset = AgentRolePresetCatalog.preset(
-            named: arguments["preset"] as? String,
-            role: arguments["role"] as? String ?? ""
-        )
-        return requested > AgentRolePresetCatalog.definition(for: preset).maxWallClockSeconds
-    }
-
-    /// The `budget.max_wall_clock_seconds` a spawn asked for, if it named one.
-    /// Read the same way `budgetOverrides` reads it, so the approval decision
-    /// and the budget the run actually gets cannot disagree about the number.
-    private static func requestedWallClockSeconds(from arguments: [String: Any]) -> Int? {
-        guard let budget = arguments["budget"] as? [String: Any] else { return nil }
-        if let value = budget["max_wall_clock_seconds"] as? Int { return value }
-        if let value = budget["max_wall_clock_seconds"] as? NSNumber { return value.intValue }
-        return nil
     }
 
     /// Steering a running legacy Test Runner executes shell commands extracted
@@ -6271,9 +6251,10 @@ public final class AgentHarness {
                 lines.append("Worktree branch: \(branch)")
             }
             lines.append("All relative paths in tool calls resolve against this worktree.")
-            lines.append("- Keep every file read, write, edit, and git call inside \(workspace.path) (use relative paths from the repository root, or absolute paths under \(workspace.path)).")
+            lines.append("- Keep every file write, edit, and git call inside \(workspace.path) (use relative paths from the repository root, or absolute paths under \(workspace.path)).")
+            lines.append("- Reads anywhere are allowed, but only files inside the worktree are part of your diff.")
             if let repoRoot = workspaceRepositoryRoot {
-                lines.append("- Do NOT write paths under the coordinator's main repository (\(repoRoot.path)): a write there escapes your isolated worktree, triggers a containment-escape approval prompt, and leaves the worktree empty. Reads anywhere are allowed, but only files inside the worktree are part of your diff.")
+                lines.append("- Do NOT write paths under the coordinator's main repository (\(repoRoot.path)): a write there escapes your isolated worktree, triggers a containment-escape approval prompt, and leaves the worktree empty.")
             }
             return lines.joined(separator: "\n") + "\n\n"
         }
@@ -6492,9 +6473,11 @@ public final class AgentHarness {
         let pathRule: String
         if isRunScoped, let workspace = defaultWorkingDirectory {
             if isWorkspaceIsolated {
-                pathRule = "- Prefer relative paths (which resolve inside your worktree \(workspace.path)) or absolute paths under \(workspace.path). Never pass paths under the coordinator's main repository."
+                // The workspace section above already says reads anywhere are
+                // allowed; this line is the WRITE rule only.
+                pathRule = "- Write with relative paths (which resolve inside your worktree \(workspace.path)) or absolute paths under \(workspace.path). Never write paths under the coordinator's main repository."
             } else {
-                pathRule = "- Use relative paths (resolved against \(workspace.path)) or absolute paths inside \(workspace.path)."
+                pathRule = "- Write with relative paths (resolved against \(workspace.path)) or absolute paths inside \(workspace.path). Reads anywhere are allowed."
             }
         } else {
             pathRule = "- Use absolute paths."
@@ -8926,11 +8909,15 @@ public final class AgentHarness {
     /// where a call leaves the sandbox. Rendering the sandbox for an absolute
     /// path outside it told the operator the opposite of what is at stake.
     ///
-    /// The path readers are matched through `pathReadToolNames` rather than a
-    /// second hand-written list: the three that array gained later
-    /// (`lint_diagnostics`, `git_diff`, `git_status`) raise a containment card
-    /// on the same `path` argument and were still naming the sandbox on it,
-    /// which is the one thing this function exists to stop.
+    /// Reads no longer raise a card in a subagent run (the read-containment
+    /// card was retired, operator decision 2026-12-28), so the
+    /// `pathReadToolNames` branch is a defensive mapping with no production
+    /// caller that can reach it: `SubagentApprovalCenter.confirmation` is the
+    /// only production caller of this function, and no read tool can produce
+    /// an `ask` any more. The branch stays so a future card on a read names
+    /// where it points rather than the sandbox it leaves, and
+    /// `SubagentPR104ReviewFixesTests.testEveryPathReadToolNamesItsOwnDestination`
+    /// pins the mapping.
     public static func approvalDestination(
         toolName: String,
         arguments: [String: String],
@@ -8944,8 +8931,9 @@ public final class AgentHarness {
             }
             return resolvePath(path, workingDirectory: base).path
         case _ where pathReadToolNames.contains(toolName):
-            // A read's path is the reason its card exists, so the card must
-            // name where it points rather than the sandbox it leaves.
+            // A read's path would be the reason a read card exists, so it must
+            // name where it points rather than the sandbox it leaves. No
+            // production caller reaches this branch today (reads are cardless).
             guard let path = arguments["path"], !path.isEmpty else {
                 return workingDirectory
             }

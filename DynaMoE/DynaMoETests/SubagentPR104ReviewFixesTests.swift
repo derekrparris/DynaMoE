@@ -512,9 +512,11 @@ final class SubagentPR104ReviewFixesTests: XCTestCase {
     /// on the card. The three readers added after this switch was written were
     /// still naming the sandbox, which is the one thing the card exists to stop.
     ///
-    /// Reads no longer raise a card in a subagent run, but `approvalDestination`
-    /// still names a path reader's destination for the legacy pipeline refusal
-    /// and for any future caller, so the mapping is pinned here.
+    /// Reads no longer raise a card in a subagent run, so this branch has no
+    /// production caller today (the legacy pipeline refusal in
+    /// `SubagentManager` formats its own `escape` string and never calls
+    /// `approvalDestination`). The mapping is still pinned so a future card on
+    /// a read names the path it points at rather than the sandbox.
     func testEveryPathReadToolNamesItsOwnDestination() {
         let escaped = "/tmp/dynamoe-outside-workspace/report.txt"
         for name in AgentHarness.pathReadToolNames.sorted() {

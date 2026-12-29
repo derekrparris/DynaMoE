@@ -12443,10 +12443,11 @@ struct ContentView: View {
         // it unwinds cooperatively at a layer boundary; loads must wait it out.
         //
         // Bounded, and with a background holder stopped rather than waited on:
-        // a subagent step is allowed 600 s, so an operator who switched models
-        // could sit behind a spinner for ten minutes with nothing to click. A
-        // load is an operator action and a background turn is the one class it
-        // may preempt, so: a short wait for a turn that will finish on its own
+        // a subagent run may hold the engine for its whole wall-clock budget
+        // (the 86,400 s clamp), so an operator who switched models could sit
+        // behind a spinner for a day with nothing to click. A load is an
+        // operator action and a background turn is the one class it may
+        // preempt, so: a short wait for a turn that will finish on its own
         // (a chat step, a server request), then a BY-TOKEN stop of a background
         // one, then a bounded drain. If something unpreemptable still holds the
         // slot, `reserveTurnSlot` below answers "engine busy" and the load
