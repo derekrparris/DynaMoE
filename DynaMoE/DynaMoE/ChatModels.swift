@@ -37,6 +37,10 @@ nonisolated public enum ToolExecutionStatus: String, Codable, Equatable, Sendabl
     case success
     case error
     case awaitingApproval
+    /// The turn is parked on the operator's answer to an `ask_user` call.
+    /// Distinct from `.awaitingApproval`: nothing is being approved, a question
+    /// is waiting to be answered in the transcript.
+    case awaitingInput
     case rejected
     /// The agent mode refused the call before it ran (plan mode withholding a
     /// write tool). Distinct from `.rejected`, which is the USER declining a
@@ -74,6 +78,11 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
     /// attachment does. Nil for every text-only call and for every record that
     /// predates the tool.
     public var attachments: [ImageAttachmentRef]?
+    /// The question batch this call asked the operator (`ask_user`) and, once
+    /// it arrived, the outcome. Persisted so a reloaded transcript redraws the
+    /// same card instead of an unreadable argument blob. Nil for every other
+    /// tool and for records written before the tool existed.
+    public var userQuestion: UserQuestionExchange?
 
     public init(
         id: UUID = UUID(),
@@ -87,7 +96,8 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         timestamp: Date = Date(),
         isGesture: Bool = false,
         pinnedEndpoint: String? = nil,
-        attachments: [ImageAttachmentRef]? = nil
+        attachments: [ImageAttachmentRef]? = nil,
+        userQuestion: UserQuestionExchange? = nil
     ) {
         self.id = id
         self.name = name
@@ -101,6 +111,7 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         self.isGesture = isGesture
         self.pinnedEndpoint = pinnedEndpoint
         self.attachments = attachments
+        self.userQuestion = userQuestion
     }
 
     // MARK: - Codable
@@ -108,9 +119,13 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
     private enum CodingKeys: String, CodingKey {
         case id, name, arguments, rawArguments, status, output, error
         case executionDurationSeconds, timestamp, isGesture, pinnedEndpoint, attachments
+        case userQuestion
         /// Written beside a withheld `status` and read back as the real meaning.
         /// See `encode(to:)`.
         case withheldInPlanMode
+        /// Written beside an `.awaitingInput` status, which is persisted as
+        /// `.running` so an older build can decode the conversation.
+        case awaitingUserInput
     }
 
     /// Decodes a record written by this build or any earlier one.
@@ -136,9 +151,17 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         isGesture = try container.decodeIfPresent(Bool.self, forKey: .isGesture) ?? false
         pinnedEndpoint = try container.decodeIfPresent(String.self, forKey: .pinnedEndpoint)
         attachments = try container.decodeIfPresent([ImageAttachmentRef].self, forKey: .attachments)
+        userQuestion = try container.decodeIfPresent(UserQuestionExchange.self, forKey: .userQuestion)
         let recorded = try container.decode(ToolExecutionStatus.self, forKey: .status)
         let flagged = try container.decodeIfPresent(Bool.self, forKey: .withheldInPlanMode) ?? false
-        status = (flagged || recorded == .withheld) ? .withheld : recorded
+        let awaitingInput = try container.decodeIfPresent(Bool.self, forKey: .awaitingUserInput) ?? false
+        if flagged || recorded == .withheld {
+            status = .withheld
+        } else if awaitingInput || recorded == .awaitingInput {
+            status = .awaitingInput
+        } else {
+            status = recorded
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -154,13 +177,22 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         try container.encode(isGesture, forKey: .isGesture)
         try container.encodeIfPresent(pinnedEndpoint, forKey: .pinnedEndpoint)
         try container.encodeIfPresent(attachments, forKey: .attachments)
+        try container.encodeIfPresent(userQuestion, forKey: .userQuestion)
         // `.withheld` did not exist before plan mode, and an unknown raw value
         // fails the decode of the WHOLE record and with it the session file. It
         // is therefore persisted as the closest status an older build knows, with
-        // the real meaning beside it for this build to read back.
-        try container.encode(status == .withheld ? .rejected : status, forKey: .status)
-        if status == .withheld {
+        // the real meaning beside it for this build to read back. `.awaitingInput`
+        // follows the same rule: an older build reads `.running` (and normalizes
+        // it to an interrupted error on restore) instead of losing the session.
+        switch status {
+        case .withheld:
+            try container.encode(ToolExecutionStatus.rejected, forKey: .status)
             try container.encode(true, forKey: .withheldInPlanMode)
+        case .awaitingInput:
+            try container.encode(ToolExecutionStatus.running, forKey: .status)
+            try container.encode(true, forKey: .awaitingUserInput)
+        default:
+            try container.encode(status, forKey: .status)
         }
     }
 }

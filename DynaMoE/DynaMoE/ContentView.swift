@@ -1348,6 +1348,7 @@ struct ContentView: View {
         record.error = result.error
         record.executionDurationSeconds = result.executionDurationSeconds
         record.attachments = result.attachments
+        record.userQuestion = result.userQuestion
     }
 
     /// Graded thinking level shown selected in the chat menu: the conversation's
@@ -3535,6 +3536,7 @@ struct ContentView: View {
                 // left the last state change unwritten on the way out.
                 SubagentManager.shared.cancelAll()
                 ActionApprovalManager.shared.cancelAll()
+                UserQuestionCenter.shared.cancelAll()
                 AgentRunStore.shared.flush()
             }
             // A notification tap names the conversation its run belongs to: the
@@ -7183,6 +7185,7 @@ struct ContentView: View {
         // belongs to the run, and is declined just before its task is stopped.
         if stoppedLiveTurn, let stoppedSessionId {
             ActionApprovalManager.shared.cancel(scope: .session(stoppedSessionId))
+            UserQuestionCenter.shared.cancel(scope: .session(stoppedSessionId))
         }
         // Delegation is part of the turn: a Stop must not leave a child working
         // on work the operator has abandoned. Skip when no live turn was
@@ -7383,15 +7386,16 @@ struct ContentView: View {
         return await body()
     }
 
-    /// Runs an approval wait with the row parked on `.awaitingApproval`.
+    /// Runs a wait on a human with the row parked on `phase` (`.awaitingApproval`
+    /// or `.awaitingInput`).
     ///
     /// The wait is a human's, not the model's: the row stops pulsing and shows a
-    /// hand, so a background agent parked on a card in another chat is visible
-    /// instead of looking productive. The phase found on the way in is restored
-    /// on the way out, and the restore is `defer`-based for the reason
-    /// `withToolActivity`'s is: the guarantee has to belong to the callee, not to
-    /// `waitForApproval`'s current habit of answering `false` instead of
-    /// throwing.
+    /// hand (or a question mark), so a background agent parked on a card in
+    /// another chat is visible instead of looking productive. The phase found on
+    /// the way in is restored on the way out, and the restore is `defer`-based for
+    /// the reason `withToolActivity`'s is: the guarantee has to belong to the
+    /// callee, not to `waitForApproval`'s current habit of answering `false`
+    /// instead of throwing.
     ///
     /// One wrapper for BOTH tool loops. The weights loop restored with a plain
     /// statement after its `await` while the cloud loop used a `defer`, and the
@@ -7403,23 +7407,90 @@ struct ContentView: View {
     /// a Stop during the wait ends the turn AND its row, and re-publishing would
     /// mint a fresh row for a conversation that no longer has a turn. See that
     /// method for the sequence.
-    private func withApprovalPhase<T>(
+    private func withParkedPhase<T>(
         sessionId: UUID?,
+        phase: SessionActivity.Phase,
         _ body: () async -> T
     ) async -> T {
         guard let sessionId,
               let priorPhase = activityRegistry.activity(for: sessionId)?.phase else {
             return await body()
         }
-        publishSessionActivity(.awaitingApproval, sessionId: sessionId)
+        publishSessionActivity(phase, sessionId: sessionId)
         defer {
             activityRegistry.restoreParkedPhase(
                 priorPhase,
                 for: sessionId,
-                parkedAt: .awaitingApproval
+                parkedAt: phase
             )
         }
         return await body()
+    }
+
+    // MARK: - ask_user (Plan Mode's refining questions)
+
+    /// Mutates one tool record in a conversation's transcript.
+    ///
+    /// One lookup for every `ask_user` write (awaiting, answered, cancelled),
+    /// so the three cannot disagree about which record they address. Runs on the
+    /// main actor because `sessions` is main-actor state; the weights loop calls
+    /// it from its detached task through an `await` hop. Returns false when the
+    /// conversation, message or record is gone, which `AskUserInteraction` turns
+    /// into a tool error instead of parking an invisible question.
+    @MainActor
+    @discardableResult
+    private func updateToolRecord(
+        sessionId: UUID,
+        messageId: UUID?,
+        recordId: UUID,
+        _ mutate: (inout ToolCallRecord) -> Void
+    ) -> Bool {
+        guard let messageId,
+              let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
+              let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }),
+              var calls = sessions[sIdx].messages[mIdx].toolCalls,
+              let cIdx = calls.firstIndex(where: { $0.id == recordId }) else { return false }
+        mutate(&calls[cIdx])
+        sessions[sIdx].messages[mIdx].toolCalls = calls
+        return true
+    }
+
+    /// Binds `ask_user`'s shared in-turn flow to this view: the session record
+    /// lookup, the status line and the parked sidebar phase.
+    ///
+    /// ONE path for both tool loops (`executeCloudToolCalls` and the weights loop
+    /// in `startAutoregressiveGeneration`). The flow itself — parse, park, wait,
+    /// finish the record, result JSON — lives in `AskUserInteraction.run`, which
+    /// tests drive directly. A malformed call is answered with an error and never
+    /// draws a card; a cancelled wait (Stop, interrupt, quit) resolves as an error
+    /// so the record never stays parked with no continuation behind it.
+    @MainActor
+    private func runAskUserCall(
+        call: ParsedToolCall,
+        recordId: UUID,
+        sessionId: UUID,
+        messageId: UUID?
+    ) async -> (resultJSON: String, status: ToolExecutionStatus) {
+        let outcome = await AskUserInteraction.run(
+            arguments: call.arguments,
+            recordId: recordId,
+            sessionId: sessionId,
+            updateRecord: { mutate in
+                self.updateToolRecord(
+                    sessionId: sessionId,
+                    messageId: messageId,
+                    recordId: recordId,
+                    mutate
+                )
+            },
+            announce: { message in
+                self.showStatus(message, sessionId: sessionId)
+            },
+            park: { body in
+                await self.withParkedPhase(sessionId: sessionId, phase: .awaitingInput, body)
+            }
+        )
+        return (outcome.resultJSON, outcome.status)
     }
 
         /// Selects the conversation a subagent notification tap names, so the
@@ -9241,7 +9312,7 @@ struct ContentView: View {
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
                            var current = self.sessions[sIdx].messages[mIdx].toolCalls {
                             for i in current.indices
-                                where current[i].status == .running || current[i].status == .awaitingApproval {
+                                where current[i].status == .running || current[i].status == .awaitingApproval || current[i].status == .awaitingInput {
                                 current[i].status = .error
                                 current[i].error = "Cancelled by user."
                             }
@@ -9591,6 +9662,27 @@ struct ContentView: View {
             }
             guardState.recordToolCallValidity(true)
 
+            // The agent's questions: the turn parks on the operator until they
+            // answer in the card. Shared with the weights loop below so both
+            // ask and record identically.
+            if call.name == AskUserTool.toolName {
+                let ask = await runAskUserCall(
+                    call: parsedCall,
+                    recordId: record.id,
+                    sessionId: sessionId,
+                    messageId: messageId
+                )
+                guardState.recordFinishedToolCall(
+                    toolName: call.name,
+                    arguments: parsedCall.arguments,
+                    status: ask.status
+                )
+                if Task.isCancelled {
+                    return (true, ranComplete, false, guardState)
+                }
+                continue
+            }
+
             let isTurbo = TurboModeSettings.isEnabled
             // The destination the approval card displays is pinned here and
             // handed to the call below, so a `defaults write` between approval
@@ -9663,7 +9755,7 @@ struct ContentView: View {
                 // wrapper, so a throw or a cancellation between the two cannot
                 // leave the conversation stuck on `.awaitingApproval` for the
                 // rest of the window's life.
-                let approved = await withApprovalPhase(sessionId: sessionId) {
+                let approved = await withParkedPhase(sessionId: sessionId, phase: .awaitingApproval) {
                     await ActionApprovalManager.shared.waitForApproval(
                         id: record.id,
                         scope: .session(sessionId)
@@ -11337,7 +11429,8 @@ struct ContentView: View {
                                var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls {
                                 for i in index..<currentCalls.count {
                                     if currentCalls[i].status == .running
-                                        || currentCalls[i].status == .awaitingApproval {
+                                        || currentCalls[i].status == .awaitingApproval
+                                        || currentCalls[i].status == .awaitingInput {
                                         currentCalls[i].status = .error
                                         currentCalls[i].error = "Cancelled by user."
                                     }
@@ -11402,6 +11495,29 @@ struct ContentView: View {
                             continue
                         }
                         guardState.recordToolCallValidity(true)
+
+                        // The agent's questions: the turn parks on the operator
+                        // until they answer in the card. Same shared gate as
+                        // the cloud loop.
+                        if call.name == AskUserTool.toolName {
+                            let ask = await self.runAskUserCall(
+                                call: call,
+                                recordId: recordId,
+                                sessionId: turnSessionId,
+                                messageId: messageId
+                            )
+                            responseSlots[actionableCallIndices[idx]] = ask.resultJSON
+                            guardState.recordFinishedToolCall(
+                                toolName: call.name,
+                                arguments: call.arguments,
+                                status: ask.status
+                            )
+                            if Task.isCancelled {
+                                await markCallsCancelled(from: idx)
+                                return
+                            }
+                            continue
+                        }
 
                         // Human-In-The-Loop (HITL) Safety & Turbo Mode
                         let isTurbo = TurboModeSettings.isEnabled
@@ -11469,7 +11585,7 @@ struct ContentView: View {
                             // (cloud wrapped, weights not) was an artefact of
                             // `defer` not spanning an `await`, not a difference
                             // in the hazard.
-                            let approved = await self.withApprovalPhase(sessionId: turnSessionId) {
+                            let approved = await self.withParkedPhase(sessionId: turnSessionId, phase: .awaitingApproval) {
                                 await ActionApprovalManager.shared.waitForApproval(
                                     id: recordId,
                                     scope: approvalScope

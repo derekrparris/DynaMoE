@@ -331,6 +331,10 @@ final class SessionActivityLogicTests: XCTestCase {
             SessionActivity.Phase.awaitingApproval.isWorking,
             "waiting on a human is not progress either"
         )
+        XCTAssertFalse(
+            SessionActivity.Phase.awaitingInput.isWorking,
+            "waiting for an answer is not progress either"
+        )
         XCTAssertTrue(SessionActivity.Phase.preparing.isWorking)
         XCTAssertTrue(SessionActivity.Phase.streaming.isWorking)
         XCTAssertTrue(SessionActivity.Phase.runningTool.isWorking)
@@ -342,6 +346,7 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertTrue(SessionActivity.Phase.streaming.holdsEngineSlot)
         XCTAssertTrue(SessionActivity.Phase.runningTool.holdsEngineSlot)
         XCTAssertTrue(SessionActivity.Phase.awaitingApproval.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.awaitingInput.holdsEngineSlot)
     }
 
     func testTooltipNamesTheBackendAndTheActivity() {
@@ -371,6 +376,12 @@ final class SessionActivityLogicTests: XCTestCase {
         let cloudApproval = activity(kind: .cloud(providerId: "p"), phase: .awaitingApproval, providerName: "P")
         XCTAssertTrue(cloudApproval.tooltip.contains("P"))
         XCTAssertTrue(cloudApproval.tooltip.contains("approval"))
+
+        let waitingForAnswer = activity(kind: .localWeights, phase: .awaitingInput)
+        XCTAssertTrue(waitingForAnswer.tooltip.contains("answer"))
+        let cloudQuestion = activity(kind: .cloud(providerId: "p"), phase: .awaitingInput, providerName: "P")
+        XCTAssertTrue(cloudQuestion.tooltip.contains("P"))
+        XCTAssertTrue(cloudQuestion.tooltip.contains("answer"))
     }
 
     // MARK: - Backend precedence

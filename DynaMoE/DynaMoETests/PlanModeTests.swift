@@ -164,6 +164,34 @@ final class PlanModeTests: XCTestCase {
         XCTAssertTrue(PlanModePolicy.withholds("mcp__server__tool"), "MCP is withheld unconditionally")
     }
 
+    /// Plan mode arms `ask_user` in its read core: refining questions are part
+    /// of the plan's own workflow, so asking must not need a `tools_load` step.
+    /// Code Mode keeps its minimal core; the tool stays installed so a coder
+    /// can discover and load it.
+    func testPlanModeArmsTheAskUserTool() {
+        AgentHarness.shared.setActiveMode(.plan)
+        let planNames = Set(AgentHarness.shared.availableToolDefinitions(mode: .plan).map { $0.function.name })
+        XCTAssertTrue(planNames.contains("ask_user"), "plan mode arms the question tool")
+        XCTAssertFalse(PlanModePolicy.withholds("ask_user", in: .plan))
+        XCTAssertTrue(PlanModePolicy.allowedToolNames.contains("ask_user"))
+        let prompt = AgentHarness.shared.buildSystemPrompt(baseSystem: "persona", mode: .plan)
+        XCTAssertTrue(
+            prompt.contains("\"name\":\"ask_user\""),
+            "the plan prompt must offer the ask_user schema"
+        )
+
+        AgentHarness.shared.setActiveMode(.code)
+        let coderNames = Set(AgentHarness.shared.availableToolDefinitions(mode: .code).map { $0.function.name })
+        XCTAssertFalse(
+            coderNames.contains("ask_user"),
+            "the coder core stays minimal; ask_user is one tools_load away"
+        )
+        XCTAssertNotNil(
+            AgentHarness.shared.tools["ask_user"],
+            "the tool stays installed so code mode can discover and load it"
+        )
+    }
+
     func testTheGrammarRegistryFollowsTheActiveMode() {
         let harness = AgentHarness.shared
         harness.setActiveMode(.code)
@@ -235,6 +263,10 @@ final class PlanModeTests: XCTestCase {
             )
         }
         XCTAssertTrue(directive.contains("every `mcp__*` tool"))
+        XCTAssertFalse(
+            PlanModePolicy.withholds("ask_user"),
+            "the question tool is allowed in plan mode"
+        )
 
         XCTAssertTrue(
             PlanModePolicy.allowedToolNames.isDisjoint(with: PlanModePolicy.withheldToolNames),
@@ -247,6 +279,27 @@ final class PlanModeTests: XCTestCase {
         for name in PlanModePolicy.withheldToolNames {
             XCTAssertTrue(PlanModePolicy.withholds(name), "\(name) is named as withheld and must be")
         }
+    }
+
+    /// The plan directive must order the refining questions between the
+    /// analysis and the final plan, and must not tell a turn without `ask_user`
+    /// (a run-scoped worker) to call it.
+    func testThePlanDirectiveAsksForRefiningQuestionsBeforeTheFinalPlan() {
+        let withTool = PlanModePolicy.directive(toolNames: ["file_read", "ask_user"])
+        XCTAssertTrue(withTool.contains("`ask_user`"), withTool)
+        XCTAssertTrue(withTool.lowercased().contains("before the final plan"), withTool)
+        XCTAssertTrue(withTool.contains("parks this turn"), withTool)
+        XCTAssertTrue(withTool.contains("answers arrive as its result"), withTool)
+
+        let withoutTool = PlanModePolicy.directive(toolNames: ["file_read"])
+        XCTAssertFalse(
+            withoutTool.contains("`ask_user`"),
+            "a turn whose harness forbids ask_user must not be told to call it"
+        )
+        XCTAssertTrue(
+            withoutTool.lowercased().contains("cannot ask the user questions"),
+            withoutTool
+        )
     }
 
     func testRefreshingTheToolBlockKeepsPlanModeWithheldToolsOut() throws {
@@ -565,7 +618,7 @@ final class PlanModeTests: XCTestCase {
 
         // Every other status round-trips unchanged, and a plain rejection is not
         // read back as a mode refusal.
-        for status in [ToolExecutionStatus.running, .success, .error, .awaitingApproval, .rejected] {
+        for status in [ToolExecutionStatus.running, .success, .error, .awaitingApproval, .awaitingInput, .rejected] {
             let record = ToolCallRecord(name: "file_write", status: status)
             let roundTripped = try JSONDecoder().decode(
                 ToolCallRecord.self,

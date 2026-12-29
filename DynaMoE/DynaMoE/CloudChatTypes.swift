@@ -2000,6 +2000,7 @@ public nonisolated enum CloudMessageAssembler {
         case .rejected: return "Action rejected by user."
         case .withheld: return "Withheld by the agent mode; this call was not executed."
         case .awaitingApproval: return "Awaiting approval."
+        case .awaitingInput: return "Waiting for the user to answer."
         case .running: return "The call did not finish before the turn ended."
         case .error: return "The tool call failed."
         case .success: return "Completed."

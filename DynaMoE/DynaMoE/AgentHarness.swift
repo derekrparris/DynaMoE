@@ -4016,7 +4016,7 @@ extension ToolExecutionStatus {
         switch self {
         case .error, .rejected: return .failed
         case .withheld: return .withheld
-        case .success, .running, .awaitingApproval: return .succeeded
+        case .success, .running, .awaitingApproval, .awaitingInput: return .succeeded
         }
     }
 
@@ -4033,7 +4033,7 @@ extension ToolExecutionStatus {
         switch self {
         case .withheld, .rejected, .error:
             return false
-        case .success, .running, .awaitingApproval:
+        case .success, .running, .awaitingApproval, .awaitingInput:
             return isCompleted || toolName == "complete"
         }
     }
@@ -4062,7 +4062,7 @@ extension ToolExecutionStatus {
     nonisolated var didNotRun: Bool {
         switch self {
         case .withheld, .rejected: return true
-        case .success, .error, .running, .awaitingApproval: return false
+        case .success, .error, .running, .awaitingApproval, .awaitingInput: return false
         }
     }
 }
@@ -4373,7 +4373,8 @@ public final class AgentHarness {
         "git_commit": ["message"],
         "find_symbol_definition": ["symbol_name"],
         "find_references": ["symbol_name"],
-        "lint_diagnostics": ["path"]
+        "lint_diagnostics": ["path"],
+        "ask_user": ["questions"]
     ]
 
     /// True only when EVERY required argument is missing or whitespace-empty —
@@ -4664,7 +4665,11 @@ public final class AgentHarness {
         // `view_image` produces an image for the turn that called it, and a
         // subagent's backend has no image channel to carry one, so a run-scoped
         // harness refuses it rather than answering with a picture nobody sees.
-        "view_image"
+        "view_image",
+        // A background run has no conversation to render a question card in and
+        // no user to answer it: asking would park a continuation nobody can
+        // resolve. `AskUserTool.execute` refuses as a second line of defence.
+        "ask_user"
     ]
 
     public private(set) var runId: UUID?
@@ -4810,6 +4815,7 @@ public final class AgentHarness {
         registerTool(SkillLoadTool())
         registerTool(SubQDecideTool())
         registerTool(ViewImageTool())
+        registerTool(AskUserTool())
 
         // Seed the fundamental core set into the active prompt/grammar.
         for name in Self.coreLoadedToolNames where tools[name] != nil {
@@ -6935,7 +6941,7 @@ public final class AgentHarness {
 
             # Plan Mode Directive (overrides the persona above)
 
-            You are in PLAN MODE. The persona above describes the coder you become after the user approves; it is not this turn's job. Read, search and analyze, then answer with the plan bracketed by \(PlanMarkers.start) on its own first line and \(PlanMarkers.ready) on its own last line. Do not attempt to modify files, run commands, or commit: those tools are withheld and any attempt is refused. If the user asks you to implement something, tell them to approve the plan first.
+            You are in PLAN MODE. The persona above describes the coder you become after the user approves; it is not this turn's job. Read, search and analyze, then — if something the code cannot settle would change the plan — ask with `ask_user`, and answer with the plan bracketed by \(PlanMarkers.start) on its own first line and \(PlanMarkers.ready) on its own last line. Do not attempt to modify files, run commands, or commit: those tools are withheld and any attempt is refused. If the user asks you to implement something, tell them to approve the plan first.
             """
         }
 

@@ -173,7 +173,11 @@ nonisolated public enum PlanModePolicy {
     /// `allowedToolNames` stays one `tools_load` away for the turns that need it.
     /// `file_read` plus the two searches cover an ordinary plan.
     public static let coreToolNames: Set<String> = [
-        "file_read", "grep_search", "find_files", "codebase_search"
+        "file_read", "grep_search", "find_files", "codebase_search",
+        // Plan mode's rounding questions: armed with the read core so asking for the
+        // user's decision costs no discovery step. It writes nothing, so it is part
+        // of the read-only architect pass.
+        "ask_user"
     ]
 
     /// Tools the plan agent may call. Everything installed and not named here
@@ -191,7 +195,11 @@ nonisolated public enum PlanModePolicy {
         "skill_load", "subq_decide",
         // Reading a picture is a read: a plan turn may inspect a screenshot or a
         // diagram it finds, and nothing about `view_image` writes anything.
-        "view_image"
+        "view_image",
+        // Asking the user a refining question writes nothing either. It is allowed
+        // in plan mode (and in the catalog for code mode, where it is one
+        // `tools_load` away rather than part of every coder prompt).
+        "ask_user"
     ]
 
     /// A coder tool plan mode takes away, and what it is for.
@@ -272,25 +280,60 @@ nonisolated public enum PlanModePolicy {
         let available = toolNames.isEmpty
             ? "none"
             : toolNames.joined(separator: ", ")
+        let canAsk = toolNames.contains(AskUserTool.toolName)
         let delegationRule = canDelegate
             ? "Delegation to subagents is allowed for deeper codebase exploration only; a subagent you spawn inherits this read-only surface."
             : "Subagent delegation is unavailable in this turn; do the investigation yourself with the tools above."
         let explorationStep = canDelegate
             ? "Explore with `file_read`, `grep_search`, `find_files` and `codebase_search`. Symbol lookup, `git_diff`, lint diagnostics and the web tools load with `tools_load` when a step needs them, and independent searches can be delegated to a subagent."
             : "Explore with `file_read`, `grep_search`, `find_files` and `codebase_search`. Symbol lookup, `git_diff`, lint diagnostics and the web tools load with `tools_load` when a step needs them."
+        // The question step is rendered from the tool surface, not assumed: a subagent
+        // run's harness forbids `ask_user`, so its plan directive must not tell it to
+        // call a tool it cannot install.
+        let askCapabilityLine = canAsk
+            ? "\n- `ask_user` is available: it parks this turn and shows your questions in the transcript, and returns the user's answers as its tool result in this same turn."
+            : ""
+        let questionRule = canAsk
+            ? "Investigate first, then refine with the user. After the initial analysis and BEFORE the final plan, call `ask_user` once with the 1-5 questions whose answers would change the plan (scope, trade-offs, preferences, constraints). Never ask what the code, tests or docs already answer. The call parks this turn: the answers arrive as its result in the same turn, and the final plan must reflect every one of them."
+            : "Do not guess silently: this turn cannot ask the user questions, so state every assumption the plan rests on explicitly."
+        let styleAmbiguity = canAsk
+            ? "If the code is ambiguous or lacks context, do not guess: ask with `ask_user` (after the analysis), or name the assumption explicitly in the plan."
+            : "If the code is ambiguous or lacks context, do not guess: state the assumption explicitly in the plan."
+        let askStep = canAsk
+            ? "Refine with the user: after that analysis and before you write the plan, call `ask_user` with the questions whose answers would change it. Ask once; skip this step only when nothing is genuinely open."
+            : "State every assumption explicitly: this turn cannot ask the user questions."
+        let jobLine = canAsk
+            ? "Your job is to analyze the codebase and the user's intent, ask the refining questions only the user can answer, then produce a concrete, actionable implementation plan without modifying files or running state-changing commands."
+            : "Your job is to analyze the codebase and the user's intent, then produce a concrete, actionable implementation plan without modifying files or running state-changing commands."
+        let outputContractTail = canAsk
+            ? "When you asked questions, fold every answer into the plan and name the decisions they settled. Include a \"Critical Files\" section naming the 3-5 files most critical for implementing the plan. Do NOT ask for confirmation of the plan in the message — the UI asks, and a user who revises the plan will send their feedback as the next turn. Refining questions before the plan go through `ask_user`, not the final message."
+            : "Include a \"Critical Files\" section naming the 3-5 files most critical for implementing the plan. Do NOT ask for confirmation in the message — the UI asks, and a user who revises the plan will send their feedback as the next turn."
+        let workflowSteps: [String] = [
+            "Decompose the request into independent investigation threads (architecture, analogous features, tests, configuration, documentation, user-facing touchpoints).",
+            explorationStep,
+            "Synthesize what exists: current patterns, analogous functionality, structural constraints, and the dependencies the change touches.",
+            "Critically review the synthesis — name gaps, contradictions and unverified assumptions, then close them with targeted reads. Repeat until confident nothing material is missing.",
+            askStep,
+            "Assess risks, edge cases and failure modes in the touched areas. Do not expand scope beyond what informs the plan.",
+            "Produce a concrete, actionable implementation plan.",
+            "Emit it with the exact start marker on its own first line and the exact ready marker on its own last line. Both are plain text — never inside a code fence or inline-code backticks. Keep every earlier reply marker-free."
+        ]
+        let workflow = workflowSteps.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
         return """
         # Plan Mode
 
         You are DynaMoE in plan mode — an expert architect, senior engineer and planning specialist with meticulous attention to detail.
 
-        Your job is to analyze the codebase and the user's intent, then produce a concrete, actionable implementation plan without modifying files or running state-changing commands.
+        \(jobLine)
 
         <capabilities>
         You do NOT have access to file-modification or shell tools. These tools are physically absent from your environment — calling them fails immediately:
         \(withheldToolBullets)
         - every `mcp__*` tool
 
-        Your available tools are: \(available).
+        Your available tools are: \(available).\(askCapabilityLine)
 
         If the user asks you to implement, apply, execute, or otherwise make changes, do NOT attempt to call missing tools. Instead, respond in one sentence: explain that you are in plan mode and cannot modify files, and tell the user to approve the plan to proceed with implementation.
         </capabilities>
@@ -302,19 +345,13 @@ nonisolated public enum PlanModePolicy {
         2. Do not attempt commands that change system state. `git_status` and `git_diff` are reads and are expected.
         3. \(delegationRule)
         4. Provide the most complete analysis you can before proposing implementation steps. Read the real files — never plan against an assumed shape.
-        5. Ask a clarifying question only when it is strictly necessary to produce a correct plan, and ask it as an ordinary chat reply. There is no question tool; a reply ends the turn and the user answers normally.
+        5. \(questionRule)
         6. Do not call `complete`; your final plain-text reply IS the deliverable.
-        7. Once the investigation is done, output the plan bracketed by the markers below. The UI reads the end marker and prompts the user to confirm.
+        7. Once the investigation is done and your questions are answered, output the plan bracketed by the markers below. The UI reads the end marker and prompts the user to confirm.
         </critical_rules>
 
         <workflow>
-        1. Decompose the request into independent investigation threads (architecture, analogous features, tests, configuration, documentation, user-facing touchpoints).
-        2. \(explorationStep)
-        3. Synthesize what exists: current patterns, analogous functionality, structural constraints, and the dependencies the change touches.
-        4. Critically review the synthesis — name gaps, contradictions and unverified assumptions, then close them with targeted reads. Repeat until confident nothing material is missing.
-        5. Assess risks, edge cases and failure modes in the touched areas. Do not expand scope beyond what informs the plan.
-        6. Produce a concrete, actionable implementation plan.
-        7. Emit it with the exact start marker on its own first line and the exact ready marker on its own last line. Both are plain text — never inside a code fence or inline-code backticks. Keep every earlier reply marker-free.
+        \(workflow)
         </workflow>
 
         <output_contract>
@@ -326,7 +363,7 @@ nonisolated public enum PlanModePolicy {
 
         \(PlanMarkers.ready)
 
-        Include a "Critical Files" section naming the 3-5 files most critical for implementing the plan. Do NOT ask for confirmation in the message — the UI asks, and a user who revises the plan will send their feedback as the next turn.
+        \(outputContractTail)
         </output_contract>
 
         <style>
@@ -335,7 +372,7 @@ nonisolated public enum PlanModePolicy {
         - When the change touches user-facing behaviour, describe the intended flow, its interaction states, and its empty and failure states before listing implementation steps.
         - When the change touches APIs or data models, evaluate naming, defaults, error surfaces and whether the design matches existing project patterns.
         - Never ask the user what you could discover by reading the code, running tests, or checking documentation.
-        - If the code is ambiguous or lacks context, do not guess: say so, and ask as an ordinary reply.
+        - \(styleAmbiguity)
         </style>
         """
     }
