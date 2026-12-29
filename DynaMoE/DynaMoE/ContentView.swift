@@ -7434,32 +7434,36 @@ struct ContentView: View {
     /// One lookup for every `ask_user` write (awaiting, answered, cancelled),
     /// so the three cannot disagree about which record they address. Runs on the
     /// main actor because `sessions` is main-actor state; the weights loop calls
-    /// it from its detached task through an `await` hop.
+    /// it from its detached task through an `await` hop. Returns false when the
+    /// conversation, message or record is gone, which `AskUserInteraction` turns
+    /// into a tool error instead of parking an invisible question.
     @MainActor
+    @discardableResult
     private func updateToolRecord(
         sessionId: UUID,
         messageId: UUID?,
         recordId: UUID,
         _ mutate: (inout ToolCallRecord) -> Void
-    ) {
+    ) -> Bool {
         guard let messageId,
               let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
               let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }),
               var calls = sessions[sIdx].messages[mIdx].toolCalls,
-              let cIdx = calls.firstIndex(where: { $0.id == recordId }) else { return }
+              let cIdx = calls.firstIndex(where: { $0.id == recordId }) else { return false }
         mutate(&calls[cIdx])
         sessions[sIdx].messages[mIdx].toolCalls = calls
+        return true
     }
 
-    /// Runs one `ask_user` call: shows the question card, parks the turn until the
-    /// operator answers, and finishes the record with the model-facing result.
+    /// Binds `ask_user`'s shared in-turn flow to this view: the session record
+    /// lookup, the status line and the parked sidebar phase.
     ///
-    /// ONE implementation for both tool loops (`executeCloudToolCalls` and the
-    /// weights loop in `startAutoregressiveGeneration`), the same way the approval
-    /// wait lives in one manager. A malformed call is answered with an error and
-    /// never draws a card, so it costs the operator no time; a cancelled wait
-    /// (Stop, interrupt, quit) resolves as an error so the record never stays
-    /// parked with no continuation behind it.
+    /// ONE path for both tool loops (`executeCloudToolCalls` and the weights loop
+    /// in `startAutoregressiveGeneration`). The flow itself — parse, park, wait,
+    /// finish the record, result JSON — lives in `AskUserInteraction.run`, which
+    /// tests drive directly. A malformed call is answered with an error and never
+    /// draws a card; a cancelled wait (Stop, interrupt, quit) resolves as an error
+    /// so the record never stays parked with no continuation behind it.
     @MainActor
     private func runAskUserCall(
         call: ParsedToolCall,
@@ -7467,85 +7471,26 @@ struct ContentView: View {
         sessionId: UUID,
         messageId: UUID?
     ) async -> (resultJSON: String, status: ToolExecutionStatus) {
-        let started = CFAbsoluteTimeGetCurrent()
-
-        // A Stop that landed before the card was presented must not flash a
-        // question for a turn that is already over; the caller's cancellation
-        // path marks the record.
-        if Task.isCancelled {
-            let json = AgentHarness.toolErrorJSON(
-                tool: AskUserTool.toolName,
-                error: AskUserTool.cancelledMessage
-            )
-            return (json, .error)
-        }
-
-        let batch: UserQuestionBatch
-        switch UserQuestionBatch.parse(arguments: call.arguments) {
-        case .success(let parsed):
-            batch = parsed
-        case .failure(let error):
-            let message = error.localizedDescription
-            let json = AgentHarness.toolErrorJSON(tool: AskUserTool.toolName, error: message)
-            updateToolRecord(sessionId: sessionId, messageId: messageId, recordId: recordId) { rec in
-                rec.status = .error
-                rec.error = message
-                rec.output = AgentHarness.renderToolResultForModel(json)
-                rec.executionDurationSeconds = CFAbsoluteTimeGetCurrent() - started
+        let outcome = await AskUserInteraction.run(
+            arguments: call.arguments,
+            recordId: recordId,
+            sessionId: sessionId,
+            updateRecord: { mutate in
+                self.updateToolRecord(
+                    sessionId: sessionId,
+                    messageId: messageId,
+                    recordId: recordId,
+                    mutate
+                )
+            },
+            announce: { message in
+                self.showStatus(message, sessionId: sessionId)
+            },
+            park: { body in
+                await self.withParkedPhase(sessionId: sessionId, phase: .awaitingInput, body)
             }
-            return (json, .error)
-        }
-
-        // Registered before the card can be clicked, so a Stop in THIS
-        // conversation cancels it and a Stop in another one does not. The record
-        // itself drives the UI: a change of `status`/`userQuestion` repaints the
-        // timeline card, exactly as `.awaitingApproval` does for the approval card.
-        UserQuestionCenter.shared.register(id: recordId, scope: .session(sessionId))
-        updateToolRecord(sessionId: sessionId, messageId: messageId, recordId: recordId) { rec in
-            rec.status = .awaitingInput
-            rec.error = nil
-            rec.output = nil
-            rec.userQuestion = UserQuestionExchange(batch: batch, outcome: nil)
-        }
-        let count = batch.questions.count
-        let noun = count == 1 ? "question" : "questions"
-        showStatus(
-            "❓ DynaMoE has \(count) \(noun) for you — answer in the chat.",
-            sessionId: sessionId
         )
-
-        let outcome = await withParkedPhase(sessionId: sessionId, phase: .awaitingInput) {
-            await UserQuestionCenter.shared.waitForAnswer(
-                id: recordId,
-                scope: .session(sessionId)
-            )
-        }
-
-        let duration = CFAbsoluteTimeGetCurrent() - started
-        switch outcome {
-        case .answered, .skipped:
-            let json = AskUserTool.resultJSON(batch: batch, outcome: outcome)
-            let rendered = AgentHarness.renderToolResultForModel(json)
-            updateToolRecord(sessionId: sessionId, messageId: messageId, recordId: recordId) { rec in
-                rec.status = .success
-                rec.userQuestion?.outcome = outcome
-                rec.output = rendered
-                rec.executionDurationSeconds = duration
-            }
-            return (json, .success)
-        case .cancelled:
-            let message = AskUserTool.cancelledMessage
-            let json = AgentHarness.toolErrorJSON(tool: AskUserTool.toolName, error: message)
-            let rendered = AgentHarness.renderToolResultForModel(json)
-            updateToolRecord(sessionId: sessionId, messageId: messageId, recordId: recordId) { rec in
-                rec.status = .error
-                rec.error = message
-                rec.userQuestion?.outcome = .cancelled
-                rec.output = rendered
-                rec.executionDurationSeconds = duration
-            }
-            return (json, .error)
-        }
+        return (outcome.resultJSON, outcome.status)
     }
 
         /// Selects the conversation a subagent notification tap names, so the

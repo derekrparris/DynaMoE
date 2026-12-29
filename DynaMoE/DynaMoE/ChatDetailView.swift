@@ -7371,7 +7371,14 @@ struct ToolCallCardView: View {
                 .cornerRadius(7)
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .stroke(call.status == .running ? Color.indigo.opacity(0.3) : Color.primary.opacity(0.06), lineWidth: 1)
+                        .stroke(
+                            call.status == .running
+                                ? Color.indigo.opacity(0.3)
+                                : ((call.status == .awaitingApproval || call.status == .awaitingInput)
+                                    ? Color.orange.opacity(0.4)
+                                    : Color.primary.opacity(0.06)),
+                            lineWidth: 1
+                        )
                 )
             }
             .buttonStyle(.plain)

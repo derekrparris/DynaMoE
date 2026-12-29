@@ -45,6 +45,23 @@ final class UserQuestionToolTests: XCTestCase {
         }
     }
 
+    private func oneQuestionArguments() -> [String: Any] {
+        jsonObject(#"{"questions":[{"question":"Which storage backend?","type":"single_choice","choices":["SQLite","JSON"]}]}"#)
+    }
+
+    /// Bounded wait so a parking regression fails the suite instead of hanging it.
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        _ condition: @escaping () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        return condition()
+    }
+
     private func assertParseFails(
         _ arguments: [String: Any],
         containing fragment: String,
@@ -193,6 +210,32 @@ final class UserQuestionToolTests: XCTestCase {
                 ]
             ]]
         ], containing: "used more than once")
+    }
+
+    func testNonChoiceQuestionsIgnoreStrayMalformedChoices() {
+        let arguments: [String: Any] = [
+            "questions": [
+                ["question": "Run migrations on launch?", "type": "yes_no", "choices": [["id": "only"]]],
+                ["question": "Any constraints?", "type": "free_text", "choices": [["id": "broken"]]]
+            ]
+        ]
+        switch UserQuestionBatch.parse(arguments: arguments) {
+        case .failure(let error):
+            XCTFail("choices are meaningless on yes_no/free_text: \(error)")
+        case .success(let batch):
+            XCTAssertEqual(batch.questions.map(\.kind), [.yesNo, .freeText])
+            XCTAssertTrue(batch.questions.allSatisfy { $0.choices.isEmpty })
+        }
+    }
+
+    func testAChoiceQuestionStillRejectsMalformedChoices() {
+        assertParseFails([
+            "questions": [[
+                "question": "Pick one",
+                "type": "single_choice",
+                "choices": [["id": "only"]]
+            ]]
+        ], containing: "no label")
     }
 
     // MARK: - Answers
@@ -533,6 +576,238 @@ final class UserQuestionToolTests: XCTestCase {
         XCTAssertEqual(ToolExecutionStatus.awaitingInput.toolCallOutcome, .succeeded)
         XCTAssertFalse(ToolExecutionStatus.awaitingInput.endsAgentRun(toolName: "ask_user", isCompleted: false))
         XCTAssertFalse(ToolExecutionStatus.awaitingInput.didNotRun)
+    }
+
+    // MARK: - In-turn interaction
+
+    @MainActor
+    func testAnAnsweredInteractionParksTheRecordAndReturnsTheAnswers() async throws {
+        let sessionId = UUID()
+        let recordId = UUID()
+        var records: [UUID: ToolCallRecord] = [
+            recordId: ToolCallRecord(id: recordId, name: AskUserTool.toolName, status: .running)
+        ]
+        var announcements: [String] = []
+        var tick = 0
+        let times = [10.0, 10.25]
+        let now: () -> Double = {
+            defer { tick += 1 }
+            return times[min(tick, times.count - 1)]
+        }
+
+        let task = Task {
+            await AskUserInteraction.run(
+                arguments: self.fullBatchArguments(),
+                recordId: recordId,
+                sessionId: sessionId,
+                updateRecord: { mutate in
+                    guard var record = records[recordId] else { return false }
+                    mutate(&record)
+                    records[recordId] = record
+                    return true
+                },
+                announce: { announcements.append($0) },
+                now: now
+            )
+        }
+
+        let parked = await waitUntil { records[recordId]?.status == .awaitingInput }
+        XCTAssertTrue(parked, "the call must publish its card before waiting")
+        XCTAssertEqual(records[recordId]?.userQuestion?.batch.questions.count, 4)
+        XCTAssertTrue(
+            announcements.last?.contains("4 questions") == true,
+            "the count line must be announced: \(announcements)"
+        )
+
+        // Real time passes while the operator decides. The recorded duration
+        // must come from the injected clock and exclude that wait.
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        let batch = try parsedFullBatch()
+        let answers = [
+            try XCTUnwrap(UserQuestionBatch.answer(for: batch.questions[0], selectedChoiceIds: ["sqlite"], freeText: "")),
+            try XCTUnwrap(UserQuestionBatch.answer(for: batch.questions[1], selectedChoiceIds: [UserQuestion.yesChoiceId], freeText: "")),
+            try XCTUnwrap(UserQuestionBatch.answer(for: batch.questions[2], selectedChoiceIds: ["choice_1", "choice_2"], freeText: "")),
+            try XCTUnwrap(UserQuestionBatch.answer(for: batch.questions[3], selectedChoiceIds: [], freeText: "Under 50 ms"))
+        ]
+        XCTAssertTrue(UserQuestionCenter.shared.submit(id: recordId, outcome: .answered(answers)))
+
+        let outcome = await task.value
+        XCTAssertEqual(outcome.status, .success)
+        let result = try XCTUnwrap(jsonObject(outcome.resultJSON)["result"] as? [String: Any])
+        XCTAssertEqual(result["skipped"] as? Bool, false)
+        XCTAssertEqual((result["answers"] as? [[String: Any]])?.count, 4)
+
+        let record = try XCTUnwrap(records[recordId])
+        XCTAssertEqual(record.status, .success)
+        XCTAssertEqual(record.userQuestion?.outcome, .answered(answers))
+        XCTAssertTrue(record.output?.contains("Under 50 ms") == true)
+        XCTAssertEqual(try XCTUnwrap(record.executionDurationSeconds), 0.25, accuracy: 1e-9)
+    }
+
+    @MainActor
+    func testASkippedInteractionContinuesWithTheSkippedNote() async throws {
+        let sessionId = UUID()
+        let recordId = UUID()
+        var records: [UUID: ToolCallRecord] = [
+            recordId: ToolCallRecord(id: recordId, name: AskUserTool.toolName, status: .running)
+        ]
+        let task = Task {
+            await AskUserInteraction.run(
+                arguments: self.oneQuestionArguments(),
+                recordId: recordId,
+                sessionId: sessionId,
+                updateRecord: { mutate in
+                    guard var record = records[recordId] else { return false }
+                    mutate(&record)
+                    records[recordId] = record
+                    return true
+                }
+            )
+        }
+
+        let parked = await waitUntil { records[recordId]?.status == .awaitingInput }
+        XCTAssertTrue(parked)
+        XCTAssertTrue(UserQuestionCenter.shared.submit(id: recordId, outcome: .skipped))
+
+        let outcome = await task.value
+        XCTAssertEqual(outcome.status, .success)
+        let result = try XCTUnwrap(jsonObject(outcome.resultJSON)["result"] as? [String: Any])
+        XCTAssertEqual(result["skipped"] as? Bool, true)
+        XCTAssertEqual(records[recordId]?.status, .success)
+        XCTAssertEqual(records[recordId]?.userQuestion?.outcome, .skipped)
+    }
+
+    @MainActor
+    func testAScopedCancelResolvesTheParkedInteractionAsAnError() async {
+        let sessionId = UUID()
+        let recordId = UUID()
+        var records: [UUID: ToolCallRecord] = [
+            recordId: ToolCallRecord(id: recordId, name: AskUserTool.toolName, status: .running)
+        ]
+        let task = Task {
+            await AskUserInteraction.run(
+                arguments: self.oneQuestionArguments(),
+                recordId: recordId,
+                sessionId: sessionId,
+                updateRecord: { mutate in
+                    guard var record = records[recordId] else { return false }
+                    mutate(&record)
+                    records[recordId] = record
+                    return true
+                }
+            )
+        }
+
+        let parked = await waitUntil { records[recordId]?.status == .awaitingInput }
+        XCTAssertTrue(parked)
+        UserQuestionCenter.shared.cancel(scope: .session(sessionId))
+
+        let outcome = await task.value
+        XCTAssertEqual(outcome.status, .error)
+        XCTAssertTrue(outcome.resultJSON.contains(AskUserTool.cancelledMessage))
+        XCTAssertEqual(records[recordId]?.status, .error)
+        XCTAssertEqual(records[recordId]?.error, AskUserTool.cancelledMessage)
+        XCTAssertEqual(records[recordId]?.userQuestion?.outcome, .cancelled)
+    }
+
+    @MainActor
+    func testCancellingTheTaskResolvesTheParkedInteractionAsAnError() async {
+        let sessionId = UUID()
+        let recordId = UUID()
+        var records: [UUID: ToolCallRecord] = [
+            recordId: ToolCallRecord(id: recordId, name: AskUserTool.toolName, status: .running)
+        ]
+        let task = Task {
+            await AskUserInteraction.run(
+                arguments: self.oneQuestionArguments(),
+                recordId: recordId,
+                sessionId: sessionId,
+                updateRecord: { mutate in
+                    guard var record = records[recordId] else { return false }
+                    mutate(&record)
+                    records[recordId] = record
+                    return true
+                }
+            )
+        }
+
+        let parked = await waitUntil { records[recordId]?.status == .awaitingInput }
+        XCTAssertTrue(parked)
+        task.cancel()
+
+        let outcome = await task.value
+        XCTAssertEqual(outcome.status, .error)
+        XCTAssertTrue(outcome.resultJSON.contains(AskUserTool.cancelledMessage))
+        XCTAssertEqual(records[recordId]?.userQuestion?.outcome, .cancelled)
+    }
+
+    @MainActor
+    func testACancelledTaskFailsBeforeShowingACard() async {
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await AskUserInteraction.run(
+                arguments: self.oneQuestionArguments(),
+                recordId: UUID(),
+                sessionId: UUID(),
+                updateRecord: { _ in
+                    XCTFail("a cancelled call must not touch its record")
+                    return false
+                },
+                announce: { _ in
+                    XCTFail("a cancelled call must not announce")
+                }
+            )
+        }
+        let outcome = await task.value
+        XCTAssertEqual(outcome.status, .error)
+        XCTAssertTrue(outcome.resultJSON.contains(AskUserTool.cancelledMessage))
+    }
+
+    @MainActor
+    func testAMalformedInteractionFailsWithoutParking() async {
+        let recordId = UUID()
+        var record = ToolCallRecord(id: recordId, name: AskUserTool.toolName, status: .running)
+        var announced = false
+        let outcome = await AskUserInteraction.run(
+            arguments: ["questions": [[String: Any]]()],
+            recordId: recordId,
+            sessionId: UUID(),
+            updateRecord: { mutate in
+                mutate(&record)
+                return true
+            },
+            announce: { _ in announced = true }
+        )
+        XCTAssertFalse(announced)
+        XCTAssertEqual(outcome.status, .error)
+        XCTAssertEqual(record.status, .error)
+        XCTAssertNil(record.userQuestion)
+        XCTAssertTrue(record.error?.contains("questions") == true)
+    }
+
+    @MainActor
+    func testAnAskUserWhoseRecordIsGoneFailsInsteadOfParking() async {
+        var attempted = false
+        let finished = expectation(description: "ask_user fails instead of parking")
+        var outcome: AskUserInteraction.Outcome?
+        Task {
+            outcome = await AskUserInteraction.run(
+                arguments: self.oneQuestionArguments(),
+                recordId: UUID(),
+                sessionId: UUID(),
+                updateRecord: { _ in
+                    attempted = true
+                    return false
+                },
+                announce: { _ in XCTFail("no card can be shown without a record") }
+            )
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        XCTAssertTrue(attempted)
+        XCTAssertEqual(outcome?.status, .error)
+        XCTAssertTrue(outcome?.resultJSON.contains(AskUserTool.recordUnavailableMessage) == true)
     }
 
     // MARK: - Card summary

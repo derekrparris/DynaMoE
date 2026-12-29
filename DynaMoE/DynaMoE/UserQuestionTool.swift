@@ -328,21 +328,35 @@ extension UserQuestionBatch {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let description = rawDescription.isEmpty ? nil : rawDescription
 
-            let choices: [UserQuestionChoice]
-            switch parseChoices(dict["choices"], index: index) {
-            case .failure(let error):
-                return .failure(error)
-            case .success(let parsed):
-                choices = parsed
-            }
-
+            // Resolve the kind BEFORE reading `choices`: choices are meaningless
+            // on yes_no and free_text, so a stray or malformed choices list must
+            // not reject a question that could never use one.
             let rawKind = stringValue(dict["type"]) ?? stringValue(dict["kind"])
-            let kind: UserQuestionKind
+            let explicitKind: UserQuestionKind?
             if let rawKind, !rawKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard let parsedKind = UserQuestionKind.parse(rawKind) else {
                     return .failure(.unknownKind(index: index, raw: rawKind))
                 }
-                kind = parsedKind
+                explicitKind = parsedKind
+            } else {
+                explicitKind = nil
+            }
+
+            let choices: [UserQuestionChoice]
+            if let explicitKind, explicitKind != .singleChoice, explicitKind != .multiChoice {
+                choices = []
+            } else {
+                switch parseChoices(dict["choices"], index: index) {
+                case .failure(let error):
+                    return .failure(error)
+                case .success(let parsed):
+                    choices = parsed
+                }
+            }
+
+            let kind: UserQuestionKind
+            if let explicitKind {
+                kind = explicitKind
             } else if !choices.isEmpty {
                 kind = .singleChoice
             } else {
@@ -363,8 +377,7 @@ extension UserQuestionBatch {
                 question: questionText,
                 kind: kind,
                 description: description,
-                // Choices are meaningless on yes_no and free_text; drop them so
-                // the card never renders a stray list.
+                // Choice kinds keep their choices; yes_no and free_text never carry any.
                 choices: isChoiceKind ? choices : []
             ))
         }
@@ -582,28 +595,16 @@ public nonisolated final class UserQuestionCenter: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Drops a scope record for an id whose card never appeared, along with
+    /// any outcome a click could have left behind.
     public func unregister(id: UUID) {
         lock.lock()
         scopes.removeValue(forKey: id)
+        cancelledWaits.remove(id)
         if pendingOutcomes.removeValue(forKey: id) != nil {
             pendingOutcomeOrder.removeAll { $0 == id }
         }
         lock.unlock()
-    }
-
-    /// An outcome remembered for an id whose waiter has not registered yet, or
-    /// nil.
-    public func rememberedOutcome(id: UUID) -> UserQuestionOutcome? {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingOutcomes[id]
-    }
-
-    /// True while a live wait is parked or registered for `id`.
-    public func isAwaitingAnswer(id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingContinuations[id] != nil || scopes[id] != nil
     }
 
     private func finishWaiting(id: UUID) {
@@ -733,6 +734,7 @@ public final class AskUserTool: AgentTool {
     nonisolated public static let skippedNote = "The user skipped the questions. Do not ask again in this turn: proceed with your best judgment and state every assumption you had to make."
     nonisolated public static let cancelledMessage = "The user did not answer the questions. Do not ask again in this turn: continue with what you have, or finish the turn with the plan you can write."
     nonisolated public static let nonInteractiveMessage = "ask_user is only available in an interactive conversation: nobody can answer it in this run. Do not retry; state your assumptions and continue."
+    nonisolated public static let recordUnavailableMessage = "ask_user could not show its questions because the conversation record is no longer available. Do not retry; state your assumptions and continue."
 
     public let definition = ToolDefinition(
         name: AskUserTool.toolName,
@@ -867,5 +869,139 @@ public final class AskUserTool: AgentTool {
             Self.nonInteractiveMessage,
             false
         )
+    }
+}
+
+// MARK: - The in-turn interaction
+
+/// Runs one `ask_user` call for a turn loop: parses the batch, parks the turn
+/// on the operator's answer through `UserQuestionCenter`, and finishes the
+/// record with the model-facing result.
+///
+/// ONE implementation for both tool loops (`ContentView.executeCloudToolCalls`
+/// and the weights loop in `startAutoregressiveGeneration`). The closures are
+/// the loop's own surface: `updateRecord` finds and mutates the persisted
+/// `ToolCallRecord` and returns false when it is gone (in which case the call
+/// fails instead of parking with no card), `park` publishes the sidebar phase
+/// around the wait, and `announce` shows the count line.
+@MainActor
+public enum AskUserInteraction {
+    public struct Outcome: Equatable, Sendable {
+        public let resultJSON: String
+        public let status: ToolExecutionStatus
+
+        public init(resultJSON: String, status: ToolExecutionStatus) {
+            self.resultJSON = resultJSON
+            self.status = status
+        }
+    }
+
+    /// - Parameters:
+    ///   - arguments: the tool call's decoded arguments.
+    ///   - recordId: the `ToolCallRecord` id, also the parked wait's key.
+    ///   - sessionId: the conversation id, for scope-limited cancellation.
+    ///   - updateRecord: locates the record and applies a mutation; returns
+    ///     false when the record no longer exists.
+    ///   - announce: shows the question-count status line.
+    ///   - park: publishes the `.awaitingInput` sidebar phase for the wait.
+    ///   - now: the clock, injectable so tests can prove the operator's wait is
+    ///     excluded from `executionDurationSeconds`.
+    public static func run(
+        arguments: [String: Any],
+        recordId: UUID,
+        sessionId: UUID,
+        updateRecord: @escaping (_ mutate: (inout ToolCallRecord) -> Void) -> Bool,
+        announce: @escaping (String) -> Void = { _ in },
+        park: @escaping (_ body: () async -> UserQuestionOutcome) async -> UserQuestionOutcome = { await $0() },
+        now: @escaping () -> Double = { CFAbsoluteTimeGetCurrent() }
+    ) async -> Outcome {
+        let setupStarted = now()
+
+        // A Stop that landed before the card was presented must not flash a
+        // question for a turn that is already over; the caller's cancellation
+        // path marks the record.
+        if Task.isCancelled {
+            let json = AgentHarness.toolErrorJSON(
+                tool: AskUserTool.toolName,
+                error: AskUserTool.cancelledMessage
+            )
+            return Outcome(resultJSON: json, status: .error)
+        }
+
+        let batch: UserQuestionBatch
+        switch UserQuestionBatch.parse(arguments: arguments) {
+        case .success(let parsed):
+            batch = parsed
+        case .failure(let error):
+            let message = error.localizedDescription
+            let json = AgentHarness.toolErrorJSON(tool: AskUserTool.toolName, error: message)
+            _ = updateRecord { rec in
+                rec.status = .error
+                rec.error = message
+                rec.output = AgentHarness.renderToolResultForModel(json)
+                rec.executionDurationSeconds = now() - setupStarted
+            }
+            return Outcome(resultJSON: json, status: .error)
+        }
+
+        // Registered before the card can be clicked, so a Stop in THIS
+        // conversation cancels it and a Stop in another one does not. The record
+        // itself drives the UI: a change of `status`/`userQuestion` repaints the
+        // timeline card, exactly as `.awaitingApproval` does for the approval card.
+        UserQuestionCenter.shared.register(id: recordId, scope: .session(sessionId))
+        let presented = updateRecord { rec in
+            rec.status = .awaitingInput
+            rec.error = nil
+            rec.output = nil
+            rec.userQuestion = UserQuestionExchange(batch: batch, outcome: nil)
+        }
+        guard presented else {
+            UserQuestionCenter.shared.unregister(id: recordId)
+            let json = AgentHarness.toolErrorJSON(
+                tool: AskUserTool.toolName,
+                error: AskUserTool.recordUnavailableMessage
+            )
+            return Outcome(resultJSON: json, status: .error)
+        }
+        let count = batch.questions.count
+        let noun = count == 1 ? "question" : "questions"
+        announce("❓ DynaMoE has \(count) \(noun) for you — answer in the chat.")
+
+        // The operator's thinking time is not execution time. Measure what the
+        // call itself cost up to the park, exactly as the approval wait's timer
+        // starts only after approval.
+        let parkedAt = now()
+        let outcome = await park {
+            await UserQuestionCenter.shared.waitForAnswer(
+                id: recordId,
+                scope: .session(sessionId)
+            )
+        }
+        let duration = max(0, parkedAt - setupStarted)
+
+        switch outcome {
+        case .answered, .skipped:
+            let json = AskUserTool.resultJSON(batch: batch, outcome: outcome)
+            let rendered = AgentHarness.renderToolResultForModel(json)
+            _ = updateRecord { rec in
+                rec.status = .success
+                rec.userQuestion?.outcome = outcome
+                rec.output = rendered
+                rec.executionDurationSeconds = duration
+            }
+            return Outcome(resultJSON: json, status: .success)
+        case .cancelled:
+            let message = AskUserTool.cancelledMessage
+            let json = AgentHarness.toolErrorJSON(tool: AskUserTool.toolName, error: message)
+            let rendered = AgentHarness.renderToolResultForModel(json)
+            _ = updateRecord { rec in
+                rec.status = .error
+                rec.error = message
+                rec.userQuestion?.outcome = .cancelled
+                rec.output = rendered
+                rec.executionDurationSeconds = duration
+            }
+            return Outcome(resultJSON: json, status: .error)
+        }
     }
 }
