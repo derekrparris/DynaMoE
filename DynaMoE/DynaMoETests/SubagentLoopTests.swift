@@ -218,6 +218,26 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertTrue(backend.requests.first?.messages.isEmpty == false)
     }
 
+    /// The loop asks every backend for the sampling default's per-turn cap
+    /// (32,768, the operator's choice), bounded by what is left of the run's
+    /// completion budget. The backend is what clamps it further (cloud: the
+    /// model's window/output limit; local: the KV budget).
+    func testEveryTurnCarriesTheDefaultReplyCap() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let backend = ScriptedBackend(turns: [.init(text: "The answer is 42.")])
+        let context = try makeContext(workspace: workspace, tools: ["file_read", "complete"])
+
+        _ = await HeadlessAgentLoop().run(
+            input: input(),
+            backend: backend,
+            context: context,
+            emit: { _ in }
+        )
+        XCTAssertEqual(backend.requests.first?.maxTokens, AgentSampling.defaultMaxTokens)
+        XCTAssertEqual(AgentSampling.defaultMaxTokens, 32_768)
+    }
+
     func testRunWithoutToolsReturnsFinalText() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace) }

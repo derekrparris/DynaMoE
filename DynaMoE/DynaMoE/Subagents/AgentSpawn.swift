@@ -80,7 +80,7 @@ nonisolated enum AgentSpawnError: LocalizedError, Equatable {
         case .invalidBudgetOverride(let detail):
             return "The spawn's budget was refused: \(detail) The run was not started."
         case .budgetAboveClamp(let field, let requested, let maximum):
-            return "This spawn asks for \(field) \(requested), above the maximum of \(maximum). Every preset already defaults to that maximum, so omit the field (or use \(maximum)). The run was not started."
+            return "This spawn asks for \(field) \(requested), above the maximum of \(maximum). Every preset already defaults to that maximum, so omit the field to get \(maximum). The run was not started."
         }
     }
 }

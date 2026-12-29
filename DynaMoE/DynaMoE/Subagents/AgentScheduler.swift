@@ -61,11 +61,11 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
 
     static let `default` = AgentSchedulerLimits()
 
-    /// The default approval park the admission floor covers: the 600 s
-    /// `SubagentApprovalCenter.defaultApprovalTimeout`, spelled out because
-    /// the scheduler is not allowed to read the MainActor approval center's
-    /// constants.
-    static let defaultApprovalParkSeconds: TimeInterval = 600
+    /// The default approval park the admission floor covers, read from the
+    /// one nonisolated constant the approval center also uses
+    /// (`SubagentApprovalTiming.defaultTimeout`, 600 s) so the floor and the
+    /// card cannot drift apart.
+    static let defaultApprovalParkSeconds: TimeInterval = SubagentApprovalTiming.defaultTimeout
 
     /// The admission wait for one class.
     ///
@@ -108,9 +108,9 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     /// same way. Kept as a pure function so the scheduler can be built without
     /// touching the operator's real defaults.
     static func approvalParkSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
-        let stored = defaults.object(forKey: "dynamoe_subagent_approval_timeout") as? Double
+        let stored = defaults.object(forKey: SubagentApprovalTiming.timeoutKey) as? Double
         let requested = stored.flatMap { $0 > 0 ? $0 : nil } ?? defaultApprovalParkSeconds
-        return min(requested, 86_400)
+        return min(requested, SubagentApprovalTiming.maximumTimeout)
     }
 
     /// Debug/settings seams. Each falls back to the default when absent or not
@@ -293,9 +293,29 @@ actor AgentScheduler {
                 base: pollIntervalNanoseconds,
                 maximum: maximumPollIntervalNanoseconds
             )
-            let remaining = UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: max(pollIntervalNanoseconds, min(delay, remaining)))
+            let sleepNanoseconds = Self.sleepDuration(
+                delay: delay,
+                secondsRemaining: deadline.timeIntervalSinceNow
+            )
+            try? await Task.sleep(nanoseconds: sleepNanoseconds)
         }
+    }
+
+    /// How long to sleep before the next admission check.
+    ///
+    /// `delay` (the backed-off poll interval) is the most a waiter sleeps,
+    /// but never past the deadline: the old `max(base, min(delay, remaining))`
+    /// forced at least the base interval even when less than that was left,
+    /// so a short wait overshot its own timeout. A remaining time below one
+    /// millisecond sleeps that time (0 when the deadline has passed) and the
+    /// loop then throws the timeout on time.
+    static func sleepDuration(
+        delay: UInt64,
+        secondsRemaining: TimeInterval
+    ) -> UInt64 {
+        guard secondsRemaining > 0 else { return 0 }
+        let remaining = UInt64(min(secondsRemaining * 1_000_000_000, Double(UInt64.max)))
+        return min(delay, remaining)
     }
 
     /// The poll delay after a waiter has waited `waited` seconds: the base

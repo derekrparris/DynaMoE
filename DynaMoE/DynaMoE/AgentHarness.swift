@@ -2562,15 +2562,22 @@ public final class SpawnSubagentTool: AgentTool {
         // A budget key that was SENT but cannot be read is refused here rather
         // than dropped: a run that silently loses its cost ceiling is unbounded
         // while the coordinator and the operator both believe it is capped.
+        // The three count fields are WHOLE numbers: a fractional value read
+        // through `NSNumber.intValue` would truncate (86,400.9 -> 86,400) and
+        // slip past the over-clamp refusal with a number nobody asked for.
         if let budgetObject = arguments["budget"] as? [String: Any] {
             let unreadable = budgetObject
                 .filter { key, value in
-                    Self.budgetKeys.contains(key) && Self.budgetNumber(value) == nil
+                    guard Self.budgetKeys.contains(key) else { return false }
+                    if Self.budgetIntegerKeys.contains(key) {
+                        return Self.budgetInteger(value) == nil
+                    }
+                    return Self.budgetNumber(value) == nil
                 }
                 .keys
                 .sorted()
             if !unreadable.isEmpty {
-                let err = "Error: budget field(s) \(unreadable.joined(separator: ", ")) could not be read as a number. Send them as numbers (or numeric strings) so the ceiling can be enforced."
+                let err = "Error: budget field(s) \(unreadable.joined(separator: ", ")) could not be read as a number. Send the count fields as whole numbers (or numeric strings) and max_cost_usd as a dollar amount so the budget can be enforced."
                 return (AgentHarness.toolErrorJSON(tool: "spawn_subagent", error: err), nil, err, false)
             }
         }
@@ -2983,6 +2990,12 @@ public final class SpawnSubagentTool: AgentTool {
         "max_steps", "max_completion_tokens", "max_wall_clock_seconds", "max_cost_usd"
     ]
 
+    /// The budget keys that must be whole numbers. `max_cost_usd` is the one
+    /// dollar amount and may be fractional.
+    static let budgetIntegerKeys: Set<String> = [
+        "max_steps", "max_completion_tokens", "max_wall_clock_seconds"
+    ]
+
     /// One budget value as a number, or nil when it cannot be read as one.
     ///
     /// A model writes JSON, and JSON has no integer type: `"max_cost_usd":
@@ -3000,13 +3013,34 @@ public final class SpawnSubagentTool: AgentTool {
         return nil
     }
 
+    /// One budget value as a WHOLE number, or nil when it is not one.
+    ///
+    /// `budgetNumber` alone would let a fractional value through: `NSNumber
+    /// .intValue` truncates, so `"max_wall_clock_seconds": "86400.9"` read as
+    /// 86,400 and passed every check while running with a number the caller
+    /// never named. A value that is not finite or not integral is refused by
+    /// `spawn_subagent` exactly like an unreadable one.
+    ///
+    /// A whole number beyond `Int`'s range saturates to `Int.max`/`Int.min`
+    /// (the value `NSNumber.intValue` used to produce), so it still reaches the
+    /// over-clamp refusal and that message names the field and the maximum
+    /// instead of claiming the number could not be read.
+    static func budgetInteger(_ raw: Any?) -> Int? {
+        guard let number = budgetNumber(raw) else { return nil }
+        let value = number.doubleValue
+        guard value.isFinite else { return nil }
+        if let exact = Int(exactly: value) { return exact }
+        guard value == value.rounded() else { return nil }
+        return value > 0 ? Int.max : Int.min
+    }
+
     private static func budgetOverrides(from raw: Any?) -> AgentBudgetOverrides? {
         guard let object = raw as? [String: Any] else { return nil }
-        // Values go through `budgetNumber`: a model writes JSON, and JSON has
-        // no integer type, so `"max_steps": "40"` must read as 40 rather than
-        // vanish. A key that is present and still unreadable is refused by
-        // `spawn_subagent` before it gets here.
-        func int(_ key: String) -> Int? { Self.budgetNumber(object[key])?.intValue }
+        // Values go through `budgetNumber`/`budgetInteger`: a model writes
+        // JSON, and JSON has no integer type, so `"max_steps": "40"` must read
+        // as 40 rather than vanish. A key that is present and still unreadable
+        // is refused by `spawn_subagent` before it gets here.
+        func int(_ key: String) -> Int? { Self.budgetInteger(object[key]) }
         func double(_ key: String) -> Double? { Self.budgetNumber(object[key])?.doubleValue }
         let overrides = AgentBudgetOverrides(
             maxSteps: int("max_steps"),

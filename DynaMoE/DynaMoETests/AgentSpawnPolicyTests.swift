@@ -324,6 +324,84 @@ final class AgentSpawnPolicyTests: XCTestCase {
                 )
             )
         }
+        // All three count fields are refused the same way, each naming itself.
+        let cases: [(AgentBudgetOverrides, String, Int, Int)] = [
+            (
+                AgentBudgetOverrides(maxSteps: AgentBudget.maximumSteps + 1),
+                "max_steps",
+                AgentBudget.maximumSteps + 1,
+                AgentBudget.maximumSteps
+            ),
+            (
+                AgentBudgetOverrides(maxCompletionTokens: AgentBudget.maximumCompletionTokens + 1),
+                "max_completion_tokens",
+                AgentBudget.maximumCompletionTokens + 1,
+                AgentBudget.maximumCompletionTokens
+            )
+        ]
+        for (overrides, field, requested, maximum) in cases {
+            do {
+                _ = try await AgentSpawnResolver.resolve(
+                    AgentSpawnRequest(
+                        role: "Codebase Researcher",
+                        taskDescription: "look",
+                        explicitToolNames: ["file_read"],
+                        budgetOverrides: overrides,
+                        workingDirectory: workingDirectory
+                    ),
+                    runId: UUID(),
+                    sessionId: UUID(),
+                    defaults: UserDefaults(suiteName: "dynamoe-tests-spawn-over-clamp-\(UUID().uuidString)")!
+                )
+                XCTFail("resolve must refuse \(field) above the clamp")
+            } catch {
+                XCTAssertEqual(
+                    error as? AgentSpawnError,
+                    .budgetAboveClamp(field: field, requested: requested, maximum: maximum)
+                )
+            }
+        }
+    }
+
+    /// The three count fields are whole numbers: a fractional value read
+    /// through `NSNumber.intValue` would truncate (86,400.9 -> 86,400) and
+    /// slip past the over-clamp refusal with a number nobody named.
+    func testAFractionalBudgetCountIsRefusedRatherThanTruncated() async throws {
+        let tool = SpawnSubagentTool()
+        let res = try await tool.execute(
+            arguments: [
+                "role": "Codebase Researcher",
+                "task_description": "look",
+                "backend": "local",
+                "budget": ["max_wall_clock_seconds": "86400.9"]
+            ],
+            workingDirectory: nil,
+            maxOutputLength: 2_000
+        )
+        XCTAssertNotNil(res.stderr, "a fractional count must be refused")
+        XCTAssertTrue((res.stderr ?? "").contains("max_wall_clock_seconds"), res.stderr ?? "")
+        XCTAssertNil(SpawnSubagentTool.budgetInteger("86400.9"))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(86_400.5))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(Double.nan))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(Double.infinity))
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger("86400"), 86_400)
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger(86_400), 86_400)
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger(86_400.0), 86_400)
+        XCTAssertEqual(
+            SpawnSubagentTool.budgetInteger(1e20),
+            Int.max,
+            "a whole number beyond Int's range saturates so the over-clamp refusal names the field"
+        )
+    }
+
+    /// The scheduler's approval park and the approval center's card timeout
+    /// share one nonisolated source of truth, so raising one cannot leave the
+    /// other behind.
+    func testTheApprovalTimingConstantsAreShared() {
+        XCTAssertEqual(SubagentApprovalCenter.approvalTimeoutKey, SubagentApprovalTiming.timeoutKey)
+        XCTAssertEqual(SubagentApprovalCenter.defaultApprovalTimeout, SubagentApprovalTiming.defaultTimeout)
+        XCTAssertEqual(SubagentApprovalCenter.maximumApprovalTimeout, SubagentApprovalTiming.maximumTimeout)
+        XCTAssertEqual(AgentSchedulerLimits.defaultApprovalParkSeconds, SubagentApprovalTiming.defaultTimeout)
     }
 
     func testAReadOnlySpawnThatForcesCloudNeedsAnOffDeviceCard() {

@@ -17,6 +17,17 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
     /// published output limit is recorded in. Injected so a test can pin the
     /// clamped `max_tokens` without touching the operator's real defaults.
     private let defaults: UserDefaults
+    /// The reply budget a provider refusal has already lowered for this run.
+    ///
+    /// The chat path keeps its lowered `activeBudget` for the rest of the run,
+    /// so a provider that refuses a budget WITHOUT naming a number costs one
+    /// wasted request per run there. This backend resolved the budget fresh on
+    /// every turn, so the same refusal cost one wasted request per STEP: the
+    /// next turn re-sent the number the provider had just rejected. The lowered
+    /// budget is remembered on the backend (which lives for the run) and is the
+    /// ceiling of every later turn's resolution.
+    private var providerRefusedBudget: Int?
+    private let lock = NSLock()
 
     init(
         provider: CloudProvider,
@@ -41,8 +52,8 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
     /// The reply budget this turn may carry, clamped to what the model can
     /// take.
     ///
-    /// `AgentSampling.default.maxTokens` is 8,192, which is above the output
-    /// cap of some models and above the whole window of a few. The chat path
+    /// `AgentSampling.default.maxTokens` is 32,768, which is above the output
+    /// cap of many models and above the whole window of some. The chat path
     /// clamps the same way before sending
     /// (`CloudContextPolicy.replyBudgetResolution`), but this backend used to
     /// pass the request's number straight through, so a cloud model with a
@@ -50,6 +61,9 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
     /// own published output limit and 20% of its context window both bind,
     /// and a model with no recorded capacity is held to
     /// `unknownWindowReplyCeiling` rather than sent an arbitrary number.
+    /// A budget a provider already refused without naming a number is
+    /// remembered for the rest of the run (`providerRefusedBudget`), so the
+    /// next turn does not send the rejected number again.
     func resolvedReplyBudget(for requested: Int) -> CloudContextPolicy.ReplyBudget {
         let window = CloudContextPolicy.window(
             forModelId: providerModelId,
@@ -61,11 +75,23 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
             providerId: providerId,
             defaults: defaults
         )?.maxOutput
+        let remembered = lock.withLock { providerRefusedBudget }
+        let ceiling = min(requested, remembered ?? requested)
         return CloudContextPolicy.replyBudgetResolution(
-            requested: requested,
+            requested: ceiling,
             window: window,
             outputLimit: outputLimit
         )
+    }
+
+    /// Remembers a budget a provider refused without naming a number, so the
+    /// next turn of this run asks for the lowered number instead of
+    /// rediscovering the refusal. A named cap is recorded in the observed
+    /// limits instead (`recordOutputLimit`), which outlives the run.
+    private func rememberRefusedBudget(_ effective: Int) {
+        lock.withLock {
+            providerRefusedBudget = min(providerRefusedBudget ?? effective, effective)
+        }
     }
 
     /// Records an output cap the provider named in a rejection, so the next
@@ -171,6 +197,8 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                     activeBudget = recovery.budget
                     if let published = recovery.publishedLimit {
                         recordOutputLimit(published)
+                    } else {
+                        rememberRefusedBudget(recovery.budget.effective)
                     }
                     Self.recordSpentUsage(receipt, pricing: pricing, into: request.usageLedger)
                     continue

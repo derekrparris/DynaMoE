@@ -472,13 +472,13 @@ final class CloudAgentBackendLogicTests: XCTestCase {
 
     // MARK: - Reply budget
 
-    /// `AgentSampling.default.maxTokens` is 8,192, which is above the output
-    /// cap of some cloud models and above the whole window of a few. The
+    /// `AgentSampling.default.maxTokens` is 32,768, which is above the output
+    /// cap of many cloud models and above the whole window of some. The
     /// backend clamps the reply budget the same way the chat path does
     /// (`CloudContextPolicy.replyBudgetResolution`) so a model with a smaller
     /// published cap never receives a 400 for a number it never published.
     func testTheReplyBudgetIsClampedToTheModelsPublishedOutputLimit() async throws {
-        XCTAssertEqual(AgentSampling.default.maxTokens, 8_192)
+        XCTAssertEqual(AgentSampling.default.maxTokens, 32_768)
         let defaults = scratchDefaults()
         CloudContextPolicy.recordObservedOutputLimit(
             4_096,
@@ -494,7 +494,7 @@ final class CloudAgentBackendLogicTests: XCTestCase {
         XCTAssertEqual(
             recorder.maxTokens,
             [4_096],
-            "the request must carry the model's published output limit, not the raw 8,192"
+            "the request must carry the model's published output limit, not the raw 32,768"
         )
     }
 
@@ -512,7 +512,7 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
             continuation.finish()
         }, defaults: defaults)
-        _ = try await backend.runTurn(Self.request(maxTokens: 8_192))
+        _ = try await backend.runTurn(Self.request(maxTokens: 32_768))
         XCTAssertEqual(
             recorder.maxTokens,
             [3_200],
@@ -545,16 +545,18 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             if attempt == 1 {
                 continuation.yield(.failed(.httpStatus(
                     code: 400,
-                    summary: "max_tokens: 8192 > 4096, which is the maximum allowed for this model"
+                    summary: "max_tokens: 16384 > 4096, which is the maximum allowed for this model"
                 )))
             } else {
                 continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
             }
             continuation.finish()
         }, defaults: defaults)
-        let turn = try await backend.runTurn(Self.request(maxTokens: 8_192))
+        let turn = try await backend.runTurn(Self.request(maxTokens: 32_768))
         XCTAssertEqual(turn.text, "ok")
-        XCTAssertEqual(recorder.maxTokens, [8_192, 4_096], "the retry carries the provider's named cap")
+        // The unrecorded model is first held to the conservative ceiling
+        // (16,384), then the retry carries the provider's named cap.
+        XCTAssertEqual(recorder.maxTokens, [16_384, 4_096], "the retry carries the provider's named cap")
         XCTAssertEqual(
             CloudContextPolicy.observedLimit(
                 forModelId: "test-model",
@@ -563,6 +565,37 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             )?.maxOutput,
             4_096,
             "the named cap is recorded for the next turn"
+        )
+    }
+
+    /// A provider that refuses the reply budget WITHOUT naming a number
+    /// lowers the budget for the retry, and the lowered number must be kept for
+    /// the rest of the run: resolving fresh from defaults on the next turn
+    /// would send the same rejected number again and burn one request per step.
+    func testANumberlessOutputBudgetRejectionIsRememberedForLaterTurns() async throws {
+        let defaults = scratchDefaults()
+        let (backend, recorder) = Self.backend(script: { attempt, continuation in
+            if attempt == 1 {
+                continuation.yield(.failed(.httpStatus(
+                    code: 400,
+                    summary: "max_tokens is too large for this model"
+                )))
+            } else {
+                continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            }
+            continuation.finish()
+        }, defaults: defaults)
+        let first = try await backend.runTurn(Self.request(maxTokens: 32_768))
+        XCTAssertEqual(first.text, "ok")
+        // The unrecorded model is held to 16,384 first; the numberless refusal
+        // halves that to 8,192.
+        XCTAssertEqual(recorder.maxTokens, [16_384, 8_192], "the numberless refusal halves the rejected budget")
+        let second = try await backend.runTurn(Self.request(maxTokens: 32_768))
+        XCTAssertEqual(second.text, "ok")
+        XCTAssertEqual(
+            recorder.maxTokens,
+            [16_384, 8_192, 8_192],
+            "the next turn keeps the lowered budget instead of re-sending the refused number"
         )
     }
 

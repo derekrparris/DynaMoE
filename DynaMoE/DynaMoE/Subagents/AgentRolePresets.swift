@@ -149,6 +149,13 @@ nonisolated enum AgentRolePresetCatalog {
     /// `AgentBudget`'s own bounds: an inflated `max_wall_clock_seconds` would
     /// trap the loop's nanosecond arithmetic and take the app down, and a
     /// runaway `max_steps` would keep a run alive for days.
+    ///
+    /// For a spawn this clamp is the FALLBACK, not the rule the model meets:
+    /// every preset already defaults to the clamp, so `AgentSpawnResolver.resolve`
+    /// refuses an override ABOVE one by name (`AgentSpawnError.budgetAboveClamp`)
+    /// before this is called. The clamp stays for other callers and for the
+    /// floor (`min(max(1, value), ...)`), which turns a zero or negative
+    /// override into 1 rather than a run that cannot take a step.
     static func budget(for definition: AgentPresetDefinition, overrides: AgentBudgetOverrides?) -> AgentBudget {
         var budget = AgentBudget(
             maxSteps: definition.maxSteps,

@@ -110,6 +110,31 @@ final class AgentSchedulerTests: XCTestCase {
         )
     }
 
+    /// The poll never sleeps past the deadline: a waiter with less than the
+    /// base interval left used to be forced to sleep the full base interval
+    /// and only then discover it had timed out.
+    func testTheQueuePollNeverSleepsPastItsDeadline() {
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 20_000_000, secondsRemaining: 0.005),
+            5_000_000,
+            "a waiter with 5 ms left sleeps 5 ms, not the 20 ms base interval"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 20_000_000, secondsRemaining: 10),
+            20_000_000,
+            "with time to spare the backed-off delay is the whole sleep"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: 0),
+            0,
+            "an expired deadline does not sleep at all"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: -1),
+            0
+        )
+    }
+
     /// A released ticket is gone: the admission cap is what a later spawn
     /// waits on, so a ticket that outlived its run would silently shrink the
     /// class's capacity. Release is idempotent (a defer plus a cancel path can

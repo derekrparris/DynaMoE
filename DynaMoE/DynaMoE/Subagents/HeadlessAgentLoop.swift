@@ -186,7 +186,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
 
             // The in-loop context is BOUNDED here. Every step appends its full
             // thinking text and every tool result verbatim, and the default
-            // budgets (1,000 steps x 8,192-token turns x 4,000-token
+            // budgets (1,000 steps x 32,768-token turns x 4,000-token
             // tool outputs) overflow any real context long before they bind —
             // the run used to die mid-work on the engine's context refusal,
             // after the spend. Once the history passes the character budget,

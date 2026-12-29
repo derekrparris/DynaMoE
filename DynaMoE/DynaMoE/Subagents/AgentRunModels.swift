@@ -714,7 +714,15 @@ nonisolated struct AgentSampling: Codable, Equatable, Sendable {
     var topP: Double
     var maxTokens: Int
 
-    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: 8192)
+    /// The per-turn reply cap every subagent run uses (the operator's choice:
+    /// a larger default than the chat path's, so one step can write a whole
+    /// file or a full review section without being cut off). The cloud backend
+    /// still clamps it to the model's published output limit and 20% of its
+    /// context window (`CloudContextPolicy.replyBudgetResolution`), and the
+    /// local engine clamps it to what the KV budget affords (`turnFit`), so
+    /// this is the number a model with room actually receives.
+    static let defaultMaxTokens = 32_768
+    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: defaultMaxTokens)
 }
 
 nonisolated enum AgentBackendMessage: Sendable {
