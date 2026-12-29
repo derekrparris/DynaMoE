@@ -44,18 +44,19 @@ final class AgentSchedulerTests: XCTestCase {
 
     /// Every class's ticket is held for its holder's WHOLE life (including an
     /// approval card), so every class's admission wait has to cover a standard
-    /// run plus its approval park. The configured value can only raise it.
+    /// run (the wall-clock clamp, 86,400 s) plus its 600 s approval park. The
+    /// configured value can only raise it.
     func testAdmissionCoversTheHoldersWholeBudgetForEveryClass() {
         var limits = AgentSchedulerLimits.default
         limits.queueTimeoutSeconds = 120
-        XCTAssertEqual(limits.queueTimeout(for: .local), 1_200)
+        XCTAssertEqual(limits.queueTimeout(for: .local), 87_000)
         XCTAssertEqual(
             limits.queueTimeout(for: .cloud(providerId: "p")),
-            1_200,
+            87_000,
             "cloud capacity is held for the run's life too, so the floor applies"
         )
-        limits.queueTimeoutSeconds = 2_400
-        XCTAssertEqual(limits.queueTimeout(for: .local), 2_400, "the configured value can raise the wait")
+        limits.queueTimeoutSeconds = 100_000
+        XCTAssertEqual(limits.queueTimeout(for: .local), 100_000, "the configured value can raise the wait")
     }
 
     /// A released ticket is gone: the admission cap is what a later spawn

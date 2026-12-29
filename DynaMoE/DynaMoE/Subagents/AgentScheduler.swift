@@ -60,8 +60,9 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     /// ends, not per step. The comment here used to claim otherwise and gave
     /// only local a floor, so a fourth spawn on one provider was refused after
     /// the configured 120 s while three legitimate holders were still working
-    /// through a 600 s budget. The floor now covers a standard run plus the
-    /// default approval park. The configured value can only raise it.
+    /// through a 600 s budget. The floor now covers a standard run (the
+    /// wall-clock clamp, 86,400 s) plus the default approval park. The
+    /// configured value can only raise it.
     ///
     /// A model-chosen wall clock above its preset's default is no longer an
     /// unattended hole: `spawnSubagentRequiresApproval` card-gates that
@@ -79,10 +80,11 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
         max(queueTimeoutSeconds, Self.standardRunLifetimeWithApproval)
     }
 
-    /// `AgentBudget.standard.maxWallClockSeconds` (600) plus the default
+    /// `AgentBudget.standard.maxWallClockSeconds` (86,400) plus the default
     /// approval park (600). Spelled out here because the scheduler is not
     /// allowed to read the MainActor approval center's constants.
-    static let standardRunLifetimeWithApproval: TimeInterval = 1_200
+    static let standardRunLifetimeWithApproval: TimeInterval =
+        TimeInterval(AgentBudget.standard.maxWallClockSeconds) + 600
 
     /// Debug/settings seams. Each falls back to the default when absent or not
     /// a positive number, because a capacity of zero would deadlock the queue.

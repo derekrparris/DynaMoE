@@ -63,12 +63,13 @@ final class SubagentApprovalCenterTests: XCTestCase {
         ))
     }
 
-    /// Both halves of containment are escape cards. The read that TAINTS a run
-    /// and the egress that carries the taint out were created with the default
-    /// `false`, so Turbo approved them silently — the one path a read of
-    /// `~/.ssh/id_ed25519` had out of the sandbox.
-    func testTurboNeverBypassesAnOutOfWorkspaceReadOrItsEgress() {
-        for tool in ["file_read", "lint_diagnostics", "web_fetch", "subq_decide"] {
+    /// Every containment-escape card is one Turbo Mode must not make on the
+    /// operator's behalf: an out-of-workspace write, a `.git` pointer rewrite,
+    /// a shell command, an apply. Reads no longer raise a card at all (the
+    /// read card and its egress taint were retired), so the list is the
+    /// write/execute surface that remains.
+    func testTurboNeverBypassesAContainmentEscapeForAnyTool() {
+        for tool in ["file_write", "file_edit", "git_commit", "shell_run", "subq_decide"] {
             XCTAssertFalse(SubagentApprovalCenter.turboBypasses(
                 request: request(tool: tool, containmentEscape: true),
                 honorsTurbo: true,

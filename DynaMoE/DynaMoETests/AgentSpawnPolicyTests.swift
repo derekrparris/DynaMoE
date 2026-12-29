@@ -39,13 +39,13 @@ final class AgentSpawnPolicyTests: XCTestCase {
         XCTAssertTrue(explore.toolNames.contains("file_read"))
         XCTAssertTrue(explore.toolNames.contains("web_search"))
         XCTAssertFalse(explore.canMutate)
-        XCTAssertEqual(explore.maxSteps, 16)
+        XCTAssertEqual(explore.maxSteps, AgentBudget.maximumSteps)
 
         let implementer = AgentRolePresetCatalog.definition(for: .implementer)
         XCTAssertTrue(implementer.toolNames.contains("file_edit"))
         XCTAssertTrue(implementer.toolNames.contains("shell_run"))
         XCTAssertTrue(implementer.canMutate)
-        XCTAssertEqual(implementer.maxSteps, 40)
+        XCTAssertEqual(implementer.maxSteps, AgentBudget.maximumSteps)
 
         let verifier = AgentRolePresetCatalog.definition(for: .verifier)
         XCTAssertTrue(verifier.toolNames.contains("lint_diagnostics"))
@@ -60,6 +60,18 @@ final class AgentSpawnPolicyTests: XCTestCase {
 
         let general = AgentRolePresetCatalog.definition(for: .general)
         XCTAssertFalse(general.canMutate, "general runs read by default")
+
+        // Every preset defaults to the clamps: the operator wants results, not
+        // a hard cap that stops a review mid-file.
+        for preset in AgentRolePreset.allCases {
+            let definition = AgentRolePresetCatalog.definition(for: preset)
+            XCTAssertEqual(definition.maxSteps, AgentBudget.maximumSteps, "\(preset)")
+            XCTAssertEqual(definition.maxCompletionTokens, AgentBudget.maximumCompletionTokens, "\(preset)")
+            XCTAssertEqual(definition.maxWallClockSeconds, AgentBudget.maximumWallClockSeconds, "\(preset)")
+        }
+        XCTAssertEqual(AgentBudget.standard.maxSteps, AgentBudget.maximumSteps)
+        XCTAssertEqual(AgentBudget.standard.maxCompletionTokens, AgentBudget.maximumCompletionTokens)
+        XCTAssertEqual(AgentBudget.standard.maxWallClockSeconds, AgentBudget.maximumWallClockSeconds)
     }
 
     func testRoleTitlesMapToPresets() {
@@ -260,16 +272,16 @@ final class AgentSpawnPolicyTests: XCTestCase {
 
     func testAModelChosenWallClockPastThePresetDefaultNeedsACard() {
         // A read-only LOCAL spawn is otherwise routine: no write tools, no
-        // off-device work. A model-chosen 24 h budget is not routine: the
-        // local engine is single-flight and a scheduler ticket is held for the
-        // run's whole life, so one unattended run blocks every later local
-        // spawn for the queue's admission budget with nothing the operator
-        // ever saw behind it.
+        // off-device work. A model-chosen wall clock above the preset's
+        // default is not routine: the local engine is single-flight and a
+        // scheduler ticket is held for the run's whole life, so one unattended
+        // run blocks every later local spawn for the queue's admission budget
+        // with nothing the operator ever saw behind it.
         let excessive: [String: Any] = [
             "role": "Codebase Researcher",
             "task_description": "look",
             "backend": "local",
-            "budget": ["max_wall_clock_seconds": 86_400]
+            "budget": ["max_wall_clock_seconds": 86_401]
         ]
         XCTAssertTrue(
             AgentHarness.spawnSubagentRequiresApproval(arguments: excessive, mode: .code),
@@ -283,11 +295,11 @@ final class AgentSpawnPolicyTests: XCTestCase {
             "role": "Codebase Researcher",
             "task_description": "look",
             "backend": "local",
-            "budget": ["max_wall_clock_seconds": 420]
+            "budget": ["max_wall_clock_seconds": 86_400]
         ]
         XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: within, mode: .code),
-            "the preset's own default is the unattended bound, so it needs no card"
+            "the preset's own default (the wall-clock clamp) is the unattended bound, so it needs no card"
         )
     }
 

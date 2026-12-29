@@ -100,10 +100,15 @@ nonisolated public struct AgentBudget: Codable, Equatable, Sendable {
     var maxWallClockSeconds: Int
     var maxCostUSD: Double?
 
+    /// The default budget, set to the clamps themselves: the operator is not
+    /// concerned with hard caps on subagents and wants results, so a run is
+    /// bounded by `complete`, the loop guards, the model's context limit or
+    /// Stop rather than by an arbitrary number. Every preset defaults to the
+    /// same values (`AgentRolePresetCatalog.definition(for:)`).
     static let standard = AgentBudget(
-        maxSteps: 24,
-        maxCompletionTokens: 24_000,
-        maxWallClockSeconds: 600,
+        maxSteps: maximumSteps,
+        maxCompletionTokens: maximumCompletionTokens,
+        maxWallClockSeconds: maximumWallClockSeconds,
         maxCostUSD: nil
     )
 
@@ -706,7 +711,7 @@ nonisolated struct AgentSampling: Codable, Equatable, Sendable {
     var topP: Double
     var maxTokens: Int
 
-    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: 2048)
+    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: 8192)
 }
 
 nonisolated enum AgentBackendMessage: Sendable {

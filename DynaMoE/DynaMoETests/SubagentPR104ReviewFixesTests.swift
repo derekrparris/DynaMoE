@@ -511,6 +511,10 @@ final class SubagentPR104ReviewFixesTests: XCTestCase {
     /// Every tool whose `path` can raise a containment card must name that path
     /// on the card. The three readers added after this switch was written were
     /// still naming the sandbox, which is the one thing the card exists to stop.
+    ///
+    /// Reads no longer raise a card in a subagent run, but `approvalDestination`
+    /// still names a path reader's destination for the legacy pipeline refusal
+    /// and for any future caller, so the mapping is pinned here.
     func testEveryPathReadToolNamesItsOwnDestination() {
         let escaped = "/tmp/dynamoe-outside-workspace/report.txt"
         for name in AgentHarness.pathReadToolNames.sorted() {

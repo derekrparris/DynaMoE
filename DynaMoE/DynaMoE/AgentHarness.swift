@@ -4687,24 +4687,14 @@ public final class AgentHarness {
     /// must not then move it, so this is the branch the commit guard checks
     /// HEAD against.
     public private(set) var workspaceBranch: String?
-    /// True once this run has read a path outside its workspace (or inside
-    /// `.git`). It never clears for the run's life.
-    ///
-    /// The write path was the only half enforced: a read-only run could read
-    /// any path it could name — `resolvePath` returns absolute and
-    /// `~`-expanded paths verbatim — and its own egress tools could send the
-    /// bytes out. Carding a `.git` read inside the workspace matters for the
-    /// same reason the write rule does: `.git/config` is where a remote URL's
-    /// embedded credential lives, and it is not work content.
-    ///
-    /// A read that leaves the workspace also TAINTS the run: a secret committed
-    /// INSIDE the workspace (a `.env`, a token in a source file) is readable
-    /// cardlessly, so egress is carded from then on as the other half of the
-    /// same leak. Read tools are listed by name so a new tool has to be added
-    /// deliberately rather than inheriting containment it does not have.
-    private var runReadOutsideWorkspace: Bool = false
     /// Tools that read a path the caller names. `codebase_search` is absent on
     /// purpose: it searches the workspace index and takes no path.
+    ///
+    /// A run-scoped read of any path is cardless (the operator's decision: a
+    /// subagent handed a review or analysis task must not stop on an approval
+    /// screen every time it opens a file). The set is still load-bearing for
+    /// `approvalDestination` (which names the path a card is about) and for
+    /// the legacy canned-pipeline containment refusal in `SubagentManager`.
     static let pathReadToolNames: Set<String> = [
         "file_read", "find_files", "grep_search", "find_symbol_definition", "find_references",
         // Same `path` argument and the same `resolvePath` call as `file_read`:
@@ -4723,10 +4713,6 @@ public final class AgentHarness {
         // model, so it is a read of that path by the same rule.
         "view_image"
     ]
-    /// Tools whose purpose is to send bytes off this Mac. `subq_decide` uploads
-    /// its `state` (and any image bytes) to the decisions API.
-    static let egressToolNames: Set<String> = ["web_fetch", "web_search", "subq_decide"]
-    public var runHasReadOutsideWorkspace: Bool { runReadOutsideWorkspace }
     public var runApprovalHandler: (@Sendable (AgentApprovalRequest) async -> Bool)?
 
     private init() {
@@ -6287,7 +6273,7 @@ public final class AgentHarness {
             lines.append("All relative paths in tool calls resolve against this worktree.")
             lines.append("- Keep every file read, write, edit, and git call inside \(workspace.path) (use relative paths from the repository root, or absolute paths under \(workspace.path)).")
             if let repoRoot = workspaceRepositoryRoot {
-                lines.append("- Do NOT read or write paths under the coordinator's main repository (\(repoRoot.path)): targeting that path escapes your isolated worktree, triggers a containment-escape approval prompt, and leaves the worktree empty.")
+                lines.append("- Do NOT write paths under the coordinator's main repository (\(repoRoot.path)): a write there escapes your isolated worktree, triggers a containment-escape approval prompt, and leaves the worktree empty. Reads anywhere are allowed, but only files inside the worktree are part of your diff.")
             }
             return lines.joined(separator: "\n") + "\n\n"
         }
@@ -6378,7 +6364,8 @@ public final class AgentHarness {
     /// budget to state.
     ///
     /// A run-scoped worker ALWAYS has one — every `AgentSpawnPlan` carries an
-    /// `AgentBudget` (16-40 steps, 16k-32k completion tokens, 420-900 s) — so
+    /// `AgentBudget` (every preset defaults to the clamps: 1,000 steps,
+    /// 10,000,000 completion tokens, 86,400 s) — so
     /// the old unconditional "you have a bounded step and token budget" was
     /// true but unactionable: a vague scarcity claim with no numbers reads as
     /// "stop early to conserve", which is the behaviour the coordinator's
@@ -6616,6 +6603,7 @@ public final class AgentHarness {
     - A subagent run is NOT finished work. Your turn is only complete once you have relayed the substance of its report (findings, summary, answer) in a reply addressed to the user.
     - Use `get_subagent_status` with `wait: true` to block until a background subagent finishes, then present its results. Use `send_subagent_message` to redirect a subagent that has drifted from its goal.
     - When you relay a subagent's results, always end with a final answer to the user. Do not end your turn after spawning, checking, or acknowledging a subagent — the task is only done when the user has received the outcome.
+    - Do not ration a subagent's budget. Every preset defaults to the maximum: \(AgentBudget.maximumSteps) steps, \(AgentBudget.maximumCompletionTokens) completion tokens and \(AgentBudget.maximumWallClockSeconds) seconds of wall clock. Omit `budget` when you spawn, and if you set one, use those values rather than smaller ones. Review and analysis runs are expected to read many files and take as long as they need: results matter more than caps. A run still ends itself on `complete`, a loop guard, the model's context limit, or Stop.
     """
 
     /// The follow-through rule both coordinator prompts carry.
@@ -8028,6 +8016,10 @@ public final class AgentHarness {
     /// reads for the same reason it does for writes: `.git/config` is where a
     /// remote URL's embedded credential lives, and the metadata is not what the
     /// run was asked to read.
+    ///
+    /// Run-scoped reads are no longer gated on this (the operator's decision
+    /// retired the read card and the egress taint). It remains the legacy
+    /// canned-pipeline containment refusal in `SubagentManager`.
     static func readEscapeDestination(_ call: ParsedToolCall, workspace: URL?) -> String? {
         guard let raw = call.arguments["path"] as? String, !raw.isEmpty else { return nil }
         let resolved = resolvePath(raw, workingDirectory: workspace)
@@ -8074,13 +8066,14 @@ public final class AgentHarness {
     /// Builds a two-paragraph containment-escape reason so the card summary stays
     /// concise while `Escape Details:` names the isolated worktree, target path,
     /// and (when applicable) the main repository being modified directly.
+    ///
+    /// Writes only: reads never raise a card in a subagent run, so there is no
+    /// read variant of this reason any more.
     private func containmentEscapeReason(
         summary: String,
         rawPath: String?,
-        resolvedDisplayPath: String?,
         workspace: URL?,
-        workingDirectory: URL?,
-        isWrite: Bool
+        workingDirectory: URL?
     ) -> String {
         guard let workspace else { return summary }
         var details: [String] = [
@@ -8090,18 +8083,14 @@ public final class AgentHarness {
             guard !raw.isEmpty else { return nil }
             return Self.resolvePath(raw, workingDirectory: workingDirectory ?? workspace)
         }
-        if let target = resolvedDisplayPath ?? resolvedURL.map({ Self.resolvedForContainment($0).path }) {
+        if let target = resolvedURL.map({ Self.resolvedForContainment($0).path }) {
             details.append("Requested target: \(target)")
         }
         if isWorkspaceIsolated,
            let repoRoot = workspaceRepositoryRoot,
            let resolvedURL,
            Self.contains(resolvedURL, in: repoRoot) {
-            if isWrite {
-                details.append("WARNING: This targets the coordinator's main repository (\(repoRoot.path)) instead of the isolated worktree. Approving it writes directly to the main working tree and bypasses apply_subagent_changes.")
-            } else {
-                details.append("WARNING: This reads from the coordinator's main repository (\(repoRoot.path)) instead of the isolated worktree.")
-            }
+            details.append("WARNING: This targets the coordinator's main repository (\(repoRoot.path)) instead of the isolated worktree. Approving it writes directly to the main working tree and bypasses apply_subagent_changes.")
         }
         return summary + "\n\n" + details.joined(separator: "\n")
     }
@@ -8150,42 +8139,15 @@ public final class AgentHarness {
                 rawArguments: call.rawArguments
             ))
         }
-        // The READ half of containment, decided before the policy switch
-        // because every policy is a rule about WRITES and none of them says
-        // anything about reads. `resolvePath` returns absolute and `~`-expanded
-        // paths verbatim, so a read-only run could name `~/.ssh/id_ed25519`
-        // with no card and post it out with its own egress tools.
-        if Self.pathReadToolNames.contains(call.name),
-           let escape = Self.readEscapeDestination(
-                call,
-                workspace: workingDirectory ?? defaultWorkingDirectory
-           ) {
-            // Taint FIRST: the card may be approved, and an approved read of a
-            // key is not an approved upload of it. Every later egress call in
-            // this run is carded from here on.
-            runReadOutsideWorkspace = true
-            // Both halves of containment are `containmentEscape`, so Turbo Mode
-            // cannot wave either through: a blank card is the same leak as no
-            // card, and the setting exists to skip ROUTINE writes.
-            let reason = containmentEscapeReason(
-                summary: "it reads outside the run's work files (\(escape))",
-                rawPath: call.arguments["path"] as? String,
-                resolvedDisplayPath: escape,
-                workspace: workingDirectory ?? defaultWorkingDirectory,
-                workingDirectory: workingDirectory,
-                isWrite: false
-            )
-            return ask(reason, containmentEscape: true)
-        }
-        // A secret committed inside the workspace is readable cardlessly, so
-        // containment alone does not stop the leak: once anything outside the
-        // workspace has been read, egress is the other half and gets a card.
-        if runReadOutsideWorkspace, Self.egressToolNames.contains(call.name) {
-            return ask(
-                "this run has read content from outside its workspace, and this call sends data off this Mac",
-                containmentEscape: true
-            )
-        }
+        // Reads are not gated here, in any policy and for any path. A subagent
+        // handed a review or analysis task reads files outside its workspace
+        // (another repo, a sibling checkout, `.ssh`, `.git/config`) as a
+        // matter of course, and a card per read made it unusable. The
+        // operator's decision (2026-12-28) retired both the read-containment
+        // card and the egress taint that followed an out-of-workspace read;
+        // every policy below is a rule about WRITES, and `subq_decide`'s own
+        // approval rules still apply. The write half of containment, shell_run,
+        // `.git` writes and `apply_subagent_changes` are unchanged.
         switch runApprovalPolicy {
         case .deny, .auto:
             if stateChanging { return .deny("this run has no write capability") }
@@ -8224,10 +8186,8 @@ public final class AgentHarness {
                     let reason = containmentEscapeReason(
                         summary: "it can change state outside the run's isolated workspace",
                         rawPath: call.arguments["path"] as? String,
-                        resolvedDisplayPath: nil,
                         workspace: workingDirectory ?? defaultWorkingDirectory,
-                        workingDirectory: workingDirectory,
-                        isWrite: true
+                        workingDirectory: workingDirectory
                     )
                     return ask(reason, containmentEscape: true)
                 }
@@ -8268,10 +8228,8 @@ public final class AgentHarness {
                         let reason = containmentEscapeReason(
                             summary: "it can change state outside the run's workspace",
                             rawPath: call.arguments["path"] as? String,
-                            resolvedDisplayPath: nil,
                             workspace: workingDirectory ?? defaultWorkingDirectory,
-                            workingDirectory: workingDirectory,
-                            isWrite: true
+                            workingDirectory: workingDirectory
                         )
                         return ask(reason, containmentEscape: true)
                     }

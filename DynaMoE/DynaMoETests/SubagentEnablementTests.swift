@@ -394,6 +394,18 @@ final class SubagentEnablementTests: XCTestCase {
         let on = AgentHarness.shared.buildSystemPrompt(baseSystem: "test")
         XCTAssertTrue(on.contains("# Subagent Result Delivery Policy"))
         XCTAssertTrue(on.contains("Use `get_subagent_status` with `wait: true`"))
+        XCTAssertTrue(
+            on.contains("\(AgentBudget.maximumSteps) steps"),
+            "the coordinator must be told the best-practice budget numbers: \(on)"
+        )
+        XCTAssertTrue(
+            on.contains("\(AgentBudget.maximumCompletionTokens) completion tokens"),
+            on
+        )
+        XCTAssertTrue(
+            on.contains("\(AgentBudget.maximumWallClockSeconds) seconds"),
+            on
+        )
         XCTAssertFalse(on.contains("Background subagents are turned off"))
 
         SubagentFeatureSettings.enabledOverrideForTesting = false
@@ -408,6 +420,7 @@ final class SubagentEnablementTests: XCTestCase {
             "the off body names the one subagent tool that remains available"
         )
         XCTAssertFalse(off.contains("Use `get_subagent_status` with `wait: true`"))
+        XCTAssertFalse(off.contains("\(AgentBudget.maximumSteps) steps"), off)
         // The relay paths are not gated, so an in-flight run still delivers a
         // report into this prompt. Without this duty the switch removes the
         // only instruction that makes the coordinator present it.
@@ -516,6 +529,10 @@ final class SubagentEnablementTests: XCTestCase {
         XCTAssertTrue(on.contains("# Subagent Result Delivery Policy"), on)
         XCTAssertTrue(on.contains("You are the COORDINATOR"), on)
         XCTAssertTrue(on.contains("[SUBAGENT_RESULT]"), on)
+        XCTAssertTrue(
+            on.contains("\(AgentBudget.maximumSteps) steps"),
+            "the cloud coordinator gets the same best-practice budget numbers: \(on)"
+        )
         XCTAssertFalse(on.contains("Background subagents are turned off"), on)
 
         SubagentFeatureSettings.enabledOverrideForTesting = false
