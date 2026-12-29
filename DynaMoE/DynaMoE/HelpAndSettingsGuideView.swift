@@ -196,6 +196,11 @@ struct HelpAndSettingsGuideView: View {
 
             infoBox(title: "Keyboard Shortcuts", icon: "command") {
                 VStack(alignment: .leading, spacing: 6) {
+                    shortcutRow("⌘N", "New Chat")
+                    shortcutRow("Fn+↑ / Fn+↓", "Select the chat above / below (scrolls one page while the chat window is focused)")
+                    shortcutRow("⇧Tab", "Toggle focus between the input box and the chat window")
+                    shortcutRow("↑ / ↓", "Scroll the chat window when it is focused")
+                    shortcutRow("⌘↑ / ⌘↓", "Jump to the beginning / end of the chat window when it is focused")
                     shortcutRow("⌘,", "Open Settings")
                     shortcutRow("⌘?", "Open this Help & Settings Guide")
                     shortcutRow("⌘0", "Actual Size (Reset Zoom)")

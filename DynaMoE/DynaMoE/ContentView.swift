@@ -736,6 +736,11 @@ struct ContentView: View {
     /// share ONE string across every chat, so selecting another conversation
     /// carried the text (and the staged images) into the newly selected one.
     @StateObject private var composerDrafts = ComposerDrafts()
+    /// The window's keyboard surface: the local key monitor, transcript focus and
+    /// the composer reference. Shared with `ChatDetailView`, which owns the
+    /// transcript keys; owned here because the New Chat command and the sidebar
+    /// selection are this view's.
+    @State private var keyboard = ChatKeyboardController()
     @State private var systemPrompt: String = ModelConfig.getUserDefaultSystemPrompt()
     @AppStorage("dynamoe_thinking_enabled") private var defaultThinkingEnabled: Bool = true
     @AppStorage("dynamoe_thinking_effort") private var defaultThinkingEffort: String = ThinkingEffort.high.rawValue
@@ -2170,6 +2175,142 @@ struct ContentView: View {
         return (fallback?.id, fallback?.displayName, fallback?.snapshotPath)
     }
 
+    /// Runs when the visible conversation changes, from the sidebar, a keyboard
+    /// shortcut, or a notification tap. Kept out of `body` so the window's view
+    /// expression stays small enough for the type checker.
+    private func sessionSelectionChanged(to newId: UUID?) {
+        // The session that was protected from pruning may have just changed,
+        // so re-run retention before switching models. It also refreshes the
+        // draft store's idea of which conversation is visible.
+        applyChatRetention()
+        guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
+        // Selecting a conversation whose turns go to a provider must not
+        // move the engine, for the same reason and with the same
+        // consequence as the send path: `switchModel` -> `completeModelSwitch`
+        // -> `coordinateCloudModelActivation` releases the resident weights
+        // and unmaps their mappings, which would kill a LOCAL turn still
+        // streaming in the chat the operator just clicked away from.
+        //
+        // This is the pre-existing behaviour slice 4 left open (see the plan's
+        // "Still open, knowingly"), and it is the one that made "run a local
+        // model and a cloud model at once" unreachable: the operator selects
+        // the cloud chat to start its turn, and that selection alone stops the
+        // local one.
+        //
+        // What it still costs, stated where the feature's scope is decided:
+        // TWO LOCAL conversations cannot stream at once. Selecting the second
+        // one runs the comparison below, and a different `selectedModelPath`
+        // reaches `switchModel` -> `stopEngineTurn`, which stops the first
+        // chat's turn. So the concurrency this branch ships is local + cloud
+        // (and cloud + cloud), not local + local. Lifting it means the engine
+        // holding two models' mappings at once, which is a memory question
+        // rather than a bookkeeping one — the store already keys turns per
+        // conversation and would allow it.
+        //
+        // Leaving the engine alone is also the honest answer for what the
+        // engine should be holding: a cloud conversation's model fields
+        // ADDRESS the provider, so there is no local model of its own to
+        // install, and the engine keeps serving whichever local conversation
+        // last used it until that conversation's own send says otherwise.
+        //
+        // What selection still owes is the engine-free half, the same one
+        // the send path settles: this chat's saved sampling profile and its
+        // reasoning ladder. Dropping them here would leave the composer's
+        // sliders and Reasoning menu showing the PREVIOUS model's values
+        // until the first send corrected them.
+        guard sessionSettlesEngine(newId) else {
+            prepareCloudTurnWithoutEngine(for: session)
+            return
+        }
+        // Selecting BACK into the conversation that is currently streaming
+        // must not switch a model it is already using. `switchModel`'s first
+        // act is `stopEngineTurn()`, so "make sure the engine holds this
+        // chat's model" is the wrong request when the engine holds it
+        // PRECISELY BECAUSE this chat's turn is running on it.
+        //
+        // The paths normally agree here, and after the activation fix above
+        // they agree in the case that exposed this. This guard is the
+        // independent safety net for the rest: a chat whose stored path
+        // differs in any way the comparison below can see — a persisted path
+        // that was normalized differently, a registry re-scan that re-created
+        // the entry, a hand-edited snapshot path — would otherwise take the
+        // reload path and kill a turn that is streaming perfectly well.
+        let engineIsRunningThisChat = turns.engineSessionIds.contains(newId)
+        if let targetPath = session.selectedModelPath,
+           !targetPath.isEmpty,
+           activeLoadedModelPath != targetPath,
+           !engineIsRunningThisChat {
+            let byPath = localModelManager.getModel(byId: targetPath)
+            let byId = byPath ?? localModelManager.getModel(byId: session.selectedModelId ?? "")
+            if let model = byId {
+                switchModel(to: model)
+            } else {
+                loadAndBridgeToMetal(filePath: targetPath)
+                activeLoadedModelPath = targetPath
+                let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: targetPath)
+                applyProfile(preferredProfile, for: targetPath)
+            }
+        } else {
+            // The engine already holds this chat's model (or the chat has
+            // no stored path yet), so nothing is switched and NOTHING
+            // restored the window's sampling profile. A cloud chat selected
+            // in between applied ITS profile to these @State values, and
+            // because slice 5a stopped the engine moving on a cloud
+            // selection, the comparison above no longer sees a difference on
+            // the way back — so the local turn sampled with the cloud
+            // model's temperature, penalties and system prompt until a real
+            // switch. Applying the conversation's own profile here is the
+            // return half of the cloud activation's.
+            applyLocalConversationProfile(for: session)
+        }
+    }
+
+    /// Creates a new conversation at the top of the sidebar and selects it.
+    ///
+    /// The backend this window is on is inherited rather than re-chosen: see
+    /// `newConversationModel`. Nothing is switched here, so opening a
+    /// conversation cannot move the app off the model it was already using.
+    ///
+    /// `focusingComposer` is for the ⌘N command, which puts the operator in the
+    /// new chat's input box. The sidebar's New Chat button leaves focus alone.
+    private func createNewChat(focusingComposer: Bool = false) {
+        let selection = Self.newConversationModel(
+            installedPath: installedModelPath,
+            activeName: activeModelDisplayName,
+            discoveredModels: localModelManager.discoveredModels,
+            fallback: localModelManager.getDefaultOrFirstModel()
+        )
+        let newSession = ChatSession(
+            title: "New Chat",
+            selectedModelId: selection.id,
+            selectedModelName: selection.name,
+            selectedModelPath: selection.path,
+            // Snapshot the system default: a new chat inherits
+            // it, and a later Settings change must not move a
+            // chat the operator is already working in.
+            workingDirectory: agentWorkingDirectory
+        )
+        sessions.insert(newSession, at: 0)
+        selectedSessionId = newSession.id
+        applyChatRetention()
+        if focusingComposer {
+            // The composer's text view is the same instance across conversations
+            // (only its draft changes), so focus can move right away.
+            keyboard.focusComposer()
+        }
+    }
+
+    /// Moves the sidebar selection `delta` rows in sidebar order (index 0 is the
+    /// top row), wrapping at the ends. The chat-above / chat-below shortcut.
+    private func selectSession(offsetBy delta: Int) {
+        guard let index = ChatKeyboardPolicy.neighborIndex(
+            current: sessions.firstIndex(where: { $0.id == visibleSessionId }),
+            delta: delta,
+            count: sessions.count
+        ) else { return }
+        selectedSessionId = sessions[index].id
+    }
+
     /// Installs a cloud provider model as the active backend. Nothing loads
     /// from disk, so any resident weights engine is released exactly like the
     /// system-model activation releases it: the working-set budget must not
@@ -2979,7 +3120,7 @@ struct ContentView: View {
 
     var body: some View {
         let levelCapable = activeModelSupportsThinkingLevels
-        return ZStack {
+        let content = ZStack {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 SidebarView(
                     // Route the binding through the computed `sessions` so sidebar
@@ -2994,29 +3135,7 @@ struct ContentView: View {
                     metalStatus: metalStatus,
                     currentRssGB: currentRssGB,
                     onNewChat: {
-                        // The backend this window is on, inherited rather than
-                        // re-chosen: see `newConversationModel`. Nothing is
-                        // switched here, so opening a conversation cannot move
-                        // the app off the model it was already using.
-                        let selection = Self.newConversationModel(
-                            installedPath: installedModelPath,
-                            activeName: activeModelDisplayName,
-                            discoveredModels: localModelManager.discoveredModels,
-                            fallback: localModelManager.getDefaultOrFirstModel()
-                        )
-                        let newSession = ChatSession(
-                            title: "New Chat",
-                            selectedModelId: selection.id,
-                            selectedModelName: selection.name,
-                            selectedModelPath: selection.path,
-                            // Snapshot the system default: a new chat inherits
-                            // it, and a later Settings change must not move a
-                            // chat the operator is already working in.
-                            workingDirectory: agentWorkingDirectory
-                        )
-                        sessions.insert(newSession, at: 0)
-                        selectedSessionId = newSession.id
-                        applyChatRetention()
+                        createNewChat()
                     },
                     onDeleteSession: { id in
                         PrefixCacheManager.shared.invalidate(sessionId: id)
@@ -3094,6 +3213,7 @@ struct ContentView: View {
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     drafts: composerDrafts,
+                    keyboard: keyboard,
                     isGenerating: turns.record(visibleSessionId) != nil,
                     // Per CONVERSATION, like the working directory below: the
                     // mode is the chat's, and only its own live turn locks it.
@@ -3192,7 +3312,9 @@ struct ContentView: View {
                               let idx = sessions.firstIndex(where: { $0.id == sid }) else { return }
                         sessions[idx].title = trimmed
                         sessions[idx].titleOrigin = .user
-                    }
+                    },
+                    onSelectPreviousSession: { selectSession(offsetBy: -1) },
+                    onSelectNextSession: { selectSession(offsetBy: 1) }
                 )
                 chatDetail
                     // The composer reads this ladder for every streamed frame,
@@ -3254,253 +3376,193 @@ struct ContentView: View {
             // the window it landed on the composer's own controls, and the
             // composer already reports refusals — two surfaces for one fact.
         }
-        .onChange(of: isSettingsPresented) { isPresented in
-            if isPresented {
-                openSettingsWindow()
-                isSettingsPresented = false
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openDynaMoESettings)) { _ in
-            openSettingsWindow()
-        }
-        .onChange(of: currentRssGB) { _ in
-            syncSettingsWindowIfNeeded()
-        }
-        .onChange(of: residentExpertCount) { _ in
-            syncSettingsWindowIfNeeded()
-        }
-        .onChange(of: cacheHitRate) { _ in
-            syncSettingsWindowIfNeeded()
-        }
-        .onChange(of: activeLoadedModelPath) { _ in
-            syncSettingsWindowIfNeeded()
-        }
-        .onChange(of: memoryExecutionMode) { newMode in
-            applyMemoryExecutionMode(newMode)
-            syncSettingsWindowIfNeeded()
-        }
-        .onChange(of: memoryBudgetMode) { newBudget in
-            applyMemoryBudgetMode(newBudget)
-            syncSettingsWindowIfNeeded()
-        }
-        .onAppear {
-            composerDrafts.noteVisible(visibleSessionId)
-            refreshCloudReasoningCache()
-            if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
-                launchPlaceholderId = sessions[0].id
-            }
-            if selectedSessionId == nil {
-                selectedSessionId = sessions.first?.id
-            }
-            if summary == nil {
-                let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
-                if !isTesting, let initialModel = localModelManager.getDefaultOrFirstModel() {
-                    switchModel(to: initialModel)
-                }
-            } else {
-                let initialProfile = ModelProfileManager.shared.getActiveProfile(for: activeLoadedModelPath ?? localModelManager.defaultModelId)
-                applyProfile(initialProfile, for: activeLoadedModelPath ?? localModelManager.defaultModelId)
-            }
-            updatePagingStats()
+        return windowLifecycleTasks(windowStateObservers(content))
+    }
 
-            // AppKit hands the window's automatic key-view focus to the first
-            // control as the window appears, lighting up a focus ring the
-            // moment the app opens. Clearing the first responder rests focus on
-            // the window instead, so no control is highlighted until the user
-            // navigates with the keyboard, where the standard ring returns.
-            DispatchQueue.main.async {
-                NSApp.keyWindow?.makeFirstResponder(nil)
+    /// The window-level observers that keep shared app state in step with the
+    /// chat on screen. Split into two helpers so no single SwiftUI expression
+    /// grows past what the Swift type checker will solve in reasonable time.
+    private func windowStateObservers<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: isSettingsPresented) { isPresented in
+                if isPresented {
+                    openSettingsWindow()
+                    isSettingsPresented = false
+                }
             }
-        }
-        .onChange(of: selectedSessionId) { (newId: UUID?) in
-            // The session that was protected from pruning may have just changed,
-            // so re-run retention before switching models. It also refreshes the
-            // draft store's idea of which conversation is visible.
-            applyChatRetention()
-            guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
-            // Selecting a conversation whose turns go to a provider must not
-            // move the engine, for the same reason and with the same
-            // consequence as the send path: `switchModel` -> `completeModelSwitch`
-            // -> `coordinateCloudModelActivation` releases the resident weights
-            // and unmaps their mappings, which would kill a LOCAL turn still
-            // streaming in the chat the operator just clicked away from.
-            //
-            // This is the pre-existing behaviour slice 4 left open (see the plan's
-            // "Still open, knowingly"), and it is the one that made "run a local
-            // model and a cloud model at once" unreachable: the operator selects
-            // the cloud chat to start its turn, and that selection alone stops the
-            // local one.
-            //
-            // What it still costs, stated where the feature's scope is decided:
-            // TWO LOCAL conversations cannot stream at once. Selecting the second
-            // one runs the comparison below, and a different `selectedModelPath`
-            // reaches `switchModel` -> `stopEngineTurn`, which stops the first
-            // chat's turn. So the concurrency this branch ships is local + cloud
-            // (and cloud + cloud), not local + local. Lifting it means the engine
-            // holding two models' mappings at once, which is a memory question
-            // rather than a bookkeeping one — the store already keys turns per
-            // conversation and would allow it.
-            //
-            // Leaving the engine alone is also the honest answer for what the
-            // engine should be holding: a cloud conversation's model fields
-            // ADDRESS the provider, so there is no local model of its own to
-            // install, and the engine keeps serving whichever local conversation
-            // last used it until that conversation's own send says otherwise.
-            //
-            // What selection still owes is the engine-free half, the same one
-            // the send path settles: this chat's saved sampling profile and its
-            // reasoning ladder. Dropping them here would leave the composer's
-            // sliders and Reasoning menu showing the PREVIOUS model's values
-            // until the first send corrected them.
-            guard sessionSettlesEngine(newId) else {
-                prepareCloudTurnWithoutEngine(for: session)
-                return
+            .onReceive(NotificationCenter.default.publisher(for: .openDynaMoESettings)) { _ in
+                openSettingsWindow()
             }
-            // Selecting BACK into the conversation that is currently streaming
-            // must not switch a model it is already using. `switchModel`'s first
-            // act is `stopEngineTurn()`, so "make sure the engine holds this
-            // chat's model" is the wrong request when the engine holds it
-            // PRECISELY BECAUSE this chat's turn is running on it.
-            //
-            // The paths normally agree here, and after the activation fix above
-            // they agree in the case that exposed this. This guard is the
-            // independent safety net for the rest: a chat whose stored path
-            // differs in any way the comparison below can see — a persisted path
-            // that was normalized differently, a registry re-scan that re-created
-            // the entry, a hand-edited snapshot path — would otherwise take the
-            // reload path and kill a turn that is streaming perfectly well.
-            let engineIsRunningThisChat = turns.engineSessionIds.contains(newId)
-            if let targetPath = session.selectedModelPath,
-               !targetPath.isEmpty,
-               activeLoadedModelPath != targetPath,
-               !engineIsRunningThisChat {
-                let byPath = localModelManager.getModel(byId: targetPath)
-                let byId = byPath ?? localModelManager.getModel(byId: session.selectedModelId ?? "")
-                if let model = byId {
-                    switchModel(to: model)
+            .onReceive(NotificationCenter.default.publisher(for: .newChatRequested)) { _ in
+                // ⌘N focuses the new chat's input box; the sidebar's New Chat button
+                // keeps its existing behavior and leaves focus where it is.
+                createNewChat(focusingComposer: true)
+            }
+            .onChange(of: currentRssGB) { _ in
+                syncSettingsWindowIfNeeded()
+            }
+            .onChange(of: residentExpertCount) { _ in
+                syncSettingsWindowIfNeeded()
+            }
+            .onChange(of: cacheHitRate) { _ in
+                syncSettingsWindowIfNeeded()
+            }
+            .onChange(of: activeLoadedModelPath) { _ in
+                syncSettingsWindowIfNeeded()
+            }
+            .onChange(of: memoryExecutionMode) { newMode in
+                applyMemoryExecutionMode(newMode)
+                syncSettingsWindowIfNeeded()
+            }
+            .onChange(of: memoryBudgetMode) { newBudget in
+                applyMemoryBudgetMode(newBudget)
+                syncSettingsWindowIfNeeded()
+            }
+            .onAppear {
+                keyboard.installMonitor()
+                composerDrafts.noteVisible(visibleSessionId)
+                refreshCloudReasoningCache()
+                if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
+                    launchPlaceholderId = sessions[0].id
+                }
+                if selectedSessionId == nil {
+                    selectedSessionId = sessions.first?.id
+                }
+                if summary == nil {
+                    let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
+                    if !isTesting, let initialModel = localModelManager.getDefaultOrFirstModel() {
+                        switchModel(to: initialModel)
+                    }
                 } else {
-                    loadAndBridgeToMetal(filePath: targetPath)
-                    activeLoadedModelPath = targetPath
-                    let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: targetPath)
-                    applyProfile(preferredProfile, for: targetPath)
+                    let initialProfile = ModelProfileManager.shared.getActiveProfile(for: activeLoadedModelPath ?? localModelManager.defaultModelId)
+                    applyProfile(initialProfile, for: activeLoadedModelPath ?? localModelManager.defaultModelId)
                 }
-            } else {
-                // The engine already holds this chat's model (or the chat has
-                // no stored path yet), so nothing is switched and NOTHING
-                // restored the window's sampling profile. A cloud chat selected
-                // in between applied ITS profile to these @State values, and
-                // because slice 5a stopped the engine moving on a cloud
-                // selection, the comparison above no longer sees a difference on
-                // the way back — so the local turn sampled with the cloud
-                // model's temperature, penalties and system prompt until a real
-                // switch. Applying the conversation's own profile here is the
-                // return half of the cloud activation's.
-                applyLocalConversationProfile(for: session)
-            }
-        }
-        .onChange(of: sessionPersistRevision) { _ in
-            // A revision counter rather than the whole `sessions` array: streaming
-            // mutates the array every token, and deep-comparing all message text
-            // on the main actor each time scales with total history.
-            scheduleSessionPersist()
-        }
-        .onChange(of: chatRetentionLimit) { _ in
-            applyChatRetention()
-        }
-        .onChange(of: chatAutoDeleteEnabled) { _ in
-            applyChatRetention()
-        }
-        .onChange(of: isGeneratingText) { generating in
-            // A session kept alive only because it was generating becomes
-            // prunable the moment generation stops, so recheck retention then.
-            if !generating {
-                // The net, not the mechanism: `endTurn` already ends each row
-                // as its record leaves. This catches the paths that produced
-                // no terminal call of their own, and it stays exact by asking
-                // the store which rows are still owed a mark rather than
-                // clearing the registry wholesale — a row published for a
-                // record that exists must survive, whichever pass looks at it.
-                //
-                // The diff this replaces could never fire: every mutator
-                // refreshed its "previously running" set AFTER mutating, so by
-                // the time this observer ran the set already agreed with the
-                // store. The safety net had silently gone. Deriving the
-                // difference here, at read time, cannot go stale.
-                reconcileSessionActivity()
-                applyChatRetention()
-                // A background/interrupted send may have switched the engine to
-                // another conversation's model; restore the selected one so the
-                // next ordinary send does not run on the wrong model. Skip while an
-                // interrupt replacement or teardown is still mid-flight: those
-                // paths intentionally target another conversation's model, and
-                // restoring the selection now would undo that switch. The
-                // replacement's own end-of-turn change re-runs this later.
-                if interruptSendTask == nil && generationTeardownTask == nil {
-                    reconcileEngineWithSelection()
-                }
-            }
-        }
-        .onChange(of: turboModeForNotice) { previous, current in
-            // The UI's `@AppStorage` bindings write straight to defaults, so a
-            // human-made flip never passes through `TurboModeSettings.set`;
-            // this observer is what puts it in the unified log and announces it.
-            TurboModeSettings.logObservedChange(from: previous, to: current)
-            showTurboModeNotice(current)
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                // Retry a history load that failed or never ran, so a transient
-                // read failure does not hide every conversation for the whole run.
-                Task { await loadPersistedSessionsIfNeeded() }
-                // The operator is about to look at the toolbar: re-ask git,
-                // and `gh` when its minute is up (the store's throttle).
-                refreshVisibleGit()
-            } else {
-                flushSessionPersist()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            flushSessionPersist()
-            // flushSessionPersist only enqueues the write; block until the
-            // utility queue drains so the process cannot exit first.
-            ChatSessionStore.shared.flushPendingIO()
-            // No subagent outlives the app: a child's cloud stream, local step or
-            // pending approval card would otherwise be cut off without a report.
-            // `cancelAll` skips runs that already finished. Approvals are
-            // cancelled BEFORE the store flush (not after): a stopped run's
-            // approval resolves rejected immediately, and the record write that
-            // follows is what the flush is for. Cancelling them after the flush
-            // left the last state change unwritten on the way out.
-            SubagentManager.shared.cancelAll()
-            ActionApprovalManager.shared.cancelAll()
-            AgentRunStore.shared.flush()
-        }
-        // A notification tap names the conversation its run belongs to: the
-        // inspector is session-scoped, so the tap has to select that chat
-        // before the drawer opens, or it lands on a list the run is not in.
-        .onReceive(NotificationCenter.default.publisher(for: SubagentNotifier.revealRunNotification)) { note in
-            revealConversationForSubagentRun(note)
-        }
-        .task {
-            await loadPersistedSessionsIfNeeded()
-            applyPendingReveal()
-        }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 updatePagingStats()
+
+                // AppKit hands the window's automatic key-view focus to the first
+                // control as the window appears, lighting up a focus ring the
+                // moment the app opens. Clearing the first responder rests focus on
+                // the window instead, so no control is highlighted until the user
+                // navigates with the keyboard, where the standard ring returns.
+                DispatchQueue.main.async {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
             }
-        }
-        // Git context refresh: on appear / session switch / folder change (the
-        // task id carries all three), then a slow tick while the app is active.
-        // A turn ending in the visible conversation forces the PR probe (see
-        // `endTurn`); activation only re-asks git, and the store's 60 s
-        // throttle covers `gh`. The store's compare-before-publish keeps the
-        // tick from churning the window.
-        .task(id: gitRefreshTaskId) {
-            gitStatusStore.prune(keeping: knownGitDirectories())
-            await runGitRefreshLoop(directory: visibleGitDirectory)
-        }
+            .onDisappear {
+                keyboard.removeMonitor()
+            }
+            .onChange(of: selectedSessionId) { (newId: UUID?) in
+                sessionSelectionChanged(to: newId)
+            }
+    }
+
+    /// Timers and tasks that outlive a single render: persistence scheduling,
+    /// lifecycle notifications and the git refresh loop.
+    private func windowLifecycleTasks<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: sessionPersistRevision) { _ in
+                // A revision counter rather than the whole `sessions` array: streaming
+                // mutates the array every token, and deep-comparing all message text
+                // on the main actor each time scales with total history.
+                scheduleSessionPersist()
+            }
+            .onChange(of: chatRetentionLimit) { _ in
+                applyChatRetention()
+            }
+            .onChange(of: chatAutoDeleteEnabled) { _ in
+                applyChatRetention()
+            }
+            .onChange(of: isGeneratingText) { generating in
+                // A session kept alive only because it was generating becomes
+                // prunable the moment generation stops, so recheck retention then.
+                if !generating {
+                    // The net, not the mechanism: `endTurn` already ends each row
+                    // as its record leaves. This catches the paths that produced
+                    // no terminal call of their own, and it stays exact by asking
+                    // the store which rows are still owed a mark rather than
+                    // clearing the registry wholesale — a row published for a
+                    // record that exists must survive, whichever pass looks at it.
+                    //
+                    // The diff this replaces could never fire: every mutator
+                    // refreshed its "previously running" set AFTER mutating, so by
+                    // the time this observer ran the set already agreed with the
+                    // store. The safety net had silently gone. Deriving the
+                    // difference here, at read time, cannot go stale.
+                    reconcileSessionActivity()
+                    applyChatRetention()
+                    // A background/interrupted send may have switched the engine to
+                    // another conversation's model; restore the selected one so the
+                    // next ordinary send does not run on the wrong model. Skip while an
+                    // interrupt replacement or teardown is still mid-flight: those
+                    // paths intentionally target another conversation's model, and
+                    // restoring the selection now would undo that switch. The
+                    // replacement's own end-of-turn change re-runs this later.
+                    if interruptSendTask == nil && generationTeardownTask == nil {
+                        reconcileEngineWithSelection()
+                    }
+                }
+            }
+            .onChange(of: turboModeForNotice) { previous, current in
+                // The UI's `@AppStorage` bindings write straight to defaults, so a
+                // human-made flip never passes through `TurboModeSettings.set`;
+                // this observer is what puts it in the unified log and announces it.
+                TurboModeSettings.logObservedChange(from: previous, to: current)
+                showTurboModeNotice(current)
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    // Retry a history load that failed or never ran, so a transient
+                    // read failure does not hide every conversation for the whole run.
+                    Task { await loadPersistedSessionsIfNeeded() }
+                    // The operator is about to look at the toolbar: re-ask git,
+                    // and `gh` when its minute is up (the store's throttle).
+                    refreshVisibleGit()
+                } else {
+                    flushSessionPersist()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                flushSessionPersist()
+                // flushSessionPersist only enqueues the write; block until the
+                // utility queue drains so the process cannot exit first.
+                ChatSessionStore.shared.flushPendingIO()
+                // No subagent outlives the app: a child's cloud stream, local step or
+                // pending approval card would otherwise be cut off without a report.
+                // `cancelAll` skips runs that already finished. Approvals are
+                // cancelled BEFORE the store flush (not after): a stopped run's
+                // approval resolves rejected immediately, and the record write that
+                // follows is what the flush is for. Cancelling them after the flush
+                // left the last state change unwritten on the way out.
+                SubagentManager.shared.cancelAll()
+                ActionApprovalManager.shared.cancelAll()
+                AgentRunStore.shared.flush()
+            }
+            // A notification tap names the conversation its run belongs to: the
+            // inspector is session-scoped, so the tap has to select that chat
+            // before the drawer opens, or it lands on a list the run is not in.
+            .onReceive(NotificationCenter.default.publisher(for: SubagentNotifier.revealRunNotification)) { note in
+                revealConversationForSubagentRun(note)
+            }
+            .task {
+                await loadPersistedSessionsIfNeeded()
+                applyPendingReveal()
+            }
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    updatePagingStats()
+                }
+            }
+            // Git context refresh: on appear / session switch / folder change (the
+            // task id carries all three), then a slow tick while the app is active.
+            // A turn ending in the visible conversation forces the PR probe (see
+            // `endTurn`); activation only re-asks git, and the store's 60 s
+            // throttle covers `gh`. The store's compare-before-publish keeps the
+            // tick from churning the window.
+            .task(id: gitRefreshTaskId) {
+                gitStatusStore.prune(keeping: knownGitDirectories())
+                await runGitRefreshLoop(directory: visibleGitDirectory)
+            }
     }
 
     // MARK: - Independent Settings Window Management
