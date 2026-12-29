@@ -7183,6 +7183,7 @@ struct ToolCallCardView: View {
         case "skill_load": return "book.closed.fill"
         case "subq_decide": return "arrow.triangle.branch"
         case "view_image": return "photo"
+        case "ask_user": return "questionmark.bubble.fill"
         case "complete": return "checkmark.seal.fill"
         default: return "wrench.and.screwdriver.fill"
         }
@@ -7220,6 +7221,8 @@ struct ToolCallCardView: View {
             let names = SubQDecideTool.questionNames(from: call.arguments["questions"])
             guard let first = names.first else { return "Decision" }
             return names.count == 1 ? first : "\(first) +\(names.count - 1)"
+        case "ask_user":
+            return AskUserTool.cardSummary(for: call) ?? call.rawArguments
         case "spawn_subagent":
             let role = call.arguments["role"] ?? "Subagent"
             let task = call.arguments["task_description"] ?? ""
@@ -7329,6 +7332,15 @@ struct ToolCallCardView: View {
                                 .font(.system(size: 10.5, weight: .bold))
                                 .foregroundColor(.orange)
                         }
+                    case .awaitingInput:
+                        HStack(spacing: 4) {
+                            Image(systemName: "questionmark.bubble.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.orange)
+                            Text("Waiting for your answer")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
                     case .withheld:
                         HStack(spacing: 4) {
                             Image(systemName: "shield.lefthalf.filled")
@@ -7369,6 +7381,14 @@ struct ToolCallCardView: View {
             // clickable to open the asset, rather than only the file name.
             if let attachments = call.attachments, !attachments.isEmpty {
                 TranscriptAttachmentStrip(attachments: attachments)
+            }
+
+            // The agent's questions, asked mid-turn: the interactive form while
+            // the turn is parked, the recorded answers once sent. The timeline
+            // card is the live path; this keeps both card surfaces identical.
+            if call.name == AskUserTool.toolName, let exchange = call.userQuestion {
+                UserQuestionCardView(call: call, exchange: exchange)
+                    .padding(.top, 2)
             }
 
             if isExpanded {
@@ -7497,6 +7517,7 @@ struct ToolCallCardView: View {
         case .success: return .green
         case .error: return .red
         case .awaitingApproval: return .orange
+        case .awaitingInput: return .orange
         case .rejected: return .secondary
         case .withheld: return .purple
         }

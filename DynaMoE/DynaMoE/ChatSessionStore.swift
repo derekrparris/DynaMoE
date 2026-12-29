@@ -291,7 +291,7 @@ final class ChatSessionStore: ObservableObject {
             guard var calls = restored.messages[idx].toolCalls, !calls.isEmpty else { continue }
             for cIdx in calls.indices {
                 switch calls[cIdx].status {
-                case .running, .awaitingApproval:
+                case .running, .awaitingApproval, .awaitingInput:
                     calls[cIdx].status = .error
                     calls[cIdx].error = "Interrupted when the app closed."
                     calls[cIdx].output = nil

@@ -135,15 +135,22 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
         /// chat wore the same working pulse as one producing tokens, so an
         /// agent could sit still indefinitely with no cue anywhere on screen.
         case awaitingApproval
+        /// PARKED on a human for an answer: the turn's `ask_user` call is waiting for
+        /// the operator to answer the question card in its transcript.
+        ///
+        /// Same reasoning as `awaitingApproval`: the time is a person's, not the
+        /// model's, and the turn still holds its slot.
+        case awaitingInput
 
         /// Whether the row should carry the working pulse.
         ///
         /// A queued turn is NOT working: it is waiting, and a pulse would claim
         /// progress that is not happening. That is what `clock` is for. An
-        /// awaiting-approval turn is waiting on a human for the same reason.
+        /// awaiting-approval or awaiting-input turn is waiting on a human for the
+        /// same reason.
         var isWorking: Bool {
             switch self {
-            case .queued, .awaitingApproval: return false
+            case .queued, .awaitingApproval, .awaitingInput: return false
             case .preparing, .streaming, .runningTool: return true
             }
         }
@@ -347,6 +354,12 @@ extension SessionActivity {
             case .localWeights: return "Local model — waiting for your approval to run a tool"
             case .appleFoundationModel: return "Apple Foundation Model — waiting for your approval to run a tool"
             case .cloud: return "\(cloudName) — waiting for your approval to run a tool"
+            }
+        case .awaitingInput:
+            switch kind {
+            case .localWeights: return "Local model — waiting for your answer to a question"
+            case .appleFoundationModel: return "Apple Foundation Model — waiting for your answer to a question"
+            case .cloud: return "\(cloudName) — waiting for your answer to a question"
             }
         }
     }

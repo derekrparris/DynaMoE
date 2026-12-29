@@ -220,6 +220,12 @@ struct SessionActivityIcon: View {
             // answer, and this row may not be the one on screen.
             Image(systemName: "hand.raised.fill")
                 .foregroundColor(.orange.opacity(0.85))
+        } else if activity.phase == .awaitingInput {
+            // A question mark rather than the approval hand: the turn is
+            // waiting on the operator's answer to an `ask_user` card in its
+            // transcript. Static orange like the approval mark.
+            Image(systemName: "questionmark.bubble.fill")
+                .foregroundColor(.orange.opacity(0.85))
         } else {
             switch activity.kind {
             case .localWeights:

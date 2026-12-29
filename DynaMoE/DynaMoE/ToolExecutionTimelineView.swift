@@ -125,6 +125,7 @@ struct StepNodeBadge: View {
         case .success: return .green
         case .error: return .red
         case .awaitingApproval: return .orange
+        case .awaitingInput: return .orange
         case .rejected: return .secondary
         case .withheld: return .purple
         }
@@ -209,6 +210,7 @@ struct TimelineStepCardView: View {
         case "skill_load": return "book.closed.fill"
         case "subq_decide": return "arrow.triangle.branch"
         case "view_image": return "photo"
+        case "ask_user": return "questionmark.bubble.fill"
         case "complete": return "checkmark.seal.fill"
         default: return "wrench.and.screwdriver.fill"
         }
@@ -220,6 +222,7 @@ struct TimelineStepCardView: View {
         case .success: return .green
         case .error: return .red
         case .awaitingApproval: return .orange
+        case .awaitingInput: return .orange
         case .rejected: return .secondary
         case .withheld: return .purple
         }
@@ -253,6 +256,8 @@ struct TimelineStepCardView: View {
             let names = SubQDecideTool.questionNames(from: call.arguments["questions"])
             guard let first = names.first else { return "Decision" }
             return names.count == 1 ? first : "\(first) +\(names.count - 1)"
+        case "ask_user":
+            return AskUserTool.cardSummary(for: call) ?? call.rawArguments
         case "complete":
             return call.arguments["summary"] ?? "Completed"
         case "spawn_subagent":
@@ -433,6 +438,15 @@ struct TimelineStepCardView: View {
                                 .font(.system(size: 10.5, weight: .bold))
                                 .foregroundColor(.orange)
                         }
+                    case .awaitingInput:
+                        HStack(spacing: 4) {
+                            Image(systemName: "questionmark.bubble.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.orange)
+                            Text("Waiting for your answer")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
                     case .withheld:
                         HStack(spacing: 4) {
                             Image(systemName: "shield.lefthalf.filled")
@@ -463,7 +477,7 @@ struct TimelineStepCardView: View {
                 .cornerRadius(7)
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .stroke(call.status == .running ? Color.indigo.opacity(0.3) : (call.status == .awaitingApproval ? Color.orange.opacity(0.4) : Color.primary.opacity(0.06)), lineWidth: 1)
+                        .stroke(call.status == .running ? Color.indigo.opacity(0.3) : ((call.status == .awaitingApproval || call.status == .awaitingInput) ? Color.orange.opacity(0.4) : Color.primary.opacity(0.06)), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -497,6 +511,14 @@ struct TimelineStepCardView: View {
                     approveEnabled: applyRunId == nil || applyDestinationResolved
                 )
                 .padding(.top, 2)
+            }
+
+            // The agent's questions, asked mid-turn: the interactive form while
+            // the turn is parked on the operator, the recorded answers once
+            // they have been sent.
+            if call.name == AskUserTool.toolName, let exchange = call.userQuestion {
+                UserQuestionCardView(call: call, exchange: exchange)
+                    .padding(.top, 2)
             }
 
             // Expanded Details
