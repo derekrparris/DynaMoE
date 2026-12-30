@@ -27,6 +27,10 @@ public struct GitStatusResult: Codable, Sendable {
     public let unstagedFiles: [GitStatusFile]
     public let untrackedFiles: [GitStatusFile]
     public let hasChanges: Bool
+    /// True when HEAD is detached (`## HEAD (no branch)`), so `branch` is "HEAD".
+    public let isDetached: Bool
+    /// False in a repository with no commits yet (`## No commits yet on main`).
+    public let hasCommits: Bool
     public let rawOutput: String
     public let summary: String
 }
@@ -85,6 +89,70 @@ public final class GitController {
         return environment
     }
 
+    // MARK: - Commit Message Safety Rail
+
+    /// Flags that must never appear as a standalone token in a commit message.
+    ///
+    /// The message reaches git as ONE `-m` argv element (`["commit", "-m",
+    /// cleanMessage]`, spawned with `Process`, never a shell), so git can never
+    /// read it as an option. This list is defense in depth for a future change
+    /// that interpolates the message into a command line, and it must match
+    /// whole tokens: a plain substring check refused ordinary English such as
+    /// `build-for-testing`, `0-failures`, `non-finite` and `trap-free` because
+    /// every one of them contains `-f`.
+    static let forbiddenCommitMessageFlags: [String] = [
+        "--no-verify", "--amend", "--force", "--reset-author", "--hard", "-f"
+    ]
+
+    /// The first forbidden flag that appears as a WHOLE token in `message`, or nil.
+    ///
+    /// The boundaries are one character on each side that is neither a word
+    /// character nor `-`, so `-f` inside `build-for-testing` / `0-failures` /
+    /// `non-finite` / `trap-free` does not match and `--force` inside
+    /// `--force-with-lease` does not either, while `fix: -f`, `(--force)`,
+    /// `--force=true`, `trailing -f.` and a line that starts with `--no-verify` do.
+    static func forbiddenCommitMessageFlag(in message: String) -> String? {
+        for flag in forbiddenCommitMessageFlags {
+            let escaped = NSRegularExpression.escapedPattern(for: flag)
+            let pattern = "(?<![\\w-])\(escaped)(?![\\w-])"
+            if message.range(of: pattern, options: .regularExpression) != nil {
+                return flag
+            }
+        }
+        return nil
+    }
+
+    /// The argv for the commit itself. The message is ONE argv element after
+    /// `-m`, so git can never read it as an option; the run-scoped hook
+    /// suppression is a config override placed before the subcommand.
+    static func commitArguments(message: String, runScoped: Bool) -> [String] {
+        var args: [String] = []
+        if runScoped {
+            args.append(contentsOf: ["-c", "core.hooksPath=/dev/null"])
+        }
+        args.append(contentsOf: ["commit", "-m", message])
+        return args
+    }
+
+    /// The short hash git prints inside the brackets of its commit summary.
+    ///
+    /// Every form ends with the hash as the last whitespace-separated token:
+    /// `[main 7a2b9c1] message`, `[main (root-commit) 7a2b9c1] message` (the
+    /// first commit of a repository) and `[detached HEAD 7a2b9c1] message`. The
+    /// old regex required the hash to be the second token, so the root-commit
+    /// and detached-HEAD forms matched nothing and the result reported "HEAD".
+    static func commitHash(fromCommitOutput output: String) -> String? {
+        guard let firstLine = output.components(separatedBy: "\n").first,
+              let open = firstLine.firstIndex(of: "["),
+              let close = firstLine[open...].firstIndex(of: "]"),
+              open < close else { return nil }
+        let inner = firstLine[firstLine.index(after: open)..<close]
+        guard let last = inner.split(whereSeparator: { $0 == " " || $0 == "\t" }).last else { return nil }
+        let candidate = String(last)
+        guard !candidate.isEmpty, candidate.count <= 64, candidate.allSatisfy(\.isHexDigit) else { return nil }
+        return candidate
+    }
+
     // MARK: - Git Status
 
     public func status(workingDirectory: URL) async throws -> GitStatusResult {
@@ -108,6 +176,8 @@ public final class GitController {
         var upstreamName: String? = nil
         var ahead = 0
         var behind = 0
+        var isDetached = false
+        var hasCommits = true
         var staged: [GitStatusFile] = []
         var unstaged: [GitStatusFile] = []
         var untracked: [GitStatusFile] = []
@@ -116,8 +186,23 @@ public final class GitController {
 
         for line in lines {
             if line.hasPrefix("## ") {
-                // Parse branch line, e.g. "## main...origin/main [ahead 1, behind 2]" or "## Initial commit on main"
-                let branchSpec = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                // Parse branch line, e.g. "## main...origin/main [ahead 1, behind 2]"
+                // or "## No commits yet on main" (older git: "## Initial commit on main")
+                // or "## HEAD (no branch)" when detached.
+                var branchSpec = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                // Before the first commit git prints the whole sentence, and
+                // reporting it as the branch name made git_status say
+                // "On branch No commits yet on main". The branch is the tail.
+                for prefix in ["No commits yet on ", "Initial commit on "] where branchSpec.hasPrefix(prefix) {
+                    branchSpec = String(branchSpec.dropFirst(prefix.count))
+                    hasCommits = false
+                    break
+                }
+                if branchSpec == "HEAD (no branch)" {
+                    branchName = "HEAD"
+                    isDetached = true
+                    continue
+                }
                 if branchSpec.contains("...") {
                     let parts = branchSpec.components(separatedBy: "...")
                     branchName = parts[0]
@@ -188,6 +273,8 @@ public final class GitController {
             unstagedFiles: unstaged,
             untrackedFiles: untracked,
             hasChanges: hasChanges,
+            isDetached: isDetached,
+            hasCommits: hasCommits,
             rawOutput: stdout,
             summary: summaryLines.joined(separator: "\n")
         )
@@ -218,21 +305,21 @@ public final class GitController {
         // name a `diff.external` command (or a textconv driver), and this tool
         // is cardless in auto mode and in Plan Mode — running an arbitrary
         // configured program from it would be a cardless execution.
-        var args = ["diff", "--no-ext-diff", "--no-textconv"]
+        var args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
         if staged {
             args.append("--staged")
         }
-        if let target = target, !target.isEmpty {
+        if let rawTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty {
             // A target is a commit or branch, never an option. `--output=<path>`
             // here would write any user-writable file on the Mac, cardless.
-            guard !target.hasPrefix("-") else {
+            guard !rawTarget.hasPrefix("-") else {
                 throw NSError(
                     domain: "GitController",
                     code: 400,
-                    userInfo: [NSLocalizedDescriptionKey: "Safety Rail: 'target' must be a commit or branch name, not an option ('\(target)')."]
+                    userInfo: [NSLocalizedDescriptionKey: "Safety Rail: 'target' must be a commit or branch name, not an option ('\(rawTarget)')."]
                 )
             }
-            args.append(target)
+            args.append(rawTarget)
         }
         if let path = path, !path.isEmpty {
             args.append("--")
@@ -291,16 +378,16 @@ public final class GitController {
             )
         }
 
-        // Safety Rail: Reject command-injection flags
-        let dangerousSubstrings = ["--no-verify", "--amend", "--force", "-f", "--reset-author"]
-        for flag in dangerousSubstrings {
-            if cleanMessage.contains(flag) {
-                throw NSError(
-                    domain: "GitController",
-                    code: 403,
-                    userInfo: [NSLocalizedDescriptionKey: "Safety Rail: Commit message contains forbidden flag '\(flag)'."]
-                )
-            }
+        // Safety Rail: Reject dangerous flags that appear as standalone tokens in
+        // the commit message. The message is passed to git as a single `-m` argv
+        // element and is never read as an option, so this rail must not refuse
+        // words that merely contain a flag (`build-for-testing`, `0-failures`).
+        if let flag = Self.forbiddenCommitMessageFlag(in: cleanMessage) {
+            throw NSError(
+                domain: "GitController",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "Safety Rail: Commit message contains forbidden flag '\(flag)' as a standalone token. The message is passed to git with -m and is never interpreted as an option; reword so '\(flag)' is not a standalone word."]
+            )
         }
 
         // 1. Stage requested files if specified
@@ -356,10 +443,10 @@ public final class GitController {
         // the worktree and this commit are cardless — so a hook would be a
         // cardless execution channel around `shell_run`'s per-call card. The
         // operator's own commits keep their hooks.
-        var commitArgs = ["commit", "-m", cleanMessage]
-        if AgentHarness.executingInRunScope {
-            commitArgs.insert(contentsOf: ["-c", "core.hooksPath=/dev/null"], at: 0)
-        }
+        let commitArgs = Self.commitArguments(
+            message: cleanMessage,
+            runScoped: AgentHarness.executingInRunScope
+        )
         let (commitCode, commitOut, commitErr) = try await AgentHarness.runProcess(
             executableURL: gitURL,
             arguments: commitArgs,
@@ -376,16 +463,11 @@ public final class GitController {
             )
         }
 
-        // Parse short commit hash from output, e.g. "[main 7a2b9c1] commit message"
-        var hash = "HEAD"
-        let lines = commitOut.components(separatedBy: "\n")
-        if let firstLine = lines.first, let match = firstLine.range(of: #"\[([^\s]+)\s+([a-f0-9]+)\]"#, options: .regularExpression) {
-            let sub = String(firstLine[match])
-            let parts = sub.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "").components(separatedBy: " ")
-            if parts.count >= 2 {
-                hash = parts[1]
-            }
-        }
+        // Parse the short commit hash from git's summary line; every shape ends
+        // with the hash as the last token inside the brackets (see
+        // commitHash(fromCommitOutput:)). The old regex required it to be the
+        // second token, so a root commit or a detached HEAD reported "HEAD".
+        let hash = Self.commitHash(fromCommitOutput: commitOut) ?? "HEAD"
 
         let summary = "Committed [\(hash)] on \(statusRes.branch): \(cleanMessage)"
         return GitCommitResult(

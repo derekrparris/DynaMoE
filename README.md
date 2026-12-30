@@ -258,7 +258,7 @@ flowchart TD
 
 ### 3. Deep Developer Tooling, Native Git & Self-Healing Loop
 * **Native In-Process Git Engine**: Direct `Process`-level Git integration supporting `git_status`, `git_diff`, and `git_commit` without external dependencies.
-* **Strict Safety Rails**: Blocks empty commit messages, detects unstaged file states, and strictly rejects dangerous command flags (`--amend`, `--force`, `-f`, `--hard`, `--no-verify`).
+* **Strict Safety Rails**: Blocks empty commit messages, detects unstaged file states, and rejects dangerous flags (`--amend`, `--force`, `-f`, `--hard`, `--no-verify`, `--reset-author`) only when they appear as standalone tokens in the commit message - words that merely contain them (`build-for-testing`, `0-failures`) are ordinary prose. The message is passed to git as a single `-m` argument, never through a shell, so it can never be read as an option.
 * **Cross-Language Symbol Intelligence**: Fast AST analysis engine locating type/function definitions and call sites across Swift, Metal (`kernel`, `vertex`, `fragment`), Rust, Python, and C/C++.
 * **Compiler Self-Healing Diagnostics Loop**: Upon every file edit, `LintDiagnosticsEngine` executes background compiler checks (`swiftc -parse` for Swift and `metal -fsyntax-only` for Metal shaders). When syntax errors are introduced, it captures compiler stderr line/column locations and automatically feeds diagnostic hints back to the model for autonomous repair.
 
