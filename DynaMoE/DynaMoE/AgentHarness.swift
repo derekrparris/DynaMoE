@@ -3457,9 +3457,16 @@ public final class GitStatusTool: AgentTool {
             let cleanOut = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(res.summary), limit: maxOutputLength)
             let json = AgentHarness.toolSuccessJSON(tool: "git_status", data: [
                 "branch": res.branch,
-                "upstream": res.upstream as Any,
+                // Explicit JSON null for an absent upstream: `NSNull()` is the
+                // portable JSON null (a boxed `Optional.none` happens to
+                // serialize on Darwin, but a nested optional throws
+                // NSInvalidArgumentException) and is what a JSON round trip
+                // reads back as.
+                "upstream": res.upstream.map { $0 as Any } ?? NSNull(),
                 "ahead": res.aheadCount,
                 "behind": res.behindCount,
+                "is_detached": res.isDetached,
+                "has_commits": res.hasCommits,
                 "staged_count": res.stagedFiles.count,
                 "unstaged_count": res.unstagedFiles.count,
                 "untracked_count": res.untrackedFiles.count,
@@ -3520,11 +3527,16 @@ public final class GitDiffTool: AgentTool {
             )
             let cleanOut = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(res.diff), limit: maxOutputLength)
             let json = AgentHarness.toolSuccessJSON(tool: "git_diff", data: [
-                "target_path": res.targetPath as Any,
+                "target_path": res.targetPath.map { $0 as Any } ?? NSNull(),
                 "is_staged": res.isStaged,
                 "line_count": res.lineCount,
                 "is_truncated": res.isTruncated,
-                "summary": res.summary
+                "summary": res.summary,
+                // The model-facing output is this JSON (the record stores
+                // `renderToolResultForModel(json)`), so the diff itself has to
+                // be here: returning it only as `stdout` meant the model never
+                // saw a line of the diff.
+                "diff": cleanOut
             ])
             return (json, cleanOut, nil, false)
         } catch {
@@ -8567,7 +8579,6 @@ public final class AgentHarness {
                 baseResult = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
             }
             let rawJSON = baseResult.resultJSON
-            let stdout = baseResult.stdout
             let stderr = baseResult.stderr
             let isCompleted = baseResult.isCompleted
             let duration = CFAbsoluteTimeGetCurrent() - startTime
