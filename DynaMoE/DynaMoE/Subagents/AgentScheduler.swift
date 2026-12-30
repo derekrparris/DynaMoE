@@ -49,9 +49,23 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     var cloudPerProvider = 3
     var cloudGlobal = 6
     var appleFoundationModel = 1
+    /// The operator's `dynamoe_subagent_queue_timeout` value. It RAISES the
+    /// admission floor below and is otherwise unused: a value below the floor
+    /// has no effect because the floor is what protects a queued run from
+    /// timing out behind a legitimate holder.
     var queueTimeoutSeconds: TimeInterval = 120
+    /// The approval park the floor covers: the operator's
+    /// `dynamoe_subagent_approval_timeout` when it is set, else the 600 s
+    /// default, capped at the 86,400 s ceiling `SubagentApprovalCenter` applies.
+    var approvalParkSeconds: TimeInterval = AgentSchedulerLimits.defaultApprovalParkSeconds
 
     static let `default` = AgentSchedulerLimits()
+
+    /// The default approval park the admission floor covers, read from the
+    /// one nonisolated constant the approval center also uses
+    /// (`SubagentApprovalTiming.defaultTimeout`, 600 s) so the floor and the
+    /// card cannot drift apart.
+    static let defaultApprovalParkSeconds: TimeInterval = SubagentApprovalTiming.defaultTimeout
 
     /// The admission wait for one class.
     ///
@@ -59,15 +73,17 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     /// grants it once and `runModelBackedExecution` releases it when the run
     /// ends, not per step. The comment here used to claim otherwise and gave
     /// only local a floor, so a fourth spawn on one provider was refused after
-    /// the configured 120 s while three legitimate holders were still working
-    /// through a 600 s budget. The floor now covers a standard run plus the
-    /// default approval park. The configured value can only raise it.
+    /// the old 120 s wait while three legitimate holders were still working
+    /// through their budget. The floor now covers a standard run (the
+    /// wall-clock clamp, 86,400 s) plus the approval park. A
+    /// `dynamoe_subagent_queue_timeout` value below the floor has no effect;
+    /// one above it raises the wait.
     ///
-    /// A model-chosen wall clock above its preset's default is no longer an
-    /// unattended hole: `spawnSubagentRequiresApproval` card-gates that
-    /// override, so a holder past this floor is one the operator saw a number
-    /// for. A waiter can still time out behind it, and the refusal names the
-    /// class and the wait rather than disappearing.
+    /// A model-chosen wall clock above the clamp is refused by name at spawn
+    /// resolution (`AgentSpawnError.budgetAboveClamp`), so no holder can ask
+    /// for more than this floor covers. A waiter can still time out behind a
+    /// holder, and the refusal names the class and the wait rather than
+    /// disappearing.
     ///
     /// The waiting class is deliberately not consulted: every class holds its
     /// ticket for the run's whole life, so a class-specific floor would let one
@@ -76,13 +92,26 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     /// on); `for _:` says the answer does not depend on it rather than reading
     /// as an input that was forgotten.
     func queueTimeout(for _: AgentSchedulingClass) -> TimeInterval {
-        max(queueTimeoutSeconds, Self.standardRunLifetimeWithApproval)
+        max(queueTimeoutSeconds, standardRunLifetimeWithApproval)
     }
 
-    /// `AgentBudget.standard.maxWallClockSeconds` (600) plus the default
-    /// approval park (600). Spelled out here because the scheduler is not
-    /// allowed to read the MainActor approval center's constants.
-    static let standardRunLifetimeWithApproval: TimeInterval = 1_200
+    /// `AgentBudget.standard.maxWallClockSeconds` (86,400) plus the approval
+    /// park. The park is the operator's `dynamoe_subagent_approval_timeout`
+    /// when it is set (up to the same 86,400 s ceiling the approval center
+    /// applies), else 600 s.
+    var standardRunLifetimeWithApproval: TimeInterval {
+        TimeInterval(AgentBudget.standard.maxWallClockSeconds) + approvalParkSeconds
+    }
+
+    /// The approval park read from the same `dynamoe_subagent_approval_timeout`
+    /// key `SubagentApprovalCenter.resolvedApprovalTimeout` reads, through the
+    /// one resolver both use (`SubagentApprovalTiming.resolvedTimeout`), so the
+    /// floor and the card cannot disagree about a stored value. Kept as a pure
+    /// function so the scheduler can be built without touching the operator's
+    /// real defaults.
+    static func approvalParkSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
+        SubagentApprovalTiming.resolvedTimeout(defaults: defaults)
+    }
 
     /// Debug/settings seams. Each falls back to the default when absent or not
     /// a positive number, because a capacity of zero would deadlock the queue.
@@ -100,6 +129,7 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
            number.doubleValue > 0 {
             limits.queueTimeoutSeconds = number.doubleValue
         }
+        limits.approvalParkSeconds = approvalParkSeconds(defaults: defaults)
         return limits
     }
 
@@ -161,6 +191,11 @@ actor AgentScheduler {
 
     private var limits: AgentSchedulerLimits
     private let pollIntervalNanoseconds: UInt64
+    /// The longest a waiter sleeps between re-checks of the queue. A wait
+    /// parked behind a 24 h holder with the 20 ms poll performed millions of
+    /// sleep + actor hops; the poll doubles from the base interval to this
+    /// cap, so a long-parked run costs a wake a second at most instead.
+    private let maximumPollIntervalNanoseconds: UInt64 = 1_000_000_000
 
     private var tickets: [AgentSchedulingClass: Set<UUID>] = [:]
     private var ticketClasses: [UUID: AgentSchedulingClass] = [:]
@@ -232,6 +267,7 @@ actor AgentScheduler {
         )
         defer { waiters.removeValue(forKey: ticket) }
 
+        let startedWaiting = Date()
         while true {
             if Task.isCancelled || cancelledRunIds.contains(runId) {
                 cancelledRunIds.remove(runId)
@@ -246,8 +282,65 @@ actor AgentScheduler {
             if Date() >= deadline {
                 throw AgentSchedulerError.queueTimeout(schedulingClass, budget)
             }
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            // Poll fast while a waiter is fresh (a release usually follows
+            // within milliseconds), then back off so a run parked behind a
+            // long holder does not spin: the base interval doubles with the
+            // time waited, capped at one second and by the time left before
+            // the deadline.
+            let waited = Date().timeIntervalSince(startedWaiting)
+            let delay = Self.pollDelay(
+                waited: waited,
+                base: pollIntervalNanoseconds,
+                maximum: maximumPollIntervalNanoseconds
+            )
+            let sleepNanoseconds = Self.sleepDuration(
+                delay: delay,
+                secondsRemaining: deadline.timeIntervalSinceNow
+            )
+            try? await Task.sleep(nanoseconds: sleepNanoseconds)
         }
+    }
+
+    /// How long to sleep before the next admission check.
+    ///
+    /// `delay` (the backed-off poll interval) is the most a waiter sleeps,
+    /// but never past the deadline: the old `max(base, min(delay, remaining))`
+    /// forced at least the base interval even when less than that was left,
+    /// so a short wait overshot its own timeout. A remaining time below one
+    /// millisecond sleeps that time (0 when the deadline has passed) and the
+    /// loop then throws the timeout on time.
+    ///
+    /// The comparison happens in `Double` and only a value BELOW `delay` is
+    /// converted: `delay` is at most one second, so the converted number is
+    /// always a small integer. Clamping to `Double(UInt64.max)` and converting
+    /// anyway was a trap — that Double rounds up to 2^64, which `UInt64(_:)`
+    /// rejects, so a deadline centuries away (a hand-edited
+    /// `dynamoe_subagent_queue_timeout`) crashed the app instead of sleeping
+    /// `delay`. Non-finite input is treated the same way.
+    static func sleepDuration(
+        delay: UInt64,
+        secondsRemaining: TimeInterval
+    ) -> UInt64 {
+        guard secondsRemaining > 0 else { return 0 }
+        let nanoseconds = secondsRemaining * 1_000_000_000
+        guard nanoseconds.isFinite, nanoseconds < Double(delay) else { return delay }
+        return UInt64(nanoseconds)
+    }
+
+    /// The poll delay after a waiter has waited `waited` seconds: the base
+    /// interval doubles with each interval already waited, capped at
+    /// `maximum`. A fresh waiter keeps the fast poll (20 ms) so a short queue
+    /// turn is admitted promptly; the delay reaches the cap after about a
+    /// second of waiting.
+    static func pollDelay(waited: TimeInterval, base: UInt64, maximum: UInt64) -> UInt64 {
+        guard base > 0 else { return 0 }
+        var delay = base
+        var elapsed: TimeInterval = 0
+        while elapsed < waited && delay < maximum {
+            elapsed += Double(delay) / 1_000_000_000
+            delay = min(delay * 2, maximum)
+        }
+        return delay
     }
 
     /// Gives a granted ticket back. Idempotent.

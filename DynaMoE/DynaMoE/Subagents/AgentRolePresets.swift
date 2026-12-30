@@ -45,47 +45,54 @@ nonisolated enum AgentRolePresetCatalog {
     static func definition(for preset: AgentRolePreset) -> AgentPresetDefinition {
         switch preset {
         case .explore:
-            return AgentPresetDefinition(
+            return defaultDefinition(
                 preset: .explore,
-                toolNames: AgentToolSurface.read + AgentToolSurface.web + AgentToolSurface.skills,
-                maxSteps: 16,
-                maxCompletionTokens: 16_000,
-                maxWallClockSeconds: 420
+                toolNames: AgentToolSurface.read + AgentToolSurface.web + AgentToolSurface.skills
             )
         case .implementer:
-            return AgentPresetDefinition(
+            return defaultDefinition(
                 preset: .implementer,
                 toolNames: AgentToolSurface.read + AgentToolSurface.write + AgentToolSurface.shell
-                    + AgentToolSurface.gitRead + AgentToolSurface.gitWrite + AgentToolSurface.lint,
-                maxSteps: 40,
-                maxCompletionTokens: 32_000,
-                maxWallClockSeconds: 900
+                    + AgentToolSurface.gitRead + AgentToolSurface.gitWrite + AgentToolSurface.lint
             )
         case .verifier:
-            return AgentPresetDefinition(
+            return defaultDefinition(
                 preset: .verifier,
-                toolNames: AgentToolSurface.read + AgentToolSurface.shell + AgentToolSurface.lint,
-                maxSteps: 24,
-                maxCompletionTokens: 24_000,
-                maxWallClockSeconds: 600
+                toolNames: AgentToolSurface.read + AgentToolSurface.shell + AgentToolSurface.lint
             )
         case .reviewer:
-            return AgentPresetDefinition(
+            return defaultDefinition(
                 preset: .reviewer,
-                toolNames: AgentToolSurface.read + AgentToolSurface.gitRead,
-                maxSteps: 16,
-                maxCompletionTokens: 16_000,
-                maxWallClockSeconds: 420
+                toolNames: AgentToolSurface.read + AgentToolSurface.gitRead
             )
         case .general, .custom:
-            return AgentPresetDefinition(
+            return defaultDefinition(
                 preset: preset,
-                toolNames: AgentToolSurface.read,
-                maxSteps: 20,
-                maxCompletionTokens: 20_000,
-                maxWallClockSeconds: 540
+                toolNames: AgentToolSurface.read
             )
         }
+    }
+
+    /// Every preset defaults to `AgentBudget`'s own clamps (1,000 steps,
+    /// 10,000,000 completion tokens, 86,400 s). The operator is not concerned
+    /// with hard caps on subagents and wants results: a run should end on
+    /// `complete`, a loop guard, its context limit or Stop, not on a preset's
+    /// arbitrary number. The clamps still bound a model-supplied override.
+    ///
+    /// The three budget fields on `AgentPresetDefinition` are kept so a
+    /// preset can still be given its own numbers later; today they are the
+    /// clamps for every preset.
+    private static func defaultDefinition(
+        preset: AgentRolePreset,
+        toolNames: [String]
+    ) -> AgentPresetDefinition {
+        AgentPresetDefinition(
+            preset: preset,
+            toolNames: toolNames,
+            maxSteps: AgentBudget.maximumSteps,
+            maxCompletionTokens: AgentBudget.maximumCompletionTokens,
+            maxWallClockSeconds: AgentBudget.maximumWallClockSeconds
+        )
     }
 
     /// A role title from the model, mapped onto a preset.
@@ -142,6 +149,13 @@ nonisolated enum AgentRolePresetCatalog {
     /// `AgentBudget`'s own bounds: an inflated `max_wall_clock_seconds` would
     /// trap the loop's nanosecond arithmetic and take the app down, and a
     /// runaway `max_steps` would keep a run alive for days.
+    ///
+    /// For a spawn this clamp is the FALLBACK, not the rule the model meets:
+    /// every preset already defaults to the clamp, so `AgentSpawnResolver.resolve`
+    /// refuses an override ABOVE one by name (`AgentSpawnError.budgetAboveClamp`)
+    /// before this is called. The clamp stays for other callers and for the
+    /// floor (`min(max(1, value), ...)`), which turns a zero or negative
+    /// override into 1 rather than a run that cannot take a step.
     static func budget(for definition: AgentPresetDefinition, overrides: AgentBudgetOverrides?) -> AgentBudget {
         var budget = AgentBudget(
             maxSteps: definition.maxSteps,

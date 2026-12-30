@@ -39,13 +39,13 @@ final class AgentSpawnPolicyTests: XCTestCase {
         XCTAssertTrue(explore.toolNames.contains("file_read"))
         XCTAssertTrue(explore.toolNames.contains("web_search"))
         XCTAssertFalse(explore.canMutate)
-        XCTAssertEqual(explore.maxSteps, 16)
+        XCTAssertEqual(explore.maxSteps, AgentBudget.maximumSteps)
 
         let implementer = AgentRolePresetCatalog.definition(for: .implementer)
         XCTAssertTrue(implementer.toolNames.contains("file_edit"))
         XCTAssertTrue(implementer.toolNames.contains("shell_run"))
         XCTAssertTrue(implementer.canMutate)
-        XCTAssertEqual(implementer.maxSteps, 40)
+        XCTAssertEqual(implementer.maxSteps, AgentBudget.maximumSteps)
 
         let verifier = AgentRolePresetCatalog.definition(for: .verifier)
         XCTAssertTrue(verifier.toolNames.contains("lint_diagnostics"))
@@ -60,6 +60,18 @@ final class AgentSpawnPolicyTests: XCTestCase {
 
         let general = AgentRolePresetCatalog.definition(for: .general)
         XCTAssertFalse(general.canMutate, "general runs read by default")
+
+        // Every preset defaults to the clamps: the operator wants results, not
+        // a hard cap that stops a review mid-file.
+        for preset in AgentRolePreset.allCases {
+            let definition = AgentRolePresetCatalog.definition(for: preset)
+            XCTAssertEqual(definition.maxSteps, AgentBudget.maximumSteps, "\(preset)")
+            XCTAssertEqual(definition.maxCompletionTokens, AgentBudget.maximumCompletionTokens, "\(preset)")
+            XCTAssertEqual(definition.maxWallClockSeconds, AgentBudget.maximumWallClockSeconds, "\(preset)")
+        }
+        XCTAssertEqual(AgentBudget.standard.maxSteps, AgentBudget.maximumSteps)
+        XCTAssertEqual(AgentBudget.standard.maxCompletionTokens, AgentBudget.maximumCompletionTokens)
+        XCTAssertEqual(AgentBudget.standard.maxWallClockSeconds, AgentBudget.maximumWallClockSeconds)
     }
 
     func testRoleTitlesMapToPresets() {
@@ -258,37 +270,158 @@ final class AgentSpawnPolicyTests: XCTestCase {
         ))
     }
 
-    func testAModelChosenWallClockPastThePresetDefaultNeedsACard() {
-        // A read-only LOCAL spawn is otherwise routine: no write tools, no
-        // off-device work. A model-chosen 24 h budget is not routine: the
-        // local engine is single-flight and a scheduler ticket is held for the
-        // run's whole life, so one unattended run blocks every later local
-        // spawn for the queue's admission budget with nothing the operator
-        // ever saw behind it.
+    /// Every preset defaults to the wall-clock clamp (86,400 s), so a value
+    /// above it is not a budget anyone can receive: `AgentRolePresetCatalog`
+    /// would clamp it back to 86,400 s. The old spawn card asked the operator
+    /// to approve 86,401 s while the run got 86,400 s, so the resolver now
+    /// refuses an over-clamp override by name instead.
+    func testAModelChosenWallClockPastTheClampIsRefusedNotCarded() async {
         let excessive: [String: Any] = [
             "role": "Codebase Researcher",
             "task_description": "look",
             "backend": "local",
-            "budget": ["max_wall_clock_seconds": 86_400]
+            "budget": ["max_wall_clock_seconds": 86_401]
         ]
-        XCTAssertTrue(
+        XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: excessive, mode: .code),
-            "the card is where a budget past the preset's default becomes the operator's choice"
+            "an over-clamp wall clock is refused by name, so there is no card to raise"
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: excessive, mode: .plan),
-            "a plan-mode local run still holds the single engine for its whole budget"
+            "plan mode refuses it the same way, so it needs no card either"
         )
         let within: [String: Any] = [
             "role": "Codebase Researcher",
             "task_description": "look",
             "backend": "local",
-            "budget": ["max_wall_clock_seconds": 420]
+            "budget": ["max_wall_clock_seconds": 86_400]
         ]
         XCTAssertFalse(
             AgentHarness.spawnSubagentRequiresApproval(arguments: within, mode: .code),
-            "the preset's own default is the unattended bound, so it needs no card"
+            "the preset's own default (the wall-clock clamp) is the unattended bound, so it needs no card"
         )
+        do {
+            _ = try await AgentSpawnResolver.resolve(
+                AgentSpawnRequest(
+                    role: "Codebase Researcher",
+                    taskDescription: "look",
+                    explicitToolNames: ["file_read"],
+                    budgetOverrides: AgentBudgetOverrides(maxWallClockSeconds: 86_401),
+                    workingDirectory: workingDirectory
+                ),
+                runId: UUID(),
+                sessionId: UUID(),
+                defaults: UserDefaults(suiteName: "dynamoe-tests-spawn-over-clamp-\(UUID().uuidString)")!
+            )
+            XCTFail("resolve must refuse a wall clock above the clamp")
+        } catch {
+            XCTAssertEqual(
+                error as? AgentSpawnError,
+                .budgetAboveClamp(
+                    field: "max_wall_clock_seconds",
+                    requested: 86_401,
+                    maximum: AgentBudget.maximumWallClockSeconds
+                )
+            )
+        }
+        // All three count fields are refused the same way, each naming itself.
+        let cases: [(AgentBudgetOverrides, String, Int, Int)] = [
+            (
+                AgentBudgetOverrides(maxSteps: AgentBudget.maximumSteps + 1),
+                "max_steps",
+                AgentBudget.maximumSteps + 1,
+                AgentBudget.maximumSteps
+            ),
+            (
+                AgentBudgetOverrides(maxCompletionTokens: AgentBudget.maximumCompletionTokens + 1),
+                "max_completion_tokens",
+                AgentBudget.maximumCompletionTokens + 1,
+                AgentBudget.maximumCompletionTokens
+            )
+        ]
+        for (overrides, field, requested, maximum) in cases {
+            do {
+                _ = try await AgentSpawnResolver.resolve(
+                    AgentSpawnRequest(
+                        role: "Codebase Researcher",
+                        taskDescription: "look",
+                        explicitToolNames: ["file_read"],
+                        budgetOverrides: overrides,
+                        workingDirectory: workingDirectory
+                    ),
+                    runId: UUID(),
+                    sessionId: UUID(),
+                    defaults: UserDefaults(suiteName: "dynamoe-tests-spawn-over-clamp-\(UUID().uuidString)")!
+                )
+                XCTFail("resolve must refuse \(field) above the clamp")
+            } catch {
+                XCTAssertEqual(
+                    error as? AgentSpawnError,
+                    .budgetAboveClamp(field: field, requested: requested, maximum: maximum)
+                )
+            }
+        }
+    }
+
+    /// The three count fields are whole numbers: a fractional value read
+    /// through `NSNumber.intValue` would truncate (86,400.9 -> 86,400) and
+    /// slip past the over-clamp refusal with a number nobody named.
+    func testAFractionalBudgetCountIsRefusedRatherThanTruncated() async throws {
+        let tool = SpawnSubagentTool()
+        let res = try await tool.execute(
+            arguments: [
+                "role": "Codebase Researcher",
+                "task_description": "look",
+                "backend": "local",
+                "budget": ["max_wall_clock_seconds": "86400.9"]
+            ],
+            workingDirectory: nil,
+            maxOutputLength: 2_000
+        )
+        XCTAssertNotNil(res.stderr, "a fractional count must be refused")
+        XCTAssertTrue((res.stderr ?? "").contains("max_wall_clock_seconds"), res.stderr ?? "")
+        XCTAssertNil(SpawnSubagentTool.budgetInteger("86400.9"))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(86_400.5))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(Double.nan))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(Double.infinity))
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger("86400"), 86_400)
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger(86_400), 86_400)
+        XCTAssertEqual(SpawnSubagentTool.budgetInteger(86_400.0), 86_400)
+        XCTAssertEqual(
+            SpawnSubagentTool.budgetInteger(1e20),
+            Int.max,
+            "a whole number beyond Int's range saturates so the over-clamp refusal names the field"
+        )
+        // A JSON boolean bridges to NSNumber (true == 1, false == 0), so it must
+        // be refused like any other non-number rather than read as a count.
+        XCTAssertNil(SpawnSubagentTool.budgetNumber(true))
+        XCTAssertNil(SpawnSubagentTool.budgetNumber(false))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(true))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(false))
+        XCTAssertEqual(SpawnSubagentTool.budgetNumber(1), 1)
+        XCTAssertEqual(SpawnSubagentTool.budgetNumber(0), 0)
+        let boolBudget = try await tool.execute(
+            arguments: [
+                "role": "Codebase Researcher",
+                "task_description": "look",
+                "backend": "local",
+                "budget": ["max_steps": true]
+            ],
+            workingDirectory: nil,
+            maxOutputLength: 2_000
+        )
+        XCTAssertNotNil(boolBudget.stderr, "a boolean count must be refused")
+        XCTAssertTrue((boolBudget.stderr ?? "").contains("max_steps"), boolBudget.stderr ?? "")
+    }
+
+    /// The scheduler's approval park and the approval center's card timeout
+    /// share one nonisolated source of truth, so raising one cannot leave the
+    /// other behind.
+    func testTheApprovalTimingConstantsAreShared() {
+        XCTAssertEqual(SubagentApprovalCenter.approvalTimeoutKey, SubagentApprovalTiming.timeoutKey)
+        XCTAssertEqual(SubagentApprovalCenter.defaultApprovalTimeout, SubagentApprovalTiming.defaultTimeout)
+        XCTAssertEqual(SubagentApprovalCenter.maximumApprovalTimeout, SubagentApprovalTiming.maximumTimeout)
+        XCTAssertEqual(AgentSchedulerLimits.defaultApprovalParkSeconds, SubagentApprovalTiming.defaultTimeout)
     }
 
     func testAReadOnlySpawnThatForcesCloudNeedsAnOffDeviceCard() {

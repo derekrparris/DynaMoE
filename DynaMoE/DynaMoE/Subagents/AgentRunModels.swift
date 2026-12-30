@@ -100,18 +100,26 @@ nonisolated public struct AgentBudget: Codable, Equatable, Sendable {
     var maxWallClockSeconds: Int
     var maxCostUSD: Double?
 
+    /// The default budget, set to the clamps themselves: the operator is not
+    /// concerned with hard caps on subagents and wants results, so a run is
+    /// bounded by `complete`, the loop guards, the model's context limit or
+    /// Stop rather than by an arbitrary number. Every preset defaults to the
+    /// same values (`AgentRolePresetCatalog.definition(for:)`).
     static let standard = AgentBudget(
-        maxSteps: 24,
-        maxCompletionTokens: 24_000,
-        maxWallClockSeconds: 600,
+        maxSteps: maximumSteps,
+        maxCompletionTokens: maximumCompletionTokens,
+        maxWallClockSeconds: maximumWallClockSeconds,
         maxCostUSD: nil
     )
 
-    /// Model-supplied overrides are clamped into these bounds at resolution.
-    /// A huge `max_wall_clock_seconds` traps the loop's nanosecond conversion
-    /// and takes the app down; a runaway `max_steps` or token budget outlives
-    /// every real task. Clamping keeps the spawn's promise bounded without
-    /// refusing the spawn over a number the model inflated.
+    /// Model-supplied overrides are bounded by these clamps. A huge
+    /// `max_wall_clock_seconds` traps the loop's nanosecond conversion and
+    /// takes the app down; a runaway `max_steps` or token budget outlives
+    /// every real task. `AgentSpawnResolver.resolve` refuses an override ABOVE
+    /// one of them by name (`AgentSpawnError.budgetAboveClamp`) rather than
+    /// clamping it, because every preset already defaults to the clamp;
+    /// `AgentRolePresetCatalog.budget` still folds any other caller's number
+    /// into these bounds.
     static let maximumSteps = 1_000
     static let maximumCompletionTokens = 10_000_000
     static let maximumWallClockSeconds = 86_400
@@ -706,7 +714,15 @@ nonisolated struct AgentSampling: Codable, Equatable, Sendable {
     var topP: Double
     var maxTokens: Int
 
-    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: 2048)
+    /// The per-turn reply cap every subagent run uses (the operator's choice:
+    /// a larger default than the chat path's, so one step can write a whole
+    /// file or a full review section without being cut off). The cloud backend
+    /// still clamps it to the model's published output limit and 20% of its
+    /// context window (`CloudContextPolicy.replyBudgetResolution`), and the
+    /// local engine clamps it to what the KV budget affords (`turnFit`), so
+    /// this is the number a model with room actually receives.
+    static let defaultMaxTokens = 32_768
+    static let `default` = AgentSampling(temperature: 0.2, topP: 0.95, maxTokens: defaultMaxTokens)
 }
 
 nonisolated enum AgentBackendMessage: Sendable {

@@ -14,6 +14,40 @@ nonisolated struct PendingSubagentApproval: Identifiable, Sendable {
     let request: AgentApprovalRequest
 }
 
+/// The timing constants one subagent approval card shares with the scheduler's
+/// admission floor.
+///
+/// Nonisolated so `AgentSchedulerLimits` (not an actor, not MainActor) can
+/// read the same numbers the MainActor `SubagentApprovalCenter` enforces
+/// instead of restating them; a drift between the two would let the admission
+/// floor cover less than one real card's park.
+nonisolated enum SubagentApprovalTiming {
+    /// The defaults key for the operator's per-card wait, in seconds.
+    static let timeoutKey = "dynamoe_subagent_approval_timeout"
+    /// What a card waits when the operator has not set a value.
+    static let defaultTimeout: TimeInterval = 600
+    /// The most one card may wait, whatever is stored.
+    static let maximumTimeout: TimeInterval = 86_400
+
+    /// The operator's stored per-card wait, resolved and bounded by the SAME
+    /// rule for the approval center and the scheduler's admission floor.
+    ///
+    /// One function on purpose: the card and the floor are two readers of one
+    /// key, and when each applied its own fallback and ceiling they could
+    /// disagree for a stored value that is not an ordinary finite number
+    /// (`.infinity` made the floor 86,400 s while the card fell back to 600 s).
+    /// A missing, non-positive, or non-finite value degrades to
+    /// `defaultTimeout` (it must never reach `UInt64(timeout * 1e9)` as a
+    /// value that traps, and a broken default must not extend a card's life);
+    /// a finite value is capped at `maximumTimeout`.
+    static func resolvedTimeout(defaults: UserDefaults = .standard) -> TimeInterval {
+        guard let stored = defaults.object(forKey: timeoutKey) as? Double,
+              stored.isFinite,
+              stored > 0 else { return defaultTimeout }
+        return min(stored, maximumTimeout)
+    }
+}
+
 /// Collects approval requests from subagent runs and resolves them with the
 /// same continuation machinery the coordinator's tool cards use.
 ///
@@ -29,8 +63,12 @@ final class SubagentApprovalCenter: ObservableObject {
 
     private init() {}
 
-    static let approvalTimeoutKey = "dynamoe_subagent_approval_timeout"
-    static let defaultApprovalTimeout: TimeInterval = 600
+    static let approvalTimeoutKey = SubagentApprovalTiming.timeoutKey
+    static let defaultApprovalTimeout: TimeInterval = SubagentApprovalTiming.defaultTimeout
+    /// The ceiling on one card's wait. Shared with `AgentSchedulerLimits`,
+    /// which floors its admission wait at the run's wall-clock clamp plus this
+    /// park and must not drift from the number the approval center enforces.
+    static let maximumApprovalTimeout: TimeInterval = SubagentApprovalTiming.maximumTimeout
     /// The most cards that may wait on the operator at once.
     static let maximumPendingCards = 32
 
@@ -42,10 +80,12 @@ final class SubagentApprovalCenter: ObservableObject {
 
     /// Bounded so a card nobody answers cannot hold a scheduler ticket (and a
     /// run's engine work) for the rest of the process's life.
+    ///
+    /// Delegates to `SubagentApprovalTiming.resolvedTimeout` so this and
+    /// `AgentSchedulerLimits.approvalParkSeconds` cannot disagree: the same
+    /// key, the same default, the same ceiling, for every stored value.
     static func resolvedApprovalTimeout(defaults: UserDefaults = .standard) -> TimeInterval {
-        guard let stored = defaults.object(forKey: approvalTimeoutKey) as? Double,
-              stored > 0 else { return defaultApprovalTimeout }
-        return stored
+        SubagentApprovalTiming.resolvedTimeout(defaults: defaults)
     }
 
     /// Asks the operator. `honorsTurbo` is false for decisions Turbo Mode must
@@ -118,7 +158,7 @@ final class SubagentApprovalCenter: ObservableObject {
         // or non-finite input. A caller-supplied or hand-edited timeout must
         // degrade to the default instead of killing the app at a card.
         let timeout = requestedTimeout.isFinite
-            ? min(max(0, requestedTimeout), 86_400)
+            ? min(max(0, requestedTimeout), Self.maximumApprovalTimeout)
             : Self.defaultApprovalTimeout
         let approved = await withTaskGroup(of: Bool.self) { group in
             group.addTask {

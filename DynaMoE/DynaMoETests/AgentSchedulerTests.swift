@@ -44,18 +44,122 @@ final class AgentSchedulerTests: XCTestCase {
 
     /// Every class's ticket is held for its holder's WHOLE life (including an
     /// approval card), so every class's admission wait has to cover a standard
-    /// run plus its approval park. The configured value can only raise it.
+    /// run (the wall-clock clamp, 86,400 s) plus its 600 s approval park. The
+    /// configured value can only raise it.
     func testAdmissionCoversTheHoldersWholeBudgetForEveryClass() {
         var limits = AgentSchedulerLimits.default
         limits.queueTimeoutSeconds = 120
-        XCTAssertEqual(limits.queueTimeout(for: .local), 1_200)
+        XCTAssertEqual(limits.queueTimeout(for: .local), 87_000)
         XCTAssertEqual(
             limits.queueTimeout(for: .cloud(providerId: "p")),
-            1_200,
+            87_000,
             "cloud capacity is held for the run's life too, so the floor applies"
         )
-        limits.queueTimeoutSeconds = 2_400
-        XCTAssertEqual(limits.queueTimeout(for: .local), 2_400, "the configured value can raise the wait")
+        limits.queueTimeoutSeconds = 100_000
+        XCTAssertEqual(limits.queueTimeout(for: .local), 100_000, "the configured value can raise the wait")
+    }
+
+    /// The approval park the floor covers follows the same
+    /// `dynamoe_subagent_approval_timeout` key the approval center reads, capped
+    /// at the 86,400 s the approval center itself caps at, so raising the
+    /// approval timeout also raises the admission floor.
+    func testTheApprovalParkFollowsTheConfiguredApprovalTimeout() {
+        let name = "dynamoe-tests-scheduler-approval-park-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 600)
+        defaults.set(1_800.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 1_800)
+        let configured = AgentSchedulerLimits.configured(defaults: defaults)
+        XCTAssertEqual(
+            configured.queueTimeout(for: .local),
+            TimeInterval(AgentBudget.maximumWallClockSeconds) + 1_800,
+            "a raised approval timeout raises the admission floor too"
+        )
+        defaults.set(1_000_000.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            86_400,
+            "the park is capped at the approval center's own 86,400 s ceiling"
+        )
+        defaults.set(-5.0, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            600,
+            "a broken value falls back to the 600 s default"
+        )
+        // The floor and the card read ONE resolver: a non-finite stored value
+        // degrades to the default for both, never to 86,400 s for one and
+        // 600 s for the other.
+        defaults.set(Double.infinity, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            SubagentApprovalCenter.defaultApprovalTimeout,
+            "an infinite stored timeout falls back to the 600 s default"
+        )
+        XCTAssertEqual(
+            SubagentApprovalCenter.resolvedApprovalTimeout(defaults: defaults),
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            "the card and the admission floor must agree on every stored value"
+        )
+        defaults.set(Double.nan, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 600)
+    }
+
+    /// The poll backs off from the base interval to the cap with the time
+    /// waited, so a waiter parked behind a 24 h holder does not spin at 20 ms.
+    func testTheQueuePollBacksOffToItsCap() {
+        XCTAssertEqual(
+            AgentScheduler.pollDelay(waited: 0, base: 20_000_000, maximum: 1_000_000_000),
+            20_000_000
+        )
+        XCTAssertGreaterThan(
+            AgentScheduler.pollDelay(waited: 10, base: 20_000_000, maximum: 1_000_000_000),
+            20_000_000,
+            "a waiter parked for ten seconds sleeps longer than the base interval"
+        )
+        XCTAssertEqual(
+            AgentScheduler.pollDelay(waited: 3_600, base: 20_000_000, maximum: 1_000_000_000),
+            1_000_000_000,
+            "a waiter parked for an hour is capped at one second"
+        )
+    }
+
+    /// The poll never sleeps past the deadline: a waiter with less than the
+    /// base interval left used to be forced to sleep the full base interval
+    /// and only then discover it had timed out.
+    func testTheQueuePollNeverSleepsPastItsDeadline() {
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 20_000_000, secondsRemaining: 0.005),
+            5_000_000,
+            "a waiter with 5 ms left sleeps 5 ms, not the 20 ms base interval"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 20_000_000, secondsRemaining: 10),
+            20_000_000,
+            "with time to spare the backed-off delay is the whole sleep"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: 0),
+            0,
+            "an expired deadline does not sleep at all"
+        )
+        XCTAssertEqual(
+            AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: -1),
+            0
+        )
+        // A deadline centuries away (a hand-edited dynamoe_subagent_queue_timeout)
+        // must answer the whole delay, not trap converting a huge Double to
+        // UInt64. The old clamp to `Double(UInt64.max)` rounded up to 2^64,
+        // which `UInt64(_:)` rejects.
+        for secondsRemaining: TimeInterval in [1.8446745e10, 1e12, 1e300, .infinity] {
+            XCTAssertEqual(
+                AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: secondsRemaining),
+                1_000_000_000,
+                "a deadline \(secondsRemaining) s away sleeps the whole backed-off delay"
+            )
+        }
     }
 
     /// A released ticket is gone: the admission cap is what a later spawn

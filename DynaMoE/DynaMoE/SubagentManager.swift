@@ -2187,9 +2187,11 @@ final class SubagentToolExecutor {
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let call = ParsedToolCall(name: name, arguments: arguments, rawArguments: rawArgs, rawText: name)
 
-        // The same READ containment a run-scoped harness applies, applied here
+        // The READ containment for the legacy canned pipeline, applied here
         // because this path runs on the SHARED harness, where `runScopeDecision`
-        // short-circuits on `!isRunScoped`. Nobody reviews these calls and no
+        // short-circuits on `!isRunScoped`. Run-scoped (model-backed) subagents
+        // no longer card reads (operator decision 2026-12-28); this is the one
+        // place read containment remains. Nobody reviews these calls and no
         // card can be raised for them, so an escape is refused rather than
         // carded: the working directory is the whole workspace a canned
         // pipeline was given, and a path outside it (or into `.git`, where
