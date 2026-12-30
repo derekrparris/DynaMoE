@@ -2577,7 +2577,7 @@ public final class SpawnSubagentTool: AgentTool {
                 .keys
                 .sorted()
             if !unreadable.isEmpty {
-                let err = "Error: budget field(s) \(unreadable.joined(separator: ", ")) could not be read as a number. Send the count fields as whole numbers (or numeric strings) and max_cost_usd as a dollar amount so the budget can be enforced."
+                let err = "Error: budget field(s) \(unreadable.joined(separator: ", ")) could not be read as a number. Send the count fields as whole numbers (not fractions or booleans) and max_cost_usd as a dollar amount so the budget can be enforced."
                 return (AgentHarness.toolErrorJSON(tool: "spawn_subagent", error: err), nil, err, false)
             }
         }
@@ -3003,14 +3003,28 @@ public final class SpawnSubagentTool: AgentTool {
     /// ran with no ceiling of its own while the caller believed it had set
     /// one. Numeric strings are read as numbers; anything else is nil, and the
     /// spawn tool refuses a present-but-unreadable key by name.
+    ///
+    /// A JSON boolean is NOT a number. `true`/`false` bridge to `NSNumber` (1
+    /// and 0), so `"max_steps": true` used to read as one step and
+    /// `"max_completion_tokens": false` as zero. A boolean is refused like any
+    /// other unreadable value.
     static func budgetNumber(_ raw: Any?) -> NSNumber? {
-        if let value = raw as? NSNumber { return value }
+        if let value = raw as? NSNumber {
+            return isBooleanNumber(value) ? nil : value
+        }
         if let text = raw as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = Int(trimmed) { return NSNumber(value: value) }
             if let value = Double(trimmed) { return NSNumber(value: value) }
         }
         return nil
+    }
+
+    /// True when a bridged value is a JSON/Swift boolean rather than a number.
+    /// `NSNumber` alone cannot tell them apart: JSONSerialization decodes both
+    /// `true` and `1` as an `NSNumber` subclass.
+    static func isBooleanNumber(_ value: NSNumber) -> Bool {
+        CFGetTypeID(value) == CFBooleanGetTypeID()
     }
 
     /// One budget value as a WHOLE number, or nil when it is not one.

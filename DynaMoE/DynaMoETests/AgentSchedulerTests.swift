@@ -89,6 +89,22 @@ final class AgentSchedulerTests: XCTestCase {
             600,
             "a broken value falls back to the 600 s default"
         )
+        // The floor and the card read ONE resolver: a non-finite stored value
+        // degrades to the default for both, never to 86,400 s for one and
+        // 600 s for the other.
+        defaults.set(Double.infinity, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            SubagentApprovalCenter.defaultApprovalTimeout,
+            "an infinite stored timeout falls back to the 600 s default"
+        )
+        XCTAssertEqual(
+            SubagentApprovalCenter.resolvedApprovalTimeout(defaults: defaults),
+            AgentSchedulerLimits.approvalParkSeconds(defaults: defaults),
+            "the card and the admission floor must agree on every stored value"
+        )
+        defaults.set(Double.nan, forKey: SubagentApprovalCenter.approvalTimeoutKey)
+        XCTAssertEqual(AgentSchedulerLimits.approvalParkSeconds(defaults: defaults), 600)
     }
 
     /// The poll backs off from the base interval to the cap with the time
@@ -133,6 +149,17 @@ final class AgentSchedulerTests: XCTestCase {
             AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: -1),
             0
         )
+        // A deadline centuries away (a hand-edited dynamoe_subagent_queue_timeout)
+        // must answer the whole delay, not trap converting a huge Double to
+        // UInt64. The old clamp to `Double(UInt64.max)` rounded up to 2^64,
+        // which `UInt64(_:)` rejects.
+        for secondsRemaining: TimeInterval in [1.8446745e10, 1e12, 1e300, .infinity] {
+            XCTAssertEqual(
+                AgentScheduler.sleepDuration(delay: 1_000_000_000, secondsRemaining: secondsRemaining),
+                1_000_000_000,
+                "a deadline \(secondsRemaining) s away sleeps the whole backed-off delay"
+            )
+        }
     }
 
     /// A released ticket is gone: the admission cap is what a later spawn

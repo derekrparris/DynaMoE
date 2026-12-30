@@ -104,13 +104,13 @@ nonisolated struct AgentSchedulerLimits: Equatable, Sendable {
     }
 
     /// The approval park read from the same `dynamoe_subagent_approval_timeout`
-    /// key `SubagentApprovalCenter.resolvedApprovalTimeout` reads, capped the
-    /// same way. Kept as a pure function so the scheduler can be built without
-    /// touching the operator's real defaults.
+    /// key `SubagentApprovalCenter.resolvedApprovalTimeout` reads, through the
+    /// one resolver both use (`SubagentApprovalTiming.resolvedTimeout`), so the
+    /// floor and the card cannot disagree about a stored value. Kept as a pure
+    /// function so the scheduler can be built without touching the operator's
+    /// real defaults.
     static func approvalParkSeconds(defaults: UserDefaults = .standard) -> TimeInterval {
-        let stored = defaults.object(forKey: SubagentApprovalTiming.timeoutKey) as? Double
-        let requested = stored.flatMap { $0 > 0 ? $0 : nil } ?? defaultApprovalParkSeconds
-        return min(requested, SubagentApprovalTiming.maximumTimeout)
+        SubagentApprovalTiming.resolvedTimeout(defaults: defaults)
     }
 
     /// Debug/settings seams. Each falls back to the default when absent or not
@@ -309,13 +309,22 @@ actor AgentScheduler {
     /// so a short wait overshot its own timeout. A remaining time below one
     /// millisecond sleeps that time (0 when the deadline has passed) and the
     /// loop then throws the timeout on time.
+    ///
+    /// The comparison happens in `Double` and only a value BELOW `delay` is
+    /// converted: `delay` is at most one second, so the converted number is
+    /// always a small integer. Clamping to `Double(UInt64.max)` and converting
+    /// anyway was a trap — that Double rounds up to 2^64, which `UInt64(_:)`
+    /// rejects, so a deadline centuries away (a hand-edited
+    /// `dynamoe_subagent_queue_timeout`) crashed the app instead of sleeping
+    /// `delay`. Non-finite input is treated the same way.
     static func sleepDuration(
         delay: UInt64,
         secondsRemaining: TimeInterval
     ) -> UInt64 {
         guard secondsRemaining > 0 else { return 0 }
-        let remaining = UInt64(min(secondsRemaining * 1_000_000_000, Double(UInt64.max)))
-        return min(delay, remaining)
+        let nanoseconds = secondsRemaining * 1_000_000_000
+        guard nanoseconds.isFinite, nanoseconds < Double(delay) else { return delay }
+        return UInt64(nanoseconds)
     }
 
     /// The poll delay after a waiter has waited `waited` seconds: the base

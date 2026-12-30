@@ -392,6 +392,26 @@ final class AgentSpawnPolicyTests: XCTestCase {
             Int.max,
             "a whole number beyond Int's range saturates so the over-clamp refusal names the field"
         )
+        // A JSON boolean bridges to NSNumber (true == 1, false == 0), so it must
+        // be refused like any other non-number rather than read as a count.
+        XCTAssertNil(SpawnSubagentTool.budgetNumber(true))
+        XCTAssertNil(SpawnSubagentTool.budgetNumber(false))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(true))
+        XCTAssertNil(SpawnSubagentTool.budgetInteger(false))
+        XCTAssertEqual(SpawnSubagentTool.budgetNumber(1), 1)
+        XCTAssertEqual(SpawnSubagentTool.budgetNumber(0), 0)
+        let boolBudget = try await tool.execute(
+            arguments: [
+                "role": "Codebase Researcher",
+                "task_description": "look",
+                "backend": "local",
+                "budget": ["max_steps": true]
+            ],
+            workingDirectory: nil,
+            maxOutputLength: 2_000
+        )
+        XCTAssertNotNil(boolBudget.stderr, "a boolean count must be refused")
+        XCTAssertTrue((boolBudget.stderr ?? "").contains("max_steps"), boolBudget.stderr ?? "")
     }
 
     /// The scheduler's approval park and the approval center's card timeout
