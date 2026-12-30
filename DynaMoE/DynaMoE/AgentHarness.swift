@@ -3457,9 +3457,11 @@ public final class GitStatusTool: AgentTool {
             let cleanOut = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(res.summary), limit: maxOutputLength)
             let json = AgentHarness.toolSuccessJSON(tool: "git_status", data: [
                 "branch": res.branch,
-                // A Swift `Optional` boxed with `as Any` is not a JSON value:
-                // explicit NSNull keeps the payload serializing when there is
-                // no upstream.
+                // Explicit JSON null for an absent upstream: `NSNull()` is the
+                // portable JSON null (a boxed `Optional.none` happens to
+                // serialize on Darwin, but a nested optional throws
+                // NSInvalidArgumentException) and is what a JSON round trip
+                // reads back as.
                 "upstream": res.upstream.map { $0 as Any } ?? NSNull(),
                 "ahead": res.aheadCount,
                 "behind": res.behindCount,
@@ -8577,7 +8579,6 @@ public final class AgentHarness {
                 baseResult = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
             }
             let rawJSON = baseResult.resultJSON
-            let stdout = baseResult.stdout
             let stderr = baseResult.stderr
             let isCompleted = baseResult.isCompleted
             let duration = CFAbsoluteTimeGetCurrent() - startTime

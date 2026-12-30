@@ -50,6 +50,10 @@ final class GitToolTests: XCTestCase {
 
     /// A fresh repository with no commits, on branch `main`, with an identity
     /// configured so commits do not depend on a machine-wide git config.
+    /// Signing is turned off for the same reason: a developer with global
+    /// `commit.gpgsign = true` would otherwise fail every commit here on a
+    /// missing key or a pinentry prompt (`WorkspaceGitStatusTests` does the
+    /// same).
     private func makeRepo() async throws -> URL {
         let repo = root.appendingPathComponent("repo-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
@@ -59,6 +63,8 @@ final class GitToolTests: XCTestCase {
         XCTAssertEqual(email.exitCode, 0, email.stderr)
         let name = try await git(["config", "user.name", "DynaMoE Tests"], in: repo)
         XCTAssertEqual(name.exitCode, 0, name.stderr)
+        let signing = try await git(["config", "commit.gpgsign", "false"], in: repo)
+        XCTAssertEqual(signing.exitCode, 0, signing.stderr)
         return repo
     }
 
@@ -222,6 +228,51 @@ final class GitToolTests: XCTestCase {
         )
         XCTAssertNil(GitController.commitHash(fromCommitOutput: "nothing to commit"))
         XCTAssertNil(GitController.commitHash(fromCommitOutput: "[main not-a-hash] message"))
+    }
+
+    /// `]` is legal in a branch name, so git prints `[dead]beef 98e1db8] msg`.
+    /// Taking the first `]` after `[` returned the branch fragment (`dead`) or
+    /// nothing; the hash is the token before the closing bracket.
+    func testCommitHashParsingHandlesABracketInsideTheBranchName() {
+        XCTAssertEqual(
+            GitController.commitHash(fromCommitOutput: "[dead]beef 98e1db8] msg"),
+            "98e1db8"
+        )
+        XCTAssertEqual(
+            GitController.commitHash(fromCommitOutput: "[fix]x dcb8bf9] msg"),
+            "dcb8bf9"
+        )
+        XCTAssertEqual(
+            GitController.commitHash(fromCommitOutput: "[feature]123 7a2b9c1] msg"),
+            "7a2b9c1"
+        )
+        XCTAssertEqual(
+            GitController.commitHash(fromCommitOutput: "[dead]beef (root-commit) 98e1db8] msg"),
+            "98e1db8"
+        )
+        XCTAssertNil(GitController.commitHash(fromCommitOutput: "[dead]beef not-a-hash] msg"))
+    }
+
+    func testCommitHashIsReportedOnABranchWithABracketInItsName() async throws {
+        let repo = try await makeRepo()
+        try write("let value = 5\n", to: "App.swift", in: repo)
+        let add = try await git(["add", "-A"], in: repo)
+        XCTAssertEqual(add.exitCode, 0, add.stderr)
+        let first = try await git(["commit", "-m", "init"], in: repo)
+        XCTAssertEqual(first.exitCode, 0, first.stderr)
+        let checkout = try await git(["checkout", "-b", "dead]beef"], in: repo)
+        XCTAssertEqual(checkout.exitCode, 0, checkout.stderr)
+        try write("let value = 6\n", to: "App.swift", in: repo)
+        let res = try await GitCommitTool().execute(
+            arguments: ["message": "commit on a bracketed branch", "stage_all": true],
+            workingDirectory: repo,
+            maxOutputLength: 4_000
+        )
+        XCTAssertNil(res.stderr, res.stderr ?? "")
+        let head = try await git(["rev-parse", "--short", "HEAD"], in: repo)
+        let hash = head.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(try resultObject(in: res.resultJSON)["commit_hash"] as? String, hash)
+        XCTAssertNotEqual(try resultObject(in: res.resultJSON)["commit_hash"] as? String, "HEAD")
     }
 
     func testCommitHashIsReportedForARootCommitAndOnDetachedHead() async throws {

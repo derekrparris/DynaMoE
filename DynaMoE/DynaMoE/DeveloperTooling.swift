@@ -141,15 +141,28 @@ public final class GitController {
     /// first commit of a repository) and `[detached HEAD 7a2b9c1] message`. The
     /// old regex required the hash to be the second token, so the root-commit
     /// and detached-HEAD forms matched nothing and the result reported "HEAD".
+    ///
+    /// The closing bracket is the first `]` AFTER the branch token, not the
+    /// first `]` on the line: `]` is legal in a branch name (`dead]beef` prints
+    /// `[dead]beef 98e1db8] message`), while a space is not, so the first
+    /// whitespace after `[` always ends the branch token. A detached HEAD
+    /// (`[detached HEAD 7a2b9c1]`) is the one multi-word form, and the first
+    /// `]` after its first space is still the closing bracket.
     static func commitHash(fromCommitOutput output: String) -> String? {
         guard let firstLine = output.components(separatedBy: "\n").first,
-              let open = firstLine.firstIndex(of: "["),
-              let close = firstLine[open...].firstIndex(of: "]"),
-              open < close else { return nil }
-        let inner = firstLine[firstLine.index(after: open)..<close]
+              let open = firstLine.firstIndex(of: "[") else { return nil }
+        let afterOpen = firstLine.index(after: open)
+        guard let branchEnd = firstLine[afterOpen...].firstIndex(where: { $0 == " " || $0 == "\t" }),
+              branchEnd > afterOpen,
+              let close = firstLine[branchEnd...].firstIndex(of: "]") else { return nil }
+        let inner = firstLine[firstLine.index(after: branchEnd)..<close]
         guard let last = inner.split(whereSeparator: { $0 == " " || $0 == "\t" }).last else { return nil }
         let candidate = String(last)
-        guard !candidate.isEmpty, candidate.count <= 64, candidate.allSatisfy(\.isHexDigit) else { return nil }
+        // ASCII hex only: Character.isHexDigit also accepts fullwidth digits
+        // (`１２３`, `Ａ`), which no git hash contains.
+        guard !candidate.isEmpty,
+              candidate.count <= 64,
+              candidate.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         return candidate
     }
 
