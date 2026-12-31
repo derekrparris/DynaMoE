@@ -904,7 +904,8 @@ struct TurnStore {
     ///
     /// Unlike an ordinary `park` (which drops `task` and `engineTurnId` because
     /// nothing is running yet), a pre-flight park keeps the turn's `task` handle
-    /// so `stopGeneration` cancels the compaction task directly, and records a
+    /// and `generationId` (so `ownsTurn` still recognizes the turn that entered
+    /// pre-flight and `stopGeneration` cancels it), and records a
     /// `preflightToken` so the compaction's own exit can only drop ITS park.
     /// `isQueued` is true (no engine turn is running during the pass), and
     /// `kind` is `.localWeights` so `stopEngineTurn` / `engineSessionIds` also
@@ -918,15 +919,23 @@ struct TurnStore {
     ) -> UUID {
         let token = UUID()
         let existing = records[sessionId]
+        let mode = identities[sessionId]?.mode ?? .code
         records[sessionId] = TurnRecord(
+            generationId: existing?.generationId,
             task: existing?.task,
+            engineTurnId: existing?.engineTurnId,
             isQueued: true,
             parkToken: token,
             preflightToken: token,
             kind: kind,
             runsAgentLoop: runsAgentLoop,
             guardState: existing?.guardState ?? AgentRunGuardState(),
-            toolSet: existing?.toolSet,
+            // Carry the run's loaded set (or build one for a step-0 pre-flight
+            // where `turns.begin` had not run yet) so `renderLocalWeightsPrompt`
+            // and `sendToolSet` advertise the turn's own surface during the
+            // compaction and on the relaunched step.
+            toolSet: existing?.toolSet
+                ?? Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: mode),
             sampling: sampling ?? existing?.sampling
         )
         return token

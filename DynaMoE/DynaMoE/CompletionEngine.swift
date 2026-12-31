@@ -307,8 +307,11 @@ public final class CompletionEngine: @unchecked Sendable {
 
     // Loaded-model state; `configure` is called by the model load/switch path.
     private var summary: ModelSummary?
-    /// Guarded by `stateLock` (written in `configure` under the lock), read by
-    /// the nonisolated `promptModelConfig` accessor and the launch path.
+    /// Guarded by `stateLock` (written in `configure` under the lock); every
+    /// reader — `promptModelConfig`, `provisionedContextLength` and
+    /// `launchTurn` — reads it under `stateLock` so an off-main reader never
+    /// races a model switch's `configure` (`nonisolated(unsafe)` only lifts
+    /// the compile-time MainActor annotation, never the lock discipline).
     nonisolated(unsafe) private var modelConfig: ModelConfig?
     /// Guarded by `stateLock`: `configure` writes it under the lock and the
     /// nonisolated tokenize bridges read it under the lock, so the binding's
@@ -319,8 +322,11 @@ public final class CompletionEngine: @unchecked Sendable {
     /// opens the file (an expert arena's `pread`) can address it after
     /// segmentation. Empty when every buffer is a whole shard.
     private var shardFileOrigins: [UInt32: UInt64] = [:]
-    private var activeLoadedModelPath: String?
-    private var cachedPromptDialect: DeepSeekV41PromptDialect?
+    /// Guarded by `stateLock` (`nonisolated(unsafe)` so `nonisolated` accessors
+    /// can read it under `stateLock` without a MainActor hop).
+    nonisolated(unsafe) private var activeLoadedModelPath: String?
+    /// Guarded by `stateLock` (same pattern as `tokenizer`).
+    nonisolated(unsafe) private var cachedPromptDialect: DeepSeekV41PromptDialect?
     /// The role tensors a generic turn resolves by name, plus the legacy shape
     /// probe beside them, resolved once per load.
     ///
@@ -1504,7 +1510,8 @@ public final class CompletionEngine: @unchecked Sendable {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady("❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings.")
         }
-        guard modelConfig != nil, let tokenizer = tokenizer else {
+        let launchModelConfig = modelConfig
+        guard launchModelConfig != nil, let tokenizer = tokenizer else {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady("❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings.")
         }
@@ -1516,7 +1523,7 @@ public final class CompletionEngine: @unchecked Sendable {
         // and NemoChonk, each of which builds its tower from the checkpoint's own
         // vision tensors and refuses an attachment by name when the tower cannot
         // be built.
-        if let config = modelConfig, !config.isDeepSeekV41Model,
+        if let config = launchModelConfig, !config.isDeepSeekV41Model,
            !config.isInkling2Model, !config.isNemoChonkModel, !request.images.isEmpty {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady(
@@ -1539,7 +1546,7 @@ public final class CompletionEngine: @unchecked Sendable {
         // the fallback is logged by name rather than silent). It is kept between
         // turns (like the DeepSeek runtime) because its per-visit KV state is
         // what a follow-up reuses.
-        if let config = modelConfig, config.isInkling2Model {
+        if let config = launchModelConfig, config.isInkling2Model {
             let path = activeLoadedModelPath
             let loadedSummary = summary
             let loadedShards = shardBuffers
@@ -1693,7 +1700,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let pricedPromptTokens: Int
             do {
                 pricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
-                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelConfig: launchModelConfig ?? ModelConfig(),
                     modelPath: snapshotDir.path,
                     promptTokenIds: request.promptTokenIds,
                     images: request.images,
@@ -2629,8 +2636,8 @@ public final class CompletionEngine: @unchecked Sendable {
                     emit(.failedTurn(TurnFailure.fromRunnerError(
                         error,
                         familyLabel: "Inkling 2",
-                            fallbackPrefix: "❌ Inkling 2 turn failed: ",
-                            isCancelled: Task.isCancelled
+                        fallbackPrefix: "❌ Inkling 2 turn failed: ",
+                        isCancelled: Task.isCancelled
                     )))
                 }
             }
@@ -2665,7 +2672,7 @@ public final class CompletionEngine: @unchecked Sendable {
         // is what `dynamoe_nemochonk_device_off` forces). Both forwards are
         // kept between turns (like the DeepSeek runtime) because their
         // per-block recurrent state is what a follow-up reuses.
-        if let config = modelConfig, config.isNemoChonkModel {
+        if let config = launchModelConfig, config.isNemoChonkModel {
             let path = activeLoadedModelPath
             let loadedSummary = summary
             let loadedShards = shardBuffers
@@ -2764,7 +2771,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let nemoPricedPromptTokens: Int
             do {
                 nemoPricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
-                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelConfig: launchModelConfig ?? ModelConfig(),
                     modelPath: snapshotDir.path,
                     promptTokenIds: request.promptTokenIds,
                     images: request.images,
@@ -2856,7 +2863,7 @@ public final class CompletionEngine: @unchecked Sendable {
             // `provisionedRows` below allocates the 32,768 floor (671 MB) until
             // a prompt actually needs more, so a 10-token prompt never pays
             // for 5.37 GB of eager sparse K/V rows.
-            let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: modelConfig)
+            let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: launchModelConfig)
             // The plan is the ONE place the budget arithmetic lives: it charges
             // the fixed state, the converted MXFP8 buffers and the growing
             // rows, and `affordableContextLength` is a binary search over the
@@ -3686,8 +3693,8 @@ public final class CompletionEngine: @unchecked Sendable {
                     emit(.failedTurn(TurnFailure.fromRunnerError(
                         error,
                         familyLabel: "Mistral 5 Nano",
-                            fallbackPrefix: "❌ Mistral 5 Nano turn failed: ",
-                            isCancelled: Task.isCancelled
+                        fallbackPrefix: "❌ Mistral 5 Nano turn failed: ",
+                        isCancelled: Task.isCancelled
                     )))
                 }
             }
@@ -3716,7 +3723,7 @@ public final class CompletionEngine: @unchecked Sendable {
         // and prices the caches, and reports exactly what is missing. A half
         // finished download and an unclassified tensor family are different
         // problems and they must not both read as "still being ported".
-        if let config = modelConfig, config.isDeepSeekV41Model {
+        if let config = launchModelConfig, config.isDeepSeekV41Model {
             let path = activeLoadedModelPath
             let loadedSummary = summary
             let loadedShards = shardBuffers
@@ -3778,7 +3785,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let pricedPromptTokens: Int
             do {
                 pricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
-                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelConfig: launchModelConfig ?? ModelConfig(),
                     modelPath: snapshotDir.path,
                     promptTokenIds: request.promptTokenIds,
                     images: request.images,
@@ -4449,10 +4456,10 @@ public final class CompletionEngine: @unchecked Sendable {
                     } catch {
                         emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
                         emit(.failedTurn(TurnFailure.fromRunnerError(
-                                error,
-                                familyLabel: "DeepSeek V4.1",
-                                fallbackPrefix: "❌ DeepSeek V4.1 turn failed: ",
-                                isCancelled: Task.isCancelled
+                            error,
+                            familyLabel: "DeepSeek V4.1",
+                            fallbackPrefix: "❌ DeepSeek V4.1 turn failed: ",
+                            isCancelled: Task.isCancelled
                         )))
                     }
                 }
@@ -4511,9 +4518,10 @@ public final class CompletionEngine: @unchecked Sendable {
 
         // Local shadow: the detached turn closure captures these by value (struct
         // semantics of the original ContentView context), never `self` directly.
-        let modelConfig = self.modelConfig
+        let modelConfig = launchModelConfig
 
         let shardBuffers = self.shardBuffers
+        let loadedModelPath = activeLoadedModelPath
         let sampling = request.sampling
         let memory = request.memory
         let promptTokenIds = request.promptTokenIds
@@ -5354,7 +5362,7 @@ public final class CompletionEngine: @unchecked Sendable {
 
         var loadedLayout: FlashMoELayout? = nil
         let packedExpertsDir: URL?
-        if let modelPath = activeLoadedModelPath {
+        if let modelPath = loadedModelPath {
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: modelPath, isDirectory: &isDir)
             let baseDir = isDir.boolValue ? URL(fileURLWithPath: modelPath) : URL(fileURLWithPath: modelPath).deletingLastPathComponent()
@@ -15380,7 +15388,7 @@ if layer.attnGateProjTensor != nil,
     /// The prompt dialect for the loaded checkpoint, resolved once from its own
     /// `chat_template.jinja` (falling back to the family default). Cached because
     /// every turn renders a prompt and the template never changes under a load.
-    public var promptDialect: DeepSeekV41PromptDialect {
+    public nonisolated var promptDialect: DeepSeekV41PromptDialect {
         stateLock.lock()
         if let cached = cachedPromptDialect {
             stateLock.unlock()
@@ -15392,6 +15400,12 @@ if layer.attnGateProjTensor != nil,
             snapshotDir: path.map { URL(fileURLWithPath: $0) }
         )
         stateLock.lock()
+        // Another thread may have resolved it while we read the template
+        // outside the lock; keep the first cached value so all readers agree.
+        if let cached = cachedPromptDialect {
+            stateLock.unlock()
+            return cached
+        }
         cachedPromptDialect = resolved
         stateLock.unlock()
         return resolved

@@ -165,7 +165,7 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
     /// Reads the checkpoint's own template, falling back to the family default.
     /// Never throws: a missing or unreadable template is a `familyDefault`
     /// dialect, and `DeepSeekV41LoadDiagnostics` reports which one is in force.
-    public static func resolve(snapshotDir: URL?) -> DeepSeekV41PromptDialect {
+    public nonisolated static func resolve(snapshotDir: URL?) -> DeepSeekV41PromptDialect {
         guard let snapshotDir else { return DeepSeekV41PromptDialect() }
         guard let template = chatTemplate(in: snapshotDir) else {
             return DeepSeekV41PromptDialect()
@@ -187,7 +187,7 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
 
     /// `chat_template.jinja` wins when present: a repacked jinja template must
     /// not be masked by the copy embedded in `tokenizer_config.json`.
-    public static func chatTemplate(in directory: URL) -> String? {
+    public nonisolated static func chatTemplate(in directory: URL) -> String? {
         let jinja = directory.appendingPathComponent("chat_template.jinja")
         if let text = try? String(contentsOf: jinja, encoding: .utf8), !text.isEmpty {
             return text
@@ -222,7 +222,7 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
 
     /// `markers(in:)` plus how many markers the template actually named, so a
     /// caller can tell an extracted dialect from the family fallback.
-    static func extractMarkers(
+    nonisolated static func extractMarkers(
         in template: String
     ) -> (markers: DeepSeekV41PromptMarkers, matched: Int) {
         let quoted = quotedLiterals(in: template)
@@ -328,7 +328,7 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
     /// Every single- or double-quoted run in the template, unescaped enough to
     /// compare against role names. Template source only ever writes markers as
     /// plain literals, so no full Jinja evaluation is needed.
-    static func quotedLiterals(in template: String) -> [String] {
+    nonisolated static func quotedLiterals(in template: String) -> [String] {
         var out: [String] = []
         var current: String?
         var escaped = false

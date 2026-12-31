@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
+public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable, Sendable {
     case qwen38FlashNext = "Hybrid GDN + QSA MoE (Qwen 3.8 Flash Next)"
     case hybridSsmMoe = "Hybrid SSM + MoE (Ornith 1.5 / Qwen 3.5 MoE)"
     case hybridSsmDense = "Hybrid SSM + Dense (Ornith 1.5 9B / Qwen 3.5 Dense)"
@@ -85,17 +85,17 @@ public enum ModelArchitectureType: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-public enum LayerAttentionType: String, Codable {
+public enum LayerAttentionType: String, Codable, Sendable {
     case linearAttention = "Linear Attention (GatedDeltaNet SSM)"
     case fullAttention = "Full Attention (GQA)"
 }
 
-public enum LayerMlpType: String, Codable {
+public enum LayerMlpType: String, Codable, Sendable {
     case denseMlp = "Dense MLP (Single SwiGLU)"
     case moeExperts = "Sparse MoE (Routed + Shared Experts)"
 }
 
-public struct RopeScalingConfig: Codable {
+public struct RopeScalingConfig: Codable, Sendable {
     public var ropeType: String?
     public var type: String?
     public var factor: Float?
@@ -109,7 +109,7 @@ public struct RopeScalingConfig: Codable {
     }
 }
 
-public struct RopeParametersConfig: Codable {
+public struct RopeParametersConfig: Codable, Sendable {
     public var type: String?
     public var ropeTheta: Float?
     public var partialRotaryFactor: Float?
@@ -123,7 +123,7 @@ public struct RopeParametersConfig: Codable {
     }
 }
 
-public struct SlidingAttentionRopeParameters: Codable {
+public struct SlidingAttentionRopeParameters: Codable, Sendable {
     public var fullAttention: RopeParametersConfig?
     public var slidingAttention: RopeParametersConfig?
 
@@ -133,7 +133,7 @@ public struct SlidingAttentionRopeParameters: Codable {
     }
 }
 
-public struct TokenIdOrArray: Codable {
+public struct TokenIdOrArray: Codable, Sendable {
     public var single: Int?
     public var array: [Int]?
 
@@ -169,7 +169,7 @@ public struct TokenIdOrArray: Codable {
     }
 }
 
-public struct NestedTextConfig: Codable {
+public struct NestedTextConfig: Codable, Sendable {
     public var modelType: String?
     public var hiddenSize: Int?
     public var numHiddenLayers: Int?
@@ -300,7 +300,7 @@ public struct NestedTextConfig: Codable {
     }
 }
 
-public struct ModelConfig: Codable {
+public struct ModelConfig: Codable, Sendable {
     public var architectures: [String]?
     public var modelType: String?
     public var hiddenSize: Int?
@@ -494,7 +494,7 @@ public struct ModelConfig: Codable {
         return textConfig?.rmsNormEps ?? rmsNormEps ?? 1e-6
     }
 
-    public var effectiveMaxPositionEmbeddings: Int {
+    public nonisolated var effectiveMaxPositionEmbeddings: Int {
         return textConfig?.maxPositionEmbeddings ?? maxPositionEmbeddings ?? 262144
     }
 
@@ -685,10 +685,18 @@ public struct ModelConfig: Codable {
     /// predicate was unreachable for Inkling. Mutual exclusivity is the
     /// invariant; a family whose name is a substring of another needs the
     /// narrower identity asked first.
-    public var isLingModel: Bool {
-        if Self.isInkling2Identity(
-            modelType: modelType,
-            textModelType: textConfig?.modelType,
+    public nonisolated var isLingModel: Bool {
+        Self.isLingIdentity(
+            modelType: modelType, textModelType: textConfig?.modelType,
+            architectures: architectures
+        )
+    }
+
+    nonisolated static func isLingIdentity(
+        modelType: String?, textModelType: String?, architectures: [String]?
+    ) -> Bool {
+        if isInkling2Identity(
+            modelType: modelType, textModelType: textModelType,
             architectures: architectures
         ) {
             return false
@@ -698,7 +706,7 @@ public struct ModelConfig: Codable {
         return rawType.contains("bailing") || rawType.contains("ling") || archs.contains(where: { $0.contains("bailing") || $0.contains("ling") })
     }
 
-    public var isSparkModel: Bool {
+    public nonisolated var isSparkModel: Bool {
         Self.isSparkModel(modelType: modelType, architectures: architectures)
     }
 
@@ -713,9 +721,18 @@ public struct ModelConfig: Codable {
     /// Gemma 4 (multimodal wrapper with a nested `gemma4_text` decoder). The text
     /// decoder is a hybrid sliding/global attention MoE whose tensor names live
     /// under `model.language_model.*`.
-    public var isGemma4Model: Bool {
+    public nonisolated var isGemma4Model: Bool {
+        Self.isGemma4Identity(
+            modelType: modelType, textModelType: textConfig?.modelType,
+            architectures: architectures
+        )
+    }
+
+    nonisolated static func isGemma4Identity(
+        modelType: String?, textModelType: String?, architectures: [String]?
+    ) -> Bool {
         let rawType = (modelType ?? "").lowercased()
-        let textType = (textConfig?.modelType ?? "").lowercased()
+        let textType = (textModelType ?? "").lowercased()
         let archs = architectures?.map { $0.lowercased() } ?? []
         return rawType.contains("gemma4") || textType.contains("gemma4") ||
                archs.contains(where: { $0.contains("gemma4") })
@@ -724,9 +741,18 @@ public struct ModelConfig: Codable {
     /// DeepSeek V4.1 (CED + CSA2). Detected from the config's `model_type`
     /// (`deepseek_v41`) or its architecture class, wherever the checkpoint puts
     /// it: the multimodal wrapper nests the text tower under `text_config`.
-    public var isDeepSeekV41Model: Bool {
+    public nonisolated var isDeepSeekV41Model: Bool {
+        Self.isDeepSeekV41Identity(
+            modelType: modelType, textModelType: textConfig?.modelType,
+            architectures: architectures
+        )
+    }
+
+    nonisolated static func isDeepSeekV41Identity(
+        modelType: String?, textModelType: String?, architectures: [String]?
+    ) -> Bool {
         let rawType = (modelType ?? "").lowercased()
-        let textType = (textConfig?.modelType ?? "").lowercased()
+        let textType = (textModelType ?? "").lowercased()
         let archs = architectures?.map { $0.lowercased() } ?? []
         return rawType.contains("deepseek_v41") || rawType.contains("deepseek_v4.1")
             || textType.contains("deepseek_v41")
@@ -736,7 +762,7 @@ public struct ModelConfig: Codable {
     /// Inkling 2 Mini (`inkling2_loop`). Detected from the config's own
     /// `model_type` or its architecture class, at the root or under
     /// `text_config` -- the reference nests the text tower there.
-    public var isInkling2Model: Bool {
+    public nonisolated var isInkling2Model: Bool {
         Self.isInkling2Identity(
             modelType: modelType,
             textModelType: textConfig?.modelType,
@@ -748,7 +774,7 @@ public struct ModelConfig: Codable {
     /// snapshot carries `params.json`, so identity comes from the bridge
     /// (`nemoChonkBridge`) or from the directory probe, never from a
     /// `model_type` string.
-    public var isNemoChonkModel: Bool {
+    public nonisolated var isNemoChonkModel: Bool {
         Self.isNemoChonkIdentity(
             modelType: modelType,
             architectures: architectures

@@ -60,7 +60,7 @@ internal struct TurnMemorySettings: Sendable {
     var budgetMode: MemoryBudgetMode
     var kvPrecision: KVCachePrecision
 
-    init(
+    nonisolated init(
         executionMode: MemoryExecutionMode,
         budgetMode: MemoryBudgetMode,
         kvPrecision: KVCachePrecision
@@ -591,7 +591,7 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
     /// tool outputs already in the transcript.
     /// Remedy text for an in-app or server refusal, reading live Apple
     /// Intelligence availability on the main actor (`launchTurn` is MainActor).
-    static func localPromptTooLongRemedy() -> String {
+    nonisolated static func localPromptTooLongRemedy() -> String {
         localPromptTooLongRemedy(
             canCompactWithAppleFoundationModel: AppleFoundationModelService.checkAvailability().isReady
         )

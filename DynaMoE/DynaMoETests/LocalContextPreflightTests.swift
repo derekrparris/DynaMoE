@@ -434,9 +434,11 @@ final class LocalPreflightLifecycleTests: XCTestCase {
         XCTAssertEqual(store.record(chat)?.task, priorTask)
         XCTAssertEqual(store.engineSessionIds, [chat])
         XCTAssertEqual(store.preflightSessionIds, [chat])
-        // A continuation arriving mid-preflight must NOT claim ownership via
-        // the old generation id (`generationId` is nil on a park).
-        XCTAssertFalse(store.ownsTurn(sessionId: chat, generationId: priorGen))
+        // The turn that entered pre-flight still owns its park (`generationId`
+        // is preserved on a pre-flight park so `ownsTurn` and Stop reach it),
+        // while a different generation id does not.
+        XCTAssertTrue(store.ownsTurn(sessionId: chat, generationId: priorGen))
+        XCTAssertFalse(store.ownsTurn(sessionId: chat, generationId: priorGen &+ 999))
 
         // A stale outer park token cannot end this pre-flight park.
         let outerToken = UUID()

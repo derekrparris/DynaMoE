@@ -453,6 +453,11 @@ public nonisolated enum LocalContextPolicy {
     /// Whether a prompt of `promptTokens` leaves too little room in `window`
     /// for the local engine to accept it with a minimal reply.
     ///
+    /// `minimumPromptSlack` is the family's own refusal slack: 64 on generic
+    /// (`KVCacheProvisioning.minimumPromptSlack` — `turnFit` refuses
+    /// `headroom < 64`), 1 on NemoChonk / Inkling 2 / DeepSeek V4.1 (which
+    /// refuse `prompt >= provisioned`, i.e. `headroom < 1`).
+    ///
     /// `reservedTokens` is deliberately NOT part of the condition: a local
     /// engine clamps an oversized reply budget rather than refusing the prompt
     /// for it, so `prompt + reservedTokens > window` is never by itself a
@@ -461,32 +466,49 @@ public nonisolated enum LocalContextPolicy {
     public static func shouldCompact(
         promptTokens: Int,
         window: Int?,
-        reservedTokens: Int = 0
+        reservedTokens: Int = 0,
+        minimumPromptSlack: Int = minimumReplyFloor
     ) -> Bool {
         guard let window, window >= minimumPlausibleContext else { return false }
         let prompt = max(0, promptTokens)
-        // Overflow-safe form of `prompt + minimumReplyFloor > window`.
-        return prompt > window - minimumReplyFloor
+        let slack = max(1, minimumPromptSlack)
+        // Overflow-safe form of `prompt + slack > window`.
+        return prompt > window - slack
     }
 
     /// The reply budget a local turn should actually request given its prompt
-    /// and the window it will be refused against: the requested budget clamped
-    /// to the positions left after the prompt. When the prompt leaves fewer
-    /// than 1 position (it does not fit — pre-flight either already ran or is
-    /// unavailable and the engine will refuse with its own `promptTooLong`),
-    /// returns 1 so the request's `max_tokens` stays positive. This is what
-    /// keeps `max_tokens` from being an unbounded number in the request even
-    /// though the engine also clamps it.
+    /// and the window it will be refused against, matching the engine's OWN
+    /// clamp for that family:
+    ///   * NemoChonk / Inkling 2 (`minimumPromptSlack == 1`, `reservesLastPosition == false`):
+    ///     `min(requested, window - prompt)` (`NemoChonkPreflight` / `Inkling2Preflight`
+    ///     compute `available = contextLength - promptTokens`), floored at 1.
+    ///   * Generic (`minimumPromptSlack == 64`): `turnFit`'s own clamp —
+    ///     `headroom = window - prompt`, `max(64, headroom - 512)` when
+    ///     `headroom >= 64`, else 1 (the prompt will be refused anyway).
+    ///   * DeepSeek V4.1 (`reservesLastPosition == true`): the runner caps
+    ///     `maxTokens` at `limit - prompt - 1`, so `max(1, window - prompt - 1)`.
     public static func effectiveReplyTokens(
         requested: Int,
         promptTokens: Int,
-        window: Int?
+        window: Int?,
+        minimumPromptSlack: Int = 1,
+        reservesLastPosition: Bool = true
     ) -> Int {
         let wanted = max(1, requested)
         guard let window, window > 0 else { return wanted }
-        let headroom = window - max(0, promptTokens) - 1
-        guard headroom >= 1 else { return 1 }
-        return min(wanted, headroom)
+        let prompt = max(0, promptTokens)
+        let slack = max(1, minimumPromptSlack)
+        let headroom = window - prompt
+        guard headroom >= slack else { return 1 }
+        if reservesLastPosition {
+            return min(wanted, max(1, headroom - 1))
+        }
+        if slack <= 1 {
+            return min(wanted, headroom)
+        }
+        // Generic `turnFit` clamp (`turnHeadroomRows` = 512, floor 64).
+        let affordableMaxTokens = headroom - KVCacheProvisioning.turnHeadroomRows
+        return min(wanted, max(64, affordableMaxTokens))
     }
 }
 

@@ -102,10 +102,6 @@ nonisolated enum LocalPromptContinuation {
                 // inside it; otherwise re-seal whatever turn stood last and
                 // open a fresh `<|turn>model` block.
                 var out = endsInModelTurn ? openTurn : openTurn + "<turn|>\n<|turn>model\n"
-                // `formatGemmaToolResponseTurn` already ends with
-                // `<|channel>thought\n` when thinking is on (and nothing when
-                // off) — append it verbatim so the suffix is neither doubled
-                // nor missing its channel opener.
                 out += suffix.text
                 return out
             }
@@ -137,37 +133,30 @@ nonisolated enum LocalPromptContinuation {
             }
             return out
 
-        case .directive(let opensAssistantTurn):
+        case .directive:
             if isInkling(modelConfig) || isNemo(modelConfig) {
                 // No assistant prefix in these templates: the directive is a
                 // complete message of its own and generation follows it.
                 return basePrompt + suffix.text
             }
-            if isGemma(modelConfig), !opensAssistantTurn {
-                // `afterSealedTurn` on Gemma: `harnessInstructionSuffix` writes
-                // `\n\n<system>...\n</system>` (ChatML-ish text, no `<|turn>`).
-                // Live appends it right after `<turn|>` with no `<|turn>model`
-                // opener (`opensAssistantTurn == false`), so match live.
-                let stripped = strippingTrailingAssistantPrefix(
-                    from: basePrompt, modelConfig: modelConfig,
-                    modelSupportsThinking: modelSupportsThinking,
-                    thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-                )
-                return stripped + suffix.text
-            }
+            // `strippingTrailingAssistantPrefix` leaves the history ending on
+            // its own turn closer (`<|im_end|>`, `<turn|>`, `<|role_end|>`,
+            // `<｜end▁of▁sentence｜>`) — the exact point live's
+            // `formattedPrompt + assistantTurnText` ended on before appending
+            // the suffix. Both `opensAssistantTurn == true` (Ling's native
+            // `<role>SYSTEM</role>...<role>ASSISTANT</role>` turn, which carries
+            // its own assistant opener, or an explicit assistant opener) and
+            // `opensAssistantTurn == false` (`afterSealedTurn`, which asks for
+            // prose after a sealed turn with NO assistant prefix, and
+            // `insideAssistantTurn`, which writes its own
+            // `\n<|im_start|>system...\n<|im_end|>\n<|im_start|>assistant\n` frame)
+            // are appended verbatim — matching live byte-for-byte on every
+            // family, with no extra separator and no extra assistant prefix.
             let stripped = strippingTrailingAssistantPrefix(
                 from: basePrompt, modelConfig: modelConfig,
                 modelSupportsThinking: modelSupportsThinking,
                 thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
             )
-            // Both `opensAssistantTurn == true` (`insideAssistantTurn` or Ling's
-            // native `<role>SYSTEM</role>...<role>ASSISTANT</role>` turn, which
-            // already carries its own assistant opener) and
-            // `opensAssistantTurn == false` (`afterSealedTurn`, which asks for
-            // prose after a SEALED turn with NO assistant prefix) are appended
-            // verbatim to the sealed history, exactly as the live continuation
-            // appends them to `formattedPrompt + assistantTurnText`.
-            _ = opensAssistantTurn
             return stripped + suffix.text
         }
     }
@@ -187,54 +176,29 @@ nonisolated enum LocalPromptContinuation {
 
     // MARK: - Family framing helpers
 
-    // Nonisolated family predicates over `ModelConfig`'s STORED fields (the
-    // computed `isXModel` properties are MainActor-isolated and would emit
-    // concurrency warnings from this `nonisolated` type).
+    // Nonisolated family predicates over `ModelConfig`'s nonisolated identity.
     private static func isInkling(_ c: ModelConfig?) -> Bool {
-        guard let c else { return false }
-        return ModelConfig.isInkling2Identity(
-            modelType: c.modelType, textModelType: c.textConfig?.modelType,
-            architectures: c.architectures
-        )
+        c?.isInkling2Model == true
     }
 
     private static func isNemo(_ c: ModelConfig?) -> Bool {
-        guard let c else { return false }
-        return ModelConfig.isNemoChonkIdentity(
-            modelType: c.modelType, architectures: c.architectures
-        )
+        c?.isNemoChonkModel == true
     }
 
     private static func isDeepSeek(_ c: ModelConfig?) -> Bool {
-        guard let c else { return false }
-        let raw = (c.modelType ?? "").lowercased()
-        let text = (c.textConfig?.modelType ?? "").lowercased()
-        let archs = (c.architectures ?? []).map { $0.lowercased() }
-        return raw.contains("deepseek_v41") || raw.contains("deepseek_v4.1")
-            || text.contains("deepseek_v41")
-            || archs.contains(where: { $0.contains("deepseekv41") })
+        c?.isDeepSeekV41Model == true
     }
 
     private static func isLing(_ c: ModelConfig?) -> Bool {
-        guard let c, !isInkling(c) else { return false }
-        let raw = (c.modelType ?? "").lowercased()
-        let archs = (c.architectures ?? []).map { $0.lowercased() }
-        return raw.contains("bailing") || raw.contains("ling")
-            || archs.contains(where: { $0.contains("bailing") || $0.contains("ling") })
+        c?.isLingModel == true
     }
 
     private static func isSpark(_ c: ModelConfig?) -> Bool {
-        guard let c else { return false }
-        return ModelConfig.isSparkModel(modelType: c.modelType, architectures: c.architectures)
+        c?.isSparkModel == true
     }
 
     private static func isGemma(_ c: ModelConfig?) -> Bool {
-        guard let c else { return false }
-        let raw = (c.modelType ?? "").lowercased()
-        let text = (c.textConfig?.modelType ?? "").lowercased()
-        let archs = (c.architectures ?? []).map { $0.lowercased() }
-        return raw.contains("gemma4") || text.contains("gemma4")
-            || archs.contains(where: { $0.contains("gemma4") })
+        c?.isGemma4Model == true
     }
 
     static func assistantGenerationPrefix(
@@ -330,11 +294,6 @@ nonisolated enum LocalPromptContinuation {
             ]
         }
         candidates = candidates.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
-        // Match the LONGEST candidate FIRST, and never strip a bare
-        // `<|im_start|>assistant\n` when the prompt actually ends with a longer
-        // reasoning suffix (`<think>\n` or `<think>\n\n</think>\n\n`): sorting
-        // by `count` already orders longest-first, so the loop below must not
-        // fall through to a shorter candidate after a longer one matched.
         for candidate in candidates where prompt.hasSuffix(candidate) {
             var stripped = String(prompt.dropLast(candidate.count))
             // `renderLocalWeightsPrompt` writes a newline after `<|im_end|>` and

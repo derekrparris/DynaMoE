@@ -11,25 +11,9 @@
 import Foundation
 
 nonisolated enum LocalPromptImagePricing {
-    private static func isNemo(_ c: ModelConfig) -> Bool {
-        ModelConfig.isNemoChonkIdentity(modelType: c.modelType, architectures: c.architectures)
-    }
-
-    private static func isInkling(_ c: ModelConfig) -> Bool {
-        ModelConfig.isInkling2Identity(
-            modelType: c.modelType, textModelType: c.textConfig?.modelType,
-            architectures: c.architectures
-        )
-    }
-
-    private static func isDeepSeek(_ c: ModelConfig) -> Bool {
-        let raw = (c.modelType ?? "").lowercased()
-        let text = (c.textConfig?.modelType ?? "").lowercased()
-        let archs = (c.architectures ?? []).map { $0.lowercased() }
-        return raw.contains("deepseek_v41") || raw.contains("deepseek_v4.1")
-            || text.contains("deepseek_v41")
-            || archs.contains(where: { $0.contains("deepseekv41") })
-    }
+    private static func isNemo(_ c: ModelConfig) -> Bool { c.isNemoChonkModel }
+    private static func isInkling(_ c: ModelConfig) -> Bool { c.isInkling2Model }
+    private static func isDeepSeek(_ c: ModelConfig) -> Bool { c.isDeepSeekV41Model }
 
     /// The prompt's length AFTER image placeholders expand into their spans,
     /// using each family's own pricing helpers (`NemoChonkVisionBinder`,
@@ -282,3 +266,4 @@ nonisolated enum LocalPromptImagePricing {
         }
     }
 }
+

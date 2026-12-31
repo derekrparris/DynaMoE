@@ -3625,6 +3625,75 @@ single-class fallback, per-case `passed`/`skipped` lines counted): **65 test cla
 `NemoChonkCachedGraphReuseTests` (3), `PreflightLifecycleRound2Tests` (2), `HeadlessLoopBudgetRound2Tests` (3)
 and `RefusalAndServerBoundaryRound2Tests` (4), plus the 2 targeted `DynaMoETests` Gemma tool-format cases).
 
+### PR #155 third review pass (at `ccc936f` review, fixes on top)
+
+The third review verified the round-2 build and all 1,050 round-2 cases green on a 128 GB Mac, then found
+and fixed the remaining edge cases in the pre-flight trigger/clamp, continuation framing, hard trim and
+pre-flight park state:
+
+- **Per-family pre-flight slack and reply clamp (`LocalContextPolicy`, `ContentView`, `ServerController`).**
+  Round 2 applied generic's 64-position `minimumReplyFloor` uniformly to `shouldCompact` and
+  `effectiveReplyTokens`. On NemoChonk and Inkling 2 (`NemoChonkPreflight` / `Inkling2Preflight` refuse only
+  `prompt >= contextLength` and return `contextLength - prompt` as the reply budget) that compacted prompts
+  of `window - 63 ... window - 1` that the engine would have accepted, and under-clamped `max_tokens` by one
+  on every NemoChonk/Inkling turn. `LocalContextPolicy.shouldCompact` and `effectiveReplyTokens` now take
+  `minimumPromptSlack` (1 on NemoChonk / Inkling 2 / DeepSeek V4.1, 64 on generic `turnFit`) and
+  `reservesLastPosition` (DeepSeek's runner cap `limit - prompt - 1`; generic `turnFit`'s own
+  `max(64, headroom - turnHeadroomRows)` clamp is mirrored on generic). Pre-flight reads the slack from the
+  loaded engine's config (`CompletionEngine.shared.promptModelConfig`), and prices images against that same
+  engine config rather than the window's `@State modelConfig`.
+- **`/v1/models` `max_prompt_tokens` server-cap boundary (`ServerController.advertisedMaxPromptTokens`).**
+  The server's own cap is inclusive (`buildTurnPlan` refuses `promptTokenCount > promptTokenCap`), so
+  `promptCap` is no longer reduced by engine slack — only `contextLength` and `provisionedContextLength`
+  subtract slack. A client sending exactly `max_prompt_tokens` is accepted without a prompt-length refusal.
+- **`LocalPromptContinuation` ChatML marker spelling and directive framing.** ChatML's markers in this
+  codebase are `<|im_start|>` / `<|im_end|>` (angle-pipe), not square-bracket `[im_start]` / `[im_end]`;
+  `LocalPromptContinuation`'s ChatML prefix builder, prefix stripper and suffix detector had square-bracket
+  literals, so `strippingTrailingAssistantPrefix` never matched `renderLocalWeightsPrompt`'s real trailing
+  `<|im_start|>assistant\n<think>\n` prefix and left the old assistant opener in the rebuilt prompt (an extra
+  `<|im_start|>assistant` block before every rebuilt directive/tool suffix on ChatML). All ChatML literals in
+  `LocalPromptContinuation` now use `<|im_start|>` / `<|im_end|>`, and `.directive` appends every family's
+  directive (`afterSealedTurn`, `insideAssistantTurn`, Ling's native `<role>SYSTEM</role>` turn) verbatim to
+  the stripped sealed history — byte-identical to live's `formattedPrompt + assistantTurnText + suffix` on
+  ChatML, DeepSeek, Spark, Ling and Gemma (and `basePrompt + suffix` on NemoChonk / Inkling 2).
+- **Tool-result image parity in `renderLocalWeightsPrompt` and Spark prefix.** Rebuilt tool results on
+  DeepSeek, Inkling 2 and NemoChonk now append the omitted-image notice when a call's attachments could not
+  be rendered as pixels (`rebuiltToolResultText`), instead of silently dropping pictures the live turn
+  showed. Spark's history rebuild passes `includeAssistantPrefix: false` to `formatSparkToolResponseTurn` so
+  only the loop's single trailing assistant prefix opens the next turn.
+- **Pre-flight park ownership, tool set and placeholder hygiene (`TurnStore`, `ContentView`).**
+  `parkForPreflight` now preserves `generationId` and `engineTurnId` (so `ownsTurn` still recognizes the turn
+  that entered pre-flight — including during the compaction pass — and `stopGeneration` still reaches its
+  engine turn id) and builds a tool set when none stands yet (step-0 pre-flight), using the turn's pinned
+  `mode`. `localPreflightPlaceholderIds` tracks the exact placeholder each pre-flight owns so
+  `cancelLocalContextPreflights` never clears a newer turn's bubble, and pre-flight checkpoint-identity checks
+  compare paths via `modelPathsMatch` (symlink/`/var` safe).
+- **`HeadlessAgentLoop` hard trim preserves tool-call/result pairing.** Round 2's `message(limitedTo:)`
+  dropped an assistant message's `calls` when `limit` fell below tool-name overhead while keeping the
+  following `.toolResult` messages — producing orphan `tool` messages that OpenAI-compatible providers
+  reject with a hard 400. `message(limitedTo:)` now NEVER drops `calls`: it folds each call's arguments down
+  to `"{}"` when needed and budgets text/thinking from the calls' actual counted cost.
+- **Concurrency / warning hygiene.** `ModelConfig` and its nested value types are `Sendable`, family
+  predicates (`isLingModel`, `isGemma4Model`, `isDeepSeekV41Model`, `isInkling2Model`, `isNemoChonkModel`,
+  `isSparkModel`, `effectiveMaxPositionEmbeddings`) are `nonisolated`, `CompletionEngine.promptDialect` is
+  `nonisolated` and lock-guarded (with double-checked caching), `launchTurn` snapshots `modelConfig` and
+  `activeLoadedModelPath` once under `stateLock` for its detached closures, and `ContentView`'s detached
+  generation task captures `turnModelConfig` / `turnLoadedModelPath` on the main actor instead of reading
+  `@State` off-actor.
+
+**The tally (after the PR #155 third review pass).** `xcodebuild build-for-testing` (arm64,
+`-parallel-testing-enabled NO`) succeeded with **zero new warnings** against the pre-fix `main` baseline
+(1,589 vs 1,679 warning lines; 90 pre-existing actor-isolation warnings removed, none added).
+`Tools/plan_lint.py`: **0 findings** on both plans. XCTest (`-parallel-testing-enabled NO`, three-part
+`-only-testing:DynaMoETests/<Class>` identifiers in batches of four with per-class presence verified and
+single-class fallback, per-case `passed`/`skipped` lines counted): **70 test classes plus the 2 targeted
+`DynaMoETests` Gemma tool-format cases, 1,078 passed, 17 skipped (opt-in real-checkpoint/cloud gates),
+0 failures — 1,095 distinct cases** (the 1,050 from round 2 plus `CloudAgentBackendLogicTests` and 13 new
+cases in `LocalPreflightFamilySlackTests` (4), `LocalPromptContinuationAllFamiliesParityTests` (2),
+`HeadlessHardTrimPairingTests` (1) and `PreflightParkRound3Tests` (2) — 4 new classes, 9 new cases, plus
+`CloudAgentBackendLogicTests`'s 36 cases: 34 passed, 2 opt-in cloud skips — 34 + 9 = 43 new passed cases,
+15 + 2 = 17 skipped, 1,035 + 43 = 1,078 passed).
+
 
 ## 5. Verification commands
 

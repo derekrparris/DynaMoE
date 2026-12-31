@@ -252,6 +252,9 @@ struct ContentView: View {
     /// send, and `pruneLocalPreflightCounts` drops entries no live identity
     /// references.
     @State private var localPreflightCounts: [UUID: Int] = [:]
+    /// The assistant placeholder each in-flight local pre-flight owns, so
+    /// cancelling a pre-flight never clears a newer turn's bubble.
+    @State private var localPreflightPlaceholderIds: [UUID: UUID] = [:]
     /// Sessions pinned against retention while a generation unwinds or a
     /// replacement is being sent. `stopAutoregressiveGeneration` flips
     /// `isGeneratingText` false immediately, but the cancelled task can still
@@ -515,12 +518,21 @@ struct ContentView: View {
                     deferredRelaunchSessions.removeValue(forKey: key)
                 }
             }
+            let placeholderId = localPreflightPlaceholderIds[sid]
+            localPreflightPlaceholderIds.removeValue(forKey: sid)
             endTurn(sid)
             activityRegistry.end(sessionId: sid)
+            if let placeholderId {
+                clearThinkingPlaceholder(sessionId: sid, messageId: placeholderId)
+            }
             if let idx = sessions.firstIndex(where: { $0.id == sid }),
                let mIdx = sessions[idx].messages.lastIndex(where: {
                    $0.role == .assistant && $0.isThinking && $0.content.isEmpty
+                       && ($0.thinkingContent ?? "").isEmpty && $0.rawGeneration == nil
+                       && ($0.toolCalls ?? []).isEmpty
                }) {
+                // Fallback for a pre-flight park restored without a recorded
+                // placeholder id: only clear a completely untouched bubble.
                 sessions[idx].messages[mIdx].isThinking = false
                 sessions[idx].messages[mIdx].prefillStatus = nil
             }
@@ -1243,6 +1255,29 @@ struct ContentView: View {
         )
     }
 
+    /// The model-facing text of a stored tool result, matching what the live
+    /// continuation's `framedToolResponses` puts inside the family's result
+    /// frame for a tool whose output is already rendered on `ToolCallRecord`.
+    ///
+    /// `ToolCallRecord.output` is already `renderToolResultForModel(json)` (or
+    /// already-rendered text for relay reports). Appends the omitted-image
+    /// notice when a tool result carried pictures that could not be rendered
+    /// as pixels (unreadable ref, or a model without a vision tower), so a
+    /// rebuild never silently drops a picture the live turn showed.
+    nonisolated static func rebuiltToolResultText(
+        for call: ToolCallRecord,
+        renderedImageCount: Int
+    ) -> String {
+        let base = call.output ?? call.error ?? ""
+        let attachmentCount = call.attachments?.count ?? 0
+        let omitted = attachmentCount - renderedImageCount
+        guard omitted > 0 else { return base }
+        let notice = CloudMessageAssembler.omittedImagesNotice(
+            count: omitted, reason: "could not be read"
+        )
+        return base.isEmpty ? notice : base + "\n\n" + notice
+    }
+
     /// Reads each attached image once and encodes it as an `image_url` data URL.
     /// Runs off the main actor: a 4 MB PNG becomes ~5.3 MB of base64, and the
     /// cloud loop re-assembles its message history on every agent step.
@@ -1562,11 +1597,17 @@ struct ContentView: View {
         }
         // Tool-result images (`view_image` attachments on `call.attachments`)
         // also charge the vision tower's decoded weights on the next turn.
-        let hasImages = session.messages.contains { msg in
+        let hasImages = Self.sessionHasImages(session)
+        return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
+    }
+
+    /// Whether any message or tool result in `session` carries an image
+    /// attachment (both charge NemoChonk's vision-decoded weights in the plan).
+    nonisolated static func sessionHasImages(_ session: ChatSession) -> Bool {
+        session.messages.contains { msg in
             !(msg.attachments ?? []).isEmpty
                 || (msg.toolCalls ?? []).contains { !($0.attachments ?? []).isEmpty }
         }
-        return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
     }
 
     /// The token budget one tool result actually gets, clamped to a share of
@@ -1591,14 +1632,12 @@ struct ContentView: View {
             return CompletionEngine.shared.provisionedContextLength
         }
         if let pinnedPath = session.selectedModelPath, !pinnedPath.isEmpty,
+           !Self.modelPathsMatch(pinnedPath, AppleFoundationModelService.modelPath),
            let enginePath = CompletionEngine.shared.loadedModelPath,
            !Self.modelPathsMatch(pinnedPath, enginePath) {
             return nil
         }
-        let hasImages = session.messages.contains { msg in
-            !(msg.attachments ?? []).isEmpty
-                || (msg.toolCalls ?? []).contains { !($0.attachments ?? []).isEmpty }
-        }
+        let hasImages = Self.sessionHasImages(session)
         return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
     }
 
@@ -5200,6 +5239,9 @@ struct ContentView: View {
             runsAgentLoop: runAgentTools,
             sampling: turnSampling
         )
+        if let messageId {
+            localPreflightPlaceholderIds[sessionId] = messageId
+        }
         publishSessionActivity(.preparing, sessionId: sessionId)
         slotCarry?.release()
 
@@ -5211,6 +5253,7 @@ struct ContentView: View {
             defer {
                 self.deferredRelaunchTasks[relaunchKey] = nil
                 self.deferredRelaunchSessions[relaunchKey] = nil
+                self.localPreflightPlaceholderIds[sessionId] = nil
                 self.finishManualCompaction(sessionId: sessionId, runId: compactionRunId)
                 self.releaseRetentionProtection(sessionId)
                 self.clearStatus(ifIdentity: compactionStatusId)
@@ -5249,8 +5292,8 @@ struct ContentView: View {
             guard self.sessions.contains(where: { $0.id == sessionId }) else { return }
             guard self.turns.record(sessionId)?.preflightToken == parkToken else { return }
             let currentEnginePath = CompletionEngine.shared.loadedModelPath
-            guard currentEnginePath == expectedCheckpointPath,
-                  self.activeLoadedModelPath == expectedCheckpointPath,
+            guard Self.modelPathsMatch(currentEnginePath, expectedCheckpointPath),
+                  Self.modelPathsMatch(self.activeLoadedModelPath, expectedCheckpointPath),
                   !self.isLoadingModel else {
                 self.showStatus(
                     "⏹ Model changed during context compaction — the turn was not relaunched. Send again to run on the new model.",
@@ -5261,8 +5304,8 @@ struct ContentView: View {
             if let expectedSessionModelPath,
                let liveSession = self.sessions.first(where: { $0.id == sessionId }),
                let livePath = liveSession.selectedModelPath,
-               livePath != expectedSessionModelPath,
-               livePath != currentEnginePath {
+               !Self.modelPathsMatch(livePath, expectedSessionModelPath),
+               !Self.modelPathsMatch(livePath, currentEnginePath) {
                 self.showStatus(
                     "⏹ Model selection changed during context compaction — the turn was not relaunched.",
                     sessionId: sessionId
@@ -6884,7 +6927,6 @@ struct ContentView: View {
                     // recorded output is already model-facing text, so it is used
                     // as-is; the live loop applies the same rendering once.
                     for call in msg.toolCalls ?? [] {
-                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
                         // A tool result that carries pictures (`view_image`) puts
                         // them back in the prompt exactly where the live
                         // continuation put them: one placeholder per image, before
@@ -6900,6 +6942,10 @@ struct ContentView: View {
                                 supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
                             )
                         )
+                        let output = Self.rebuiltToolResultText(
+                            for: call, renderedImageCount: decoded.count
+                        )
+                        guard !output.isEmpty || !decoded.isEmpty else { continue }
                         turnImages.append(contentsOf: decoded)
                         turns.append(.init(
                             role: .user,
@@ -6981,7 +7027,11 @@ struct ContentView: View {
                             }
                         }
                         if !outputs.isEmpty {
-                            promptString += AgentHarness.shared.formatSparkToolResponseTurn(responses: outputs)
+                            promptString += AgentHarness.shared.formatSparkToolResponseTurn(
+                                responses: outputs,
+                                includeAssistantPrefix: false,
+                                thinkingEnabled: thinkingEnabled
+                            )
                         }
                     }
                 }
@@ -7160,7 +7210,6 @@ struct ContentView: View {
                         turns.append(.init(role: .assistant, text: body))
                     }
                     for call in msg.toolCalls ?? [] {
-                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
                         // A tool result that carries pictures (`view_image`): the
                         // template gives a picture its own typed content block, so
                         // the grid is a PART of the turn. The RGB buffers go into
@@ -7174,6 +7223,10 @@ struct ContentView: View {
                                 supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
                             )
                         )
+                        let output = Self.rebuiltToolResultText(
+                            for: call, renderedImageCount: decoded.count
+                        )
+                        guard !output.isEmpty || !decoded.isEmpty else { continue }
                         turnImages.append(contentsOf: decoded)
                         turns.append(.init(
                             role: .user,
@@ -7275,7 +7328,6 @@ struct ContentView: View {
                         markers: markers
                     ))
                     for call in msg.toolCalls ?? [] {
-                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
                         // A tool result that carries pictures (`view_image`):
                         // decode its attachments back into `turnImages` and
                         // write one `[IMG]` placeholder per image first, the
@@ -7284,6 +7336,10 @@ struct ContentView: View {
                         let decoded = nemoChonkVision
                             ? ToolResultImages.turnImages(for: refs, family: .nemoChonk)
                             : []
+                        let output = Self.rebuiltToolResultText(
+                            for: call, renderedImageCount: decoded.count
+                        )
+                        guard !output.isEmpty || !decoded.isEmpty else { continue }
                         turnImages.append(contentsOf: decoded)
                         turns.append(.init(
                             role: .user, text: output, kind: .toolResult(name: call.name),
@@ -11345,9 +11401,9 @@ struct ContentView: View {
         let effectiveCarriedSpans = (promptTokens?.isEmpty == false) ? carriedImageSpans : []
         let hasTurnImages = !images.isEmpty || !effectiveCarriedSpans.isEmpty
         let pricedPromptTokenCount: Int
-        if let modelConfig,
+        if let engineConfig = CompletionEngine.shared.promptModelConfig,
            let priced = try? LocalPromptImagePricing.pricedPromptTokens(
-               modelConfig: modelConfig,
+               modelConfig: engineConfig,
                modelPath: CompletionEngine.shared.loadedModelPath,
                promptTokenIds: promptTokenIds,
                images: images,
@@ -11367,12 +11423,19 @@ struct ContentView: View {
                 includesVision: hasTurnImages, useCache: false
             )
         )
+        let localSlack = ServerController.minimumPromptSlack(
+            config: CompletionEngine.shared.promptModelConfig
+        )
+        let localReservesLast = ServerController.reservesLastCachePosition(
+            config: CompletionEngine.shared.promptModelConfig
+        )
         if !skipContextPreflight,
            let window = localWindow,
            LocalContextPolicy.shouldCompact(
                promptTokens: pricedPromptTokenCount,
                window: window,
-               reservedTokens: turnSampling.maxNewTokens
+               reservedTokens: turnSampling.maxNewTokens,
+               minimumPromptSlack: localSlack
            ),
            (localPreflightCounts[agentTurnId] ?? 0) < LocalContextPolicy.maximumPreflightsPerRun {
             if handleLocalContextPreflight(
@@ -11407,7 +11470,9 @@ struct ContentView: View {
         let effectiveMaxNewTokens = LocalContextPolicy.effectiveReplyTokens(
             requested: turnSampling.maxNewTokens,
             promptTokens: pricedPromptTokenCount,
-            window: localWindow
+            window: localWindow,
+            minimumPromptSlack: localSlack,
+            reservesLastPosition: localReservesLast
         )
 
         let request = CompletionTurnRequest(
@@ -11560,7 +11625,9 @@ struct ContentView: View {
         // mid-turn edit cannot move the directory under a running step — the
         // composer pill is disabled for the same reason.
         let turnWorkingDirectory = resolvedWorkingDirectoryURL(for: turnSessionId)
-        let isNemoChonkTurn = modelConfig?.isNemoChonkModel == true
+        let turnModelConfig = modelConfig
+        let turnLoadedModelPath = activeLoadedModelPath
+        let isNemoChonkTurn = turnModelConfig?.isNemoChonkModel == true
 
         let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
@@ -11692,7 +11759,7 @@ struct ContentView: View {
                     }
                 case let .failedTurn(failure):
                     turnLog.recordChatTurn(
-                        status: failure.cancelled ? 200 : 500,
+                        status: failure.cancelled ? 200 : (failure.kind == .promptTooLong ? 400 : 500),
                         errorMessage: failure.message,
                         outputTokens: failure.tokensGenerated,
                         finishReason: nil,
@@ -11987,7 +12054,7 @@ struct ContentView: View {
                     }
                 }
                 if shouldForceSynthesis {
-                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
                         """
@@ -11995,7 +12062,7 @@ struct ContentView: View {
                         Using ONLY the tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
                         Do not emit any tool calls. Do not search again. Just answer.
                         """,
-                        modelConfig: modelConfig,
+                        modelConfig: turnModelConfig,
                         in: .afterSealedTurn
                     )
                     let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisDirective
@@ -12031,7 +12098,7 @@ struct ContentView: View {
                     self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
                     let synthesisSuffix = LocalPromptContinuation.directiveSuffix(
                         synthesisDirective,
-                        modelConfig: modelConfig,
+                        modelConfig: turnModelConfig,
                         thinkingEnabled: thinkingEnabled,
                         promptDialect: CompletionEngine.shared.promptDialect
                     )
@@ -12508,10 +12575,10 @@ struct ContentView: View {
                     // Which family's image channel a tool result can use, resolved
                     // from the same two facts the composer's attachment path uses.
                     let toolImageFamily = ToolResultImageFamily.resolve(
-                        isDeepSeekV41: modelConfig?.isDeepSeekV41Model == true,
-                        isInkling2: modelConfig?.isInkling2Model == true,
-                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath),
-                        isNemoChonk: modelConfig?.isNemoChonkModel == true
+                        isDeepSeekV41: turnModelConfig?.isDeepSeekV41Model == true,
+                        isInkling2: turnModelConfig?.isInkling2Model == true,
+                        supportsVision: ModelConfig.supportsVision(modelPath: turnLoadedModelPath),
+                        isNemoChonk: turnModelConfig?.isNemoChonkModel == true
                     )
                     // The RGB buffers for the images a step's results carry, in
                     // transcript order. A ref that cannot be decoded is dropped,
@@ -12533,20 +12600,20 @@ struct ContentView: View {
                     ) throws -> (turn: String, separator: String) {
                         let decoded = decodedImages
                         let counts = decoded.map(\.count)
-                        if modelConfig?.isGemma4Model == true {
+                        if turnModelConfig?.isGemma4Model == true {
                             return (AgentHarness.shared.formatGemmaToolResponseTurn(
                                 responses: responses, thinkingEnabled: thinkingEnabled
                             ), "")
-                        } else if modelConfig?.isLingModel == true {
+                        } else if turnModelConfig?.isLingModel == true {
                             return (AgentHarness.shared.formatLingToolResponseTurn(
                                 responses: responses, thinkingEnabled: thinkingEnabled
                             ), "\n")
-                        } else if modelConfig?.isSparkModel == true {
+                        } else if turnModelConfig?.isSparkModel == true {
                             return (AgentHarness.shared.formatSparkToolResponseTurn(
                                 responses: responses, includeAssistantPrefix: true,
                                 thinkingEnabled: thinkingEnabled
                             ), "\n")
-                        } else if modelConfig?.isDeepSeekV41Model == true {
+                        } else if turnModelConfig?.isDeepSeekV41Model == true {
                             // The payload inside the checkpoint's own `tool▁output`
                             // pair. The model answered the same from every container
                             // measured in `#27`, so the family's own spelling is
@@ -12560,7 +12627,7 @@ struct ContentView: View {
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             ), "")
-                        } else if modelConfig?.isNemoChonkModel == true {
+                        } else if turnModelConfig?.isNemoChonkModel == true {
                             // The v15 template's own result block, with no role
                             // marker and no assistant prefix: a result follows
                             // the call turn's `</s>` directly and generation
@@ -12573,7 +12640,7 @@ struct ContentView: View {
                             return (AgentHarness.shared.formatNemoChonkToolResponseTurn(
                                 responses: responses, imageCounts: counts
                             ), "")
-                        } else if modelConfig?.isInkling2Model == true {
+                        } else if turnModelConfig?.isInkling2Model == true {
                             // The checkpoint's own tool message: the tool's name
                             // after the role marker, then the payload as a text
                             // block. No assistant prefix -- the template ends a
@@ -12641,7 +12708,7 @@ struct ContentView: View {
                             : LocalContinuationSuffix(text: relayOnlyTurn, kind: .toolResponse)
                         let allResponses = toolResponses + relayResponses
 
-                        let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
+                        let isGemma4Continuation = (turnModelConfig?.isGemma4Model == true)
                         // The relay responses are text-only, so the image list is
                         // padded to match: one entry per response, in the same
                         // order `framedToolResponses` walks them.
@@ -12678,7 +12745,7 @@ struct ContentView: View {
                         // engine expands the placeholders they left in the suffix
                         // and binds their rows there.
                         let nextTurnImages = images + allDecodedImages.flatMap { $0 }
-                        let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                        let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
                         // the response turn is appended with no separator. DeepSeek V4.1
@@ -12758,7 +12825,7 @@ struct ContentView: View {
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
-                            let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                            let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                             let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                             // The results are framed exactly as the continuation above
                             // frames them. Appending them bare put raw result text
@@ -12794,15 +12861,17 @@ struct ContentView: View {
                                     return
                                 }
                             }
-                            let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
-                                """
-                                IMPORTANT: All tool use is now DISABLED for this task. You consumed your search budget by repeatedly searching, or your recent tool calls carried empty arguments or failed outright (a bad path, a missing binary) and could not advance the task. The run was forcibly ended to protect the conversation from looping.
-                                Using ONLY the search results and tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
-                                Do not emit any tool calls. Do not search again. Just answer.
-                                """,
-                                modelConfig: modelConfig,
-                                in: .afterSealedTurn
-                            )
+                            let synthesisDirective = await MainActor.run {
+                                ChatPromptFormatter.harnessInstructionSuffix(
+                                    """
+                                    IMPORTANT: All tool use is now DISABLED for this task. You consumed your search budget by repeatedly searching, or your recent tool calls carried empty arguments or failed outright (a bad path, a missing binary) and could not advance the task. The run was forcibly ended to protect the conversation from looping.
+                                    Using ONLY the search results and tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
+                                    Do not emit any tool calls. Do not search again. Just answer.
+                                    """,
+                                    modelConfig: turnModelConfig,
+                                    in: .afterSealedTurn
+                                )
+                            }
                             let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisToolSuffix + synthesisDirective
                             let synthesisPrompt = self.refreshingLoadedToolsSection(
                                 inPrompt: staleSynthesisPrompt,
@@ -12854,7 +12923,7 @@ struct ContentView: View {
                                     // an assistant opener inside a directive.
                                     preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
                                         synthesisDirective,
-                                        modelConfig: modelConfig,
+                                        modelConfig: turnModelConfig,
                                         thinkingEnabled: thinkingEnabled,
                                         promptDialect: CompletionEngine.shared.promptDialect
                                     )
@@ -12887,19 +12956,21 @@ struct ContentView: View {
                                 contextWindow: localToolOutputContextWindow(for: turnSessionId)
                             )
                             if !pendingRelay.isEmpty {
-                                let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                                let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                                 let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                                 let relayContext = pendingRelay.joined(separator: "\n\n")
-                                let relayDirective = ChatPromptFormatter.harnessInstructionSuffix(
-                                    """
-                                    A delegated subagent has finished its work. Its final report is below. You are the coordinator: the user only talks to you, and you are responsible for presenting subagent results.
-                                    Using the report below, write your complete final answer to the user's original question NOW. Do not emit any tool calls.
+                                let relayDirective = await MainActor.run {
+                                    ChatPromptFormatter.harnessInstructionSuffix(
+                                        """
+                                        A delegated subagent has finished its work. Its final report is below. You are the coordinator: the user only talks to you, and you are responsible for presenting subagent results.
+                                        Using the report below, write your complete final answer to the user's original question NOW. Do not emit any tool calls.
 
-                                    \(relayContext)
-                                    """,
-                                    modelConfig: modelConfig,
-                                    in: .afterSealedTurn
-                                )
+                                        \(relayContext)
+                                        """,
+                                        modelConfig: turnModelConfig,
+                                        in: .afterSealedTurn
+                                    )
+                                }
                                 let relayPrompt = formattedPrompt + assistantTurnText + relayDirective
                                 let splicedTokens = self.buildSplicedContinuationTokens(
                                     basePromptTokens: promptTokenIds,
@@ -12940,7 +13011,7 @@ struct ContentView: View {
                                         relayedReports: pendingRelay,
                                         preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
                                             relayDirective,
-                                            modelConfig: modelConfig,
+                                            modelConfig: turnModelConfig,
                                             thinkingEnabled: thinkingEnabled,
                                             promptDialect: CompletionEngine.shared.promptDialect
                                         )
@@ -12991,7 +13062,7 @@ struct ContentView: View {
                     && gestureSplit.skipNotices.isEmpty
                     && AgentHarness.shared.hasToolCallMarkup(
                         in: finalDecoded,
-                        isNemoChonkModel: modelConfig?.isNemoChonkModel == true
+                        isNemoChonkModel: turnModelConfig?.isNemoChonkModel == true
                     ) {
                     // The model attempted a tool call that the parser could not turn into
                     // a usable call: a call abandoned mid-stream (opener without a closer),
@@ -13012,20 +13083,20 @@ struct ContentView: View {
                     }
 
                     let continuationTurn: String
-                    if modelConfig?.isLingModel == true {
+                    if turnModelConfig?.isLingModel == true {
                         // Ling keeps its own frame, so its separator stays here.
                         continuationTurn = "\n" + AgentHarness.shared.formatLingTruncatedToolCallTurn(
                             thinkingEnabled: thinkingEnabled
                         )
                     } else {
                         continuationTurn = ChatPromptFormatter.harnessInstructionSuffix(
-                            AgentHarness.truncatedToolCallInstruction(modelConfig: modelConfig),
-                            modelConfig: modelConfig,
+                            AgentHarness.truncatedToolCallInstruction(modelConfig: turnModelConfig),
+                            modelConfig: turnModelConfig,
                             in: .insideAssistantTurn,
                             thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     // The suffix carries its own separator: this family's template
                     // writes no whitespace between messages, ChatML wants one newline.
@@ -13066,7 +13137,7 @@ struct ContentView: View {
                             agentStep: agentStep + 1,
                             preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
                                 continuationTurn,
-                                modelConfig: modelConfig,
+                                modelConfig: turnModelConfig,
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             )
@@ -13086,20 +13157,20 @@ struct ContentView: View {
                     }
 
                     let continuationTurn: String
-                    if modelConfig?.isLingModel == true {
+                    if turnModelConfig?.isLingModel == true {
                         // Ling keeps its own frame, so its separator stays here.
                         continuationTurn = "\n" + AgentHarness.shared.formatLingActionContinuationTurn(
                             thinkingEnabled: thinkingEnabled
                         )
                     } else {
                         continuationTurn = ChatPromptFormatter.harnessInstructionSuffix(
-                            AgentHarness.actionContinuationInstruction(modelConfig: modelConfig),
-                            modelConfig: modelConfig,
+                            AgentHarness.actionContinuationInstruction(modelConfig: turnModelConfig),
+                            modelConfig: turnModelConfig,
                             in: .insideAssistantTurn,
                             thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     // The suffix carries its own separator: this family's template
                     // writes no whitespace between messages, ChatML wants one newline.
@@ -13139,7 +13210,7 @@ struct ContentView: View {
                             agentStep: agentStep + 1,
                             preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
                                 continuationTurn,
-                                modelConfig: modelConfig,
+                                modelConfig: turnModelConfig,
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             )

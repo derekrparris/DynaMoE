@@ -906,9 +906,10 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     ///
     /// The conversion is the app's 2.5 chars/token (`AgentHarness.charBudget`).
     /// Room for the reply (`reservedReplyTokens`, defaulting to 20% of the
-    /// window, clamped to `[512, window / 2]` tokens so an oversized subagent
-    /// `maxTokens` of 32,768 on a 32,768 window still leaves half the window
-    /// for prompt and half for reply) is subtracted from the window's
+    /// window, clamped to `[64, max(64, window / 2)]` tokens so an oversized
+    /// subagent `maxTokens` of 32,768 on a 32,768 window still leaves half the
+    /// window for prompt and half for reply, while a local run's 64-token
+    /// floor reserve is honored) is subtracted from the window's
     /// characters FIRST. What remains IS the budget `compactContextIfNeeded`
     /// compares `overheadCharacters + history` against, so a history inside
     /// this budget plus its reply reserve fits inside `window` at the app's
@@ -1177,29 +1178,55 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// Rebuilds `message` with its text/thinking/arguments/content bounded to
     /// `limit` characters (keeping call ids, tool names and error flags so the
     /// transcript structure stays valid).
+    ///
+    /// Tool calls are NEVER dropped from an assistant message: a following
+    /// `.toolResult(callId:)` must keep its matching `tool_calls` entry on the
+    /// wire (OpenAI-compatible providers reject an orphan `tool` message with
+    /// a hard 400, and local templates lose the call/result pairing). Instead
+    /// each call's arguments are folded down to `"{}"` when the budget is
+    /// tighter than `foldedJSON`'s floor.
     private static func message(_ message: AgentBackendMessage, limitedTo limit: Int) -> AgentBackendMessage {
+        let ceiling = max(0, limit)
         switch message {
         case .user(let text):
-            return .user(Self.folded(text, to: limit))
+            return .user(Self.folded(text, to: ceiling))
         case .assistant(let text, let thinking, let calls, _):
-            // Preserve call structure when the budget can hold it; when `limit`
-            // is smaller than the calls' irreducible floor (tool names + JSON
-            // syntax), drop the calls from this trimmed copy so the hard bound
-            // is never defeated by fixed argument overhead.
             let fixedNames = calls.reduce(0) { $0 + $1.name.count }
-            let minCallOverhead = calls.isEmpty ? 0 : (fixedNames + calls.count * 24)
-            if !calls.isEmpty, limit < minCallOverhead {
-                return .assistant(
-                    text: Self.folded(text, to: limit),
-                    thinking: "",
-                    calls: [],
-                    rawText: nil
+            // Each call's counted argument cost is at least 2 ("{}").
+            let minCallCost = calls.isEmpty ? 0 : (fixedNames + calls.count * 2)
+            let flexible = max(0, ceiling - minCallCost)
+            let callBudget = calls.isEmpty ? 0 : flexible / 2
+            let perCallLimit = calls.isEmpty ? 0 : max(2, callBudget / calls.count)
+            let shortCalls: [AgentToolCall] = calls.map { call in
+                let raw: String = call.rawArguments.isEmpty
+                    ? ((try? JSONSerialization.data(withJSONObject: call.arguments))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
+                    : call.rawArguments
+                // `foldedJSON` falls back to `{"_compacted":true}` (20 chars)
+                // for non-string values or many keys; below 24 chars use `"{}"`
+                // so the per-call ceiling is never exceeded by the fallback.
+                let foldedCandidate = perCallLimit < 24
+                    ? "{}"
+                    : Self.foldedJSON(raw, to: perCallLimit)
+                let foldedRaw = foldedCandidate.count <= perCallLimit ? foldedCandidate : "{}"
+                let foldedArgs = (foldedRaw.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+                return AgentToolCall(
+                    id: call.id,
+                    name: call.name,
+                    arguments: foldedArgs,
+                    rawArguments: foldedRaw,
+                    rawText: "",
+                    argumentsMalformed: false
                 )
             }
-            let flexible = max(0, limit - fixedNames)
-            let callBudget = flexible / 2
-            let shortCalls = Self.folded(calls, to: callBudget)
-            let remaining = max(0, flexible - callBudget)
+            // Measure the folded calls' ACTUAL counted cost and give only
+            // what is left of `ceiling` to text and thinking — never assume
+            // `callBudget` was fully used (when `perCallLimit` fell below 24
+            // each call folded to `"{}"`, using less than `callBudget`, or
+            // when `2 * count` exceeded `flexible / 2`).
+            let callsCost = shortCalls.reduce(0) { $0 + $1.name.count + $1.rawArguments.count }
+            let remaining = max(0, ceiling - callsCost)
             let textBudget = remaining / 2
             let thinkBudget = remaining - textBudget
             return .assistant(
@@ -1211,7 +1238,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         case .toolResult(let callId, let name, let content, let isError):
             return .toolResult(
                 callId: callId, name: name,
-                content: Self.folded(content, to: limit), isError: isError
+                content: Self.folded(content, to: ceiling), isError: isError
             )
         }
     }

@@ -1178,6 +1178,10 @@ final class ServerController: ObservableObject {
     /// budget bound is STILL advertised when `provisionedContextLength` is
     /// known (the engine still refuses above it); it is nil only when neither
     /// a server cap nor a budget bound exists.
+    ///
+    /// `promptCap` is a SERVER cap (`buildTurnPlan` refuses `promptTokenCount
+    /// > promptTokenCap`), so `promptCap` itself is accepted and is never
+    /// reduced by the engine's slack — only the engine bounds subtract slack.
     nonisolated static func advertisedMaxPromptTokens(
         promptCap: Int,
         contextLength: Int?,
@@ -1199,25 +1203,30 @@ final class ServerController: ObservableObject {
     }
 
     /// Minimum positions a prompt must leave in the provisioned cache on the
-    /// loaded family: 64 on generic (`KVCacheProvisioning.minimumPromptSlack`),
-    /// 1 on NemoChonk / Inkling 2 / DeepSeek V4.1 (which refuse `prompt >= limit`).
+    /// loaded family to be accepted without a prompt-length refusal:
+    ///   * 64 on generic (`KVCacheProvisioning.minimumPromptSlack` — `turnFit`
+    ///     refuses `headroom < 64`);
+    ///   * 1 on NemoChonk / Inkling 2 (`NemoChonkPreflight` / `Inkling2Preflight`
+    ///     refuse `prompt >= contextLength`, and return `contextLength - prompt`
+    ///     as the reply budget — so `prompt = limit - 1` yields a 1-token reply);
+    ///   * 1 on DeepSeek V4.1 as well (its runner accepts `prompt <= limit` and
+    ///     caps generation at `limit - prompt - 1`, so `limit - 1` is accepted
+    ///     without refusal; `reservesLastCachePosition` handles its reply cap).
     nonisolated static func minimumPromptSlack(config: ModelConfig?) -> Int {
         guard let config else { return 1 }
-        let isNemo = ModelConfig.isNemoChonkIdentity(
-            modelType: config.modelType, architectures: config.architectures
-        )
-        let isInkling = ModelConfig.isInkling2Identity(
-            modelType: config.modelType, textModelType: config.textConfig?.modelType,
-            architectures: config.architectures
-        )
-        let raw = (config.modelType ?? "").lowercased()
-        let text = (config.textConfig?.modelType ?? "").lowercased()
-        let archs = (config.architectures ?? []).map { $0.lowercased() }
-        let isDeepSeek = raw.contains("deepseek_v41") || raw.contains("deepseek_v4.1")
-            || text.contains("deepseek_v41")
-            || archs.contains(where: { $0.contains("deepseekv41") })
-        if isNemo || isInkling || isDeepSeek { return 1 }
+        if config.isNemoChonkModel || config.isInkling2Model || config.isDeepSeekV41Model {
+            return 1
+        }
         return KVCacheProvisioning.minimumPromptSlack
+    }
+
+    /// Whether the loaded family's runner subtracts one more position from
+    /// `limit - prompt` when capping `max_tokens` (DeepSeek V4.1's
+    /// `limit - prompt - 1`). NemoChonk and Inkling 2's preflights already
+    /// return `limit - prompt` as the reply budget, and generic `turnFit`
+    /// uses its own `headroom - turnHeadroomRows` formula.
+    nonisolated static func reservesLastCachePosition(config: ModelConfig?) -> Bool {
+        config?.isDeepSeekV41Model == true
     }
 
     @MainActor
@@ -1383,8 +1392,9 @@ final class ServerController: ObservableObject {
             // cap" sentinel) is reported as nil so neither is mistaken for the
             // other after a client's JSON float conversion.
             let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = CompletionEngine.shared.promptModelConfig?
-                .effectiveMaxPositionEmbeddings
+            let contextLength = await MainActor.run {
+                CompletionEngine.shared.promptModelConfig?.effectiveMaxPositionEmbeddings
+            }
             let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
             switch wire {
             case .openai:
@@ -1444,8 +1454,9 @@ final class ServerController: ObservableObject {
                 throw ServerAPIError.modelNotFound(requested ?? "")
             }
             let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = CompletionEngine.shared.promptModelConfig?
-                .effectiveMaxPositionEmbeddings
+            let contextLength = await MainActor.run {
+                CompletionEngine.shared.promptModelConfig?.effectiveMaxPositionEmbeddings
+            }
             let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
             let now = Date()
             switch wire {
