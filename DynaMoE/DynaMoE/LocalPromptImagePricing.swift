@@ -91,7 +91,7 @@ nonisolated enum LocalPromptImagePricing {
             }
             return promptTokenIds.count
         }
-        guard let visionSpec = nemoConfig?.vision, let markerID = resolvedMarker else {
+        guard let visionSpec = nemoConfig?.vision else {
             throw CompletionLaunchError.invalidRequest(
                 "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
                     + "attached image cannot be seen."
@@ -116,33 +116,50 @@ nonisolated enum LocalPromptImagePricing {
                 imageTokenID: visionSpec.imageTokenID
             )
         case .carriedOnly:
-            // Validate the carried spans' grids the way `launchTurn` does.
-            for span in carriedImageSpans {
-                _ = try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+            // Validate the carried spans the way `launchTurn`'s `place` does:
+            // grid, range bounds/order, the span's exact marker tokens, and
+            // that no image marker sits outside a span. Placeholder rows keep
+            // this cheap; no tower runs.
+            let carriedGrids = try carriedImageSpans.map {
+                try NemoChonkVisionPixels.grid(width: $0.width, height: $0.height)
             }
-            return promptTokenIds.count
+            let placeholderRows = carriedGrids.map { grid in
+                [[Float]](repeating: [0], count: grid.imageTokens)
+            }
+            let bound = try NemoChonkVisionBinder.place(
+                promptTokenIds: promptTokenIds,
+                ranges: carriedImageSpans.map(\.range),
+                grids: carriedGrids,
+                rows: placeholderRows,
+                imageTokenID: visionSpec.imageTokenID,
+                breakTokenID: visionSpec.imageBreakTokenID,
+                endTokenID: visionSpec.imageEndTokenID
+            )
+            return bound.promptTokenIds.count
         case .mixed:
-            let newCount = images.count - carriedImageSpans.count
+            let carriedGrids = try carriedImageSpans.map {
+                try NemoChonkVisionPixels.grid(width: $0.width, height: $0.height)
+            }
             let newGrids = try NemoChonkVisionBinder.grids(
                 for: Array(images.dropFirst(carriedImageSpans.count))
             )
-            let lastCarriedEnd = carriedImageSpans.map(\.range.upperBound).max() ?? 0
-            guard lastCarriedEnd <= promptTokenIds.count else {
-                throw CompletionLaunchError.invalidRequest(
-                    "⚠️ Mistral 5 Nano's recorded image spans run past its prompt."
-                )
+            let allGrids = carriedGrids + newGrids
+            let placeholderRows = allGrids.map { grid in
+                [[Float]](repeating: [0], count: grid.imageTokens)
             }
-            let marker = UInt32(clamping: markerID)
-            let tail = promptTokenIds[lastCarriedEnd...]
-            let placeholders = tail.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
-            guard placeholders == newCount else {
-                throw CompletionLaunchError.invalidRequest(
-                    "⚠️ Mistral 5 Nano's prompt has \(placeholders) new image placeholder(s) "
-                        + "after its carried spans but \(newCount) new image(s) were attached."
-                )
-            }
-            let expandedTail = newGrids.reduce(0) { $0 + $1.promptTokens }
-            return lastCarriedEnd + tail.count - newCount + expandedTail
+            // `placeMixed` applies `launchTurn`'s own validation to the carried
+            // spans (exact marker tokens, no stray markers) and expands the new
+            // placeholders after them, so the priced length is the bound length.
+            let bound = try NemoChonkVisionBinder.placeMixed(
+                promptTokenIds: promptTokenIds,
+                ranges: carriedImageSpans.map(\.range),
+                grids: allGrids,
+                rows: placeholderRows,
+                imageTokenID: visionSpec.imageTokenID,
+                breakTokenID: visionSpec.imageBreakTokenID,
+                endTokenID: visionSpec.imageEndTokenID
+            )
+            return bound.promptTokenIds.count
         }
     }
 

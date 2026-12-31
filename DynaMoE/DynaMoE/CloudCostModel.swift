@@ -403,9 +403,9 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
 ///   * NemoChonk (`NemoChonkPreflight.check`) and Inkling 2
 ///     (`Inkling2Preflight.check`) refuse iff `prompt >= contextLength` and
 ///     return `min(requestedReply, contextLength - prompt)` otherwise;
-///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) accepts `prompt <= limit` and
-///     caps generation at `limit - prompt - 1`, so a prompt of `limit - 1`
-///     yields ZERO generated tokens: its minimum reply slack is 2;
+///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) refuses a prompt above
+///     `limit - 2`: it reserves one position past the prompt and generates at
+///     most `limit - prompt - 1` tokens, so its minimum reply slack is 2;
 ///   * the generic path (`KVCacheProvisioning.turnFit`) refuses iff
 ///     `provisioned - prompt < 64` (`minimumPromptSlack`) and returns
 ///     `.maxTokensReduced` otherwise.
@@ -461,8 +461,8 @@ public nonisolated enum LocalContextPolicy {
     /// (`KVCacheProvisioning.minimumPromptSlack` — `turnFit` refuses
     /// `headroom < 64`), 1 on NemoChonk / Inkling 2 (which refuse
     /// `prompt >= provisioned`, i.e. `headroom < 1`), and 2 on DeepSeek V4.1
-    /// (accepted up to `limit` but generation is capped at `limit - prompt - 1`,
-    /// so `limit - 1` yields zero tokens).
+    /// (its runner refuses a prompt above `limit - 2` because generation is
+    /// capped at `limit - prompt - 1`).
     ///
     /// `reservedTokens` is deliberately NOT part of the condition: a local
     /// engine clamps an oversized reply budget rather than refusing the prompt
@@ -480,6 +480,29 @@ public nonisolated enum LocalContextPolicy {
         let slack = max(1, minimumPromptSlack)
         // Overflow-safe form of `prompt + slack > window`.
         return prompt > window - slack
+    }
+
+    /// The reply reserve a LOCAL subagent run's history budget subtracts.
+    ///
+    /// The old 64-token reserve left the prompt within 64 tokens of the
+    /// window, so hard trim converged on a prompt the engine then ran with a
+    /// 64-token reply (a tool call or reasoned answer cut mid-stream). Reserve
+    /// a usable share instead: at least `minimumSubagentReplyReserve` (512) and
+    /// at most an eighth of the window, capped by what the run asked for when
+    /// that ask is above the floor. `contextCharacterBudget` still clamps the
+    /// result to half the window on tiny windows.
+    public static let minimumSubagentReplyReserve = 512
+
+    public static func subagentReplyReserve(
+        requestedReplyTokens: Int,
+        window: Int?
+    ) -> Int {
+        let requested = max(1, requestedReplyTokens)
+        guard let window, window > 0 else {
+            return max(requested, minimumSubagentReplyReserve)
+        }
+        let share = max(minimumSubagentReplyReserve, window / 8)
+        return min(max(requested, minimumSubagentReplyReserve), share)
     }
 
     /// The reply budget a local turn should actually request given its prompt

@@ -497,9 +497,10 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
 final class NemoChonkCachedGraphReuseTests: XCTestCase {
 
     /// The exact scenario from the review: cached 160,000-row graph, budget
-    /// drops `affordable` to 60,000. `provisionedRows` returns 60,000, and the
-    /// reuse predicate MUST refuse the 160,000-row graph (both device and host)
-    /// so `launchTurn` drops and rebuilds at `contextLength` before running.
+    /// drops `affordable` to 60,000. `provisionedRows` rebuilds at `required`
+    /// (the 32,768 floor for this small prompt), and the reuse predicate MUST
+    /// refuse the 160,000-row graph (both device and host) so `launchTurn`
+    /// drops and rebuilds at `contextLength` before running.
     func testOversizedCachedGraphIsNotReusedWhenBudgetDrops() {
         let cached = 160_000
         let affordable = 60_000
@@ -507,7 +508,7 @@ final class NemoChonkCachedGraphReuseTests: XCTestCase {
             promptTokens: 10_000, requestedReplyTokens: 1_024,
             affordable: affordable, cached: cached
         )
-        XCTAssertEqual(contextLength, 60_000)
+        XCTAssertEqual(contextLength, 32_768)
         // Device reuse check (with affordable bound) refuses the 160k graph:
         XCTAssertFalse(CompletionEngine.cachedNemoChonkDeviceIsUsable(
             deviceDisabled: false, cachedPath: "/snap", cachedContextLength: cached,
@@ -680,9 +681,11 @@ final class PreflightLifecycleRound2Tests: XCTestCase {
 final class HeadlessLoopBudgetRound2Tests: XCTestCase {
 
     /// Cloud subagents reserve ~20% of window (not 50% from the raw 32,768
-    /// default), so on a 32,768 window history gets ~65,538 chars (~80%), not
-    /// 40,960 (~50%). Local subagents pass `minimumReplyFloor` (64 tokens) and
-    /// can use ~99% of the window.
+    /// default), so on a 32,768 window history gets ~65,538 chars (~80%).
+    /// Local subagents reserve a usable share via
+    /// `LocalContextPolicy.subagentReplyReserve` (at least 512 tokens, at most
+    /// window/8) so history can still use ~87.5% of the window without leaving
+    /// only a 64-token reply.
     func testEffectiveReplyReserveLeavesExpectedHistoryBudget() {
         // Cloud 20% reserve on 32,768: 6,554 tokens -> 16,385 chars reserve.
         let cloudReserve = CloudContextPolicy.replyBudgetResolution(
@@ -695,17 +698,23 @@ final class HeadlessLoopBudgetRound2Tests: XCTestCase {
         XCTAssertEqual(cloudBudget, 65_535)
         XCTAssertGreaterThan(cloudBudget, 60_000, "cloud history must not be squeezed to 50% of window")
 
-        // Local floor reserve (64 tokens = 160 chars): 81,920 - 160 = 81,760 chars.
-        let localBudget = HeadlessAgentLoop.contextCharacterBudget(
-            forContextWindow: 32_768, reservedReplyTokens: LocalContextPolicy.minimumReplyFloor
+        // Local reserve: 4,096 tokens (window/8) -> 10,240 chars, leaving
+        // 81,920 - 10,240 = 71,680 chars (~87.5% of the window).
+        let localReserve = LocalContextPolicy.subagentReplyReserve(
+            requestedReplyTokens: AgentSampling.defaultMaxTokens, window: 32_768
         )
-        XCTAssertEqual(localBudget, 81_760)
-        XCTAssertGreaterThan(localBudget, 80_000, "local history can use >90% of window")
+        XCTAssertEqual(localReserve, 4_096)
+        let localBudget = HeadlessAgentLoop.contextCharacterBudget(
+            forContextWindow: 32_768, reservedReplyTokens: localReserve
+        )
+        XCTAssertEqual(localBudget, 71_680)
+        XCTAssertGreaterThan(localBudget, 70_000, "local history can still use most of the window")
     }
 
     /// `hardTrimIfNeeded` is a REAL hard bound on small windows even when
     /// `budget < 400 * messageCount` or `overheadCharacters` is large: the
-    /// returned history's counted characters never exceed `max(0, budget - overhead)`.
+    /// returned history's counted characters never exceed `max(0, budget - overhead)`
+    /// (and the template framing allowance is counted in that overhead).
     func testHardTrimBoundsHistoryOnTinyWindowsAndLargeOverhead() {
         let bigText = String(repeating: "x", count: 20_000)
         var messages: [AgentBackendMessage] = [.user("Task: " + bigText)]

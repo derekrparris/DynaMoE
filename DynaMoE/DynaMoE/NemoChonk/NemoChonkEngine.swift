@@ -90,8 +90,10 @@ nonisolated public enum NemoChonkContextBudget {
     ///     rather than one per step — the same rule DeepSeek V4.1's
     ///     `DeepSeekV41ContextProvisioning.contextLength` uses. A cached graph
     ///     larger than the need is kept as-is ONLY while it still fits inside
-    ///     `affordable`; a budget drop (or a new vision charge) caps it at
-    ///     `affordable` so the turn never allocates past its memory budget.
+    ///     `affordable`; a budget drop (or a new vision charge) rebuilds at
+    ///     `required` (never at `affordable` or the old cached length) so the
+    ///     turn never allocates past its memory budget and does not eagerly size
+    ///     a tiny prompt to the whole budget.
     ///
     /// Never above `max(1, affordable)` (a non-positive `affordable` is treated
     /// as 1, matching the memory plans, which always return at least 1), and
@@ -111,14 +113,17 @@ nonisolated public enum NemoChonkContextBudget {
         let need = (overflow1 || overflow2) ? Int.max : needed
         let required = min(ceiling, max(floor, need))
         guard let cached, cached > 0 else { return required }
-        // A cached graph's length is only kept up to what THIS turn's budget
-        // affords: `affordable` moves at runtime (an image turn charges the
-        // decoded tower, or the operator lowers the budget mode), and keeping
-        // a 160,000-row cache when the budget now affords 60,000 would allocate
-        // past the plan's own budget. Reusing a smaller graph is still fine --
-        // `cachedNemoChonkDeviceIsUsable` checks `>= contextLength` and a graph
-        // below `required` is grown below.
-        guard cached < required else { return min(ceiling, cached) }
+        // A cached graph's length is only kept while it still fits THIS
+        // turn's budget: `affordable` moves at runtime (an image turn charges
+        // the decoded tower, or the operator lowers the budget mode), and
+        // keeping a 160,000-row cache when the budget now affords 60,000 would
+        // allocate past the plan's own budget. When it no longer fits, rebuild
+        // at `required` (the floor or the prompt-plus-reply need), never at
+        // `affordable`: a 10-token prompt must not pay for a 60,000-row cache
+        // just because the old one was oversized.
+        guard cached < required else {
+            return cached <= ceiling ? cached : required
+        }
         let doubled = cached > Int.max / 2 ? Int.max : cached * 2
         return min(ceiling, max(required, doubled))
     }

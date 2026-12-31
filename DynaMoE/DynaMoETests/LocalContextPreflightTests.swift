@@ -150,9 +150,26 @@ final class ToolOutputCapTests: XCTestCase {
             AgentHarness.effectiveToolOutputTokenBudget(configured: 16_000, contextWindow: nil),
             16_000
         )
+        // A small window clamps the share to 10% instead of a 600-token floor
+        // that used to override it (1,024 tokens -> 102, not 600; 4,096 -> 409).
         XCTAssertEqual(
             AgentHarness.effectiveToolOutputTokenBudget(configured: 4_000, contextWindow: 1_024),
-            600
+            102
+        )
+        XCTAssertEqual(
+            AgentHarness.effectiveToolOutputTokenBudget(configured: 4_000, contextWindow: 4_096),
+            409
+        )
+        // A configured setting below the share is not raised by a floor.
+        XCTAssertEqual(
+            AgentHarness.effectiveToolOutputTokenBudget(configured: 200, contextWindow: 32_768),
+            200
+        )
+        // The floor is 64 tokens: a configured value below it (or a window so
+        // small that 10% is below it) still keeps a usable 64-token result.
+        XCTAssertEqual(
+            AgentHarness.effectiveToolOutputTokenBudget(configured: 1, contextWindow: 1_024),
+            64
         )
         XCTAssertEqual(
             AgentHarness.charBudget(forTokenBudget: AgentHarness.effectiveToolOutputTokenBudget(

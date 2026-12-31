@@ -46,10 +46,11 @@ nonisolated struct AgentLoopInput: Sendable {
     var contextWindow: Int? = nil
     /// The effective reply budget this run's backend will actually ask for on
     /// each turn (cloud: `CloudContextPolicy.replyBudgetResolution(...).effective`,
-    /// local: a modest floor since local engines clamp `max_tokens` to prompt
-    /// headroom). Used by `contextCharacterBudget` so a raw 32,768-token sampling
-    /// default does not reserve half a 32k window for the reply. Nil derives the
-    /// reserve from `contextWindow` (`defaultReplyReserveShare`).
+    /// local: `LocalContextPolicy.subagentReplyReserve(...)`). Used by
+    /// `contextCharacterBudget` so a raw 32,768-token sampling default does not
+    /// reserve half a 32k window while still leaving a usable reply on a local
+    /// run. Nil derives the reserve from `contextWindow`
+    /// (`defaultReplyReserveShare`).
     var replyReserveTokens: Int? = nil
     /// Steering queued for a run while it works (coordinator directives,
     /// operator notes from the inspector). Drained before each step so a
@@ -901,15 +902,13 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     ///
     /// The conversion is the app's 2.5 chars/token (`AgentHarness.charBudget`).
     /// Room for the reply (`reservedReplyTokens`, defaulting to 20% of the
-    /// window, clamped to `[64, max(64, window / 2)]` tokens so an oversized
-    /// subagent `maxTokens` of 32,768 on a 32,768 window still leaves half the
-    /// window for prompt and half for reply, while a local run's 64-token
-    /// floor reserve is honored) is subtracted from the window's
-    /// characters FIRST. What remains IS the budget `compactContextIfNeeded`
-    /// compares `overheadCharacters + history` against, so a history inside
-    /// this budget plus its reply reserve fits inside `window` at the app's
-    /// own conversion — before the engine's refusal gate, which
-    /// `HeadlessAgentLoop` has no retry for.
+    /// window, clamped to `[64, max(64, window / 2)]` tokens) is subtracted
+    /// from the window's characters FIRST. What remains IS the budget
+    /// `compactContextIfNeeded` compares `overheadCharacters + template
+    /// framing + history` against, so a history inside this budget plus its
+    /// reply reserve fits inside `window` at the app's own conversion —
+    /// before the engine's refusal gate, which `HeadlessAgentLoop` has no
+    /// retry for.
     ///
     /// Capped at the historical 160,000 characters (so large-window models
     /// keep the budget every existing measurement used) and never exceeding
@@ -939,6 +938,21 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         let reserveChars = Int(Double(reserveTokens) * charactersPerToken)
         let promptBudget = max(0, windowChars - reserveChars)
         return min(contextCharacterBudget, promptBudget)
+    }
+
+    /// Characters reserved per message for the chat template's own framing
+    /// (role markers, separators, tool-call wrappers). The content count
+    /// bills message text only, so a prompt that was just under budget could
+    /// still render past the window once the template wrapped it: local
+    /// families have no retry for `promptTooLong`.
+    static let perMessageFramingCharacters = 96
+
+    /// The conservative framing allowance for `messages`.
+    static func framingAllowance(for messages: [AgentBackendMessage]) -> Int {
+        let (total, overflow) = messages.count.multipliedReportingOverflow(
+            by: perMessageFramingCharacters
+        )
+        return overflow ? Int.max : total
     }
 
     private static let agedAssistantTextLimit = 2_000
@@ -975,7 +989,11 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             forContextWindow: contextWindow,
             reservedReplyTokens: reservedReplyTokens
         )
-        let rawTotal = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        let framing = Self.framingAllowance(for: messages)
+        let (summedOverhead, overheadOverflow) = overheadCharacters
+            .addingReportingOverflow(framing)
+        let overheadWithFraming = overheadOverflow ? Int.max : summedOverhead
+        let rawTotal = overheadWithFraming + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         guard rawTotal > budget else { return messages }
 
         let blockStarts = messages.indices.filter {
@@ -1032,7 +1050,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             }
         }
 
-        var total = overheadCharacters + folded.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        var total = overheadWithFraming + folded.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         guard total > budget else { return folded }
 
         // Folding alone did not fit (many steps, or very large recent turns).
@@ -1095,8 +1113,15 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         overheadCharacters: Int,
         budget: Int = contextCharacterBudget
     ) -> [AgentBackendMessage] {
-        let targetHistory = max(0, budget - max(0, overheadCharacters))
-        var total = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        // The messages that actually reach the final prompt carry the template's
+        // framing; count it against the budget after folding/dropping reduced
+        // the message count, so a dropped block also drops its framing share.
+        let framing = Self.framingAllowance(for: messages)
+        let (summedOverhead, overheadOverflow) = max(0, overheadCharacters)
+            .addingReportingOverflow(framing)
+        let effectiveOverhead = overheadOverflow ? Int.max : summedOverhead
+        let effectiveTargetHistory = max(0, budget - effectiveOverhead)
+        var total = effectiveOverhead + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         guard total > budget else { return messages }
         var trimmed: [AgentBackendMessage] = []
         trimmed.reserveCapacity(messages.count)
@@ -1112,11 +1137,14 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 - Self.contextCharacterCount(of: replacement)
             trimmed.append(replacement)
         }
-        // Pass 2: fold the task (and newest turn) down toward the remaining
-        // budget, still preferring `hardTrimTextLimit` when it fits.
+        // Pass 2: fold the task down by exactly the remaining excess. It must
+        // NOT be capped at `hardTrimTextLimit`: that turned a large task that
+        // was a few characters over budget into a 400-character stub, and pass
+        // 3 only shrinks so the lost text never came back. `hardTrimTextLimit`
+        // is pass 1's per-message ceiling, not the task's target.
         if total > budget, let first = trimmed.first, case .user(let taskText) = first {
             let excess = total - budget
-            let targetLimit = max(0, min(hardTrimTextLimit, taskText.count - excess))
+            let targetLimit = max(0, taskText.count - excess)
             let shortTask = Self.folded(taskText, to: targetLimit)
             total -= taskText.count - shortTask.count
             trimmed[0] = .user(shortTask)
@@ -1131,11 +1159,11 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         // orphaning its tool results) fits `targetHistory`. Message count and
         // roles/call ids are preserved; only text and argument payloads shrink.
         var historyTotal = trimmed.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard historyTotal > targetHistory, !trimmed.isEmpty else { return trimmed }
+        guard historyTotal > effectiveTargetHistory, !trimmed.isEmpty else { return trimmed }
         // Recompute `share` from the CURRENT `historyTotal` (not `targetHistory`
         // alone): messages Pass 1 already folded below `share` must not cause
         // the remaining messages to keep more than `targetHistory` in total.
-        var remainingBudget = targetHistory
+        var remainingBudget = effectiveTargetHistory
         var remainingCount = trimmed.count
         for index in trimmed.indices {
             let current = Self.contextCharacterCount(of: trimmed[index])
@@ -1152,7 +1180,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         }
         historyTotal = trimmed.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         var blocked = Set<Int>()
-        while historyTotal > targetHistory {
+        while historyTotal > effectiveTargetHistory {
             guard let widestIdx = trimmed.indices
                 .filter({ !blocked.contains($0) })
                 .max(by: {
@@ -1160,7 +1188,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 })
             else { break }
             let current = Self.contextCharacterCount(of: trimmed[widestIdx])
-            let excess = historyTotal - targetHistory
+            let excess = historyTotal - effectiveTargetHistory
             let target = max(0, current - max(excess, current / 2))
             let replacement = Self.message(trimmed[widestIdx], limitedTo: target)
             let newCount = Self.contextCharacterCount(of: replacement)

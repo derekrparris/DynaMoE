@@ -785,14 +785,19 @@ final class NemoChonkEngineTests: XCTestCase {
     /// an image (charging ~6.2 GiB of decoded vision weights) or lowering the
     /// memory budget mode drops `affordable`, and reusing a 160,000-row graph
     /// when the budget now affords 60,000 would allocate past the KV budget.
+    /// The rebuild target is `required` (the floor or the prompt-plus-reply
+    /// need), never `affordable` itself: a tiny prompt must not eagerly size
+    /// its cache to the whole budget just because an oversized graph was
+    /// dropped.
     func testProvisionedRowsNeverReturnsCachedAboveAffordable() {
         // cached (160,000) > required (32,768) and > affordable (60,000).
+        // Rebuild at the required floor, not at affordable.
         XCTAssertEqual(
             NemoChonkContextBudget.provisionedRows(
                 promptTokens: 1_000, requestedReplyTokens: 1_024,
                 affordable: 60_000, cached: 160_000
             ),
-            60_000
+            32_768
         )
         // cached above affordable even when the prompt itself is tiny and
         // affordable is below the 32,768 floor.
@@ -803,13 +808,23 @@ final class NemoChonkEngineTests: XCTestCase {
             ),
             8_000
         )
-        // cached > affordable, and the prompt ALSO exceeds affordable.
+        // cached > affordable, and the prompt ALSO exceeds affordable. The
+        // prompt's own need is capped by affordable.
         XCTAssertEqual(
             NemoChonkContextBudget.provisionedRows(
                 promptTokens: 90_000, requestedReplyTokens: 4_096,
                 affordable: 60_000, cached: 160_000
             ),
             60_000
+        )
+        // A prompt whose own need is between the floor and affordable rebuilds
+        // at that need, not at affordable and not at the old cached length.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 40_000, requestedReplyTokens: 1_000,
+                affordable: 60_000, cached: 160_000
+            ),
+            41_001
         )
         // Control: cached <= affordable is still kept when it covers the need.
         XCTAssertEqual(

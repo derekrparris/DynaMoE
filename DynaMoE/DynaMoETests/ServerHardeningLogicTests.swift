@@ -88,7 +88,15 @@ final class ServerHardeningLogicTests: XCTestCase {
         )
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 0),
-            262_144
+            0
+        )
+        // A zero budget bound is a real bound too (nothing fits), not unknown.
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(
+                promptCap: 262_144, contextLength: 262_144,
+                provisionedContextLength: 0
+            ),
+            0
         )
         // A disabled server cap still advertises the checkpoint/budget bound
         // (the engine still refuses above it), and nil only when nothing bounds it.

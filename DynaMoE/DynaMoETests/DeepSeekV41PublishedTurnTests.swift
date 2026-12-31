@@ -4496,17 +4496,27 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
                 ModelConfig.supportsThinkingLevels(modelPath: snapshot.path),
                 "the advertised levels flag must be the planner's own gate"
             )
-            // The ceiling is the CHECKPOINT's, not this machine's KV budget.
+            // The ceiling is the CHECKPOINT's, from the same decoder `launchTurn`
+            // and the advertised window use (not this machine's KV budget and
+            // not ModelConfig's fallback when `context_length` is the spelling).
+            let dsConfig = try DeepSeekV41Config.decode(
+                contentsOf: snapshot.appendingPathComponent("config.json")
+            )
             XCTAssertEqual(
                 model["context_length"] as? Int,
-                modelConfig.effectiveMaxPositionEmbeddings
+                dsConfig.maxPositionEmbeddings
             )
             let cap = ServerController.resolvedMaxPromptTokens
-            let (provisioned, slack, ceiling) = await MainActor.run {
+            let (provisioned, visionProvisioned, slack, ceiling) = await MainActor.run {
                 (
-                    CompletionEngine.shared.provisionedContextLength,
+                    CompletionEngine.shared.provisionedContextLength(
+                        includesVision: false, useCache: false
+                    ),
+                    CompletionEngine.shared.provisionedContextLength(
+                        includesVision: true, useCache: false
+                    ),
                     ServerController.minimumPromptSlack(config: modelConfig),
-                    modelConfig.effectiveMaxPositionEmbeddings
+                    dsConfig.maxPositionEmbeddings
                 )
             }
             let expectedMaxPrompt = ServerController.advertisedMaxPromptTokens(
@@ -4518,7 +4528,18 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             XCTAssertEqual(
                 model["max_prompt_tokens"] as? Int,
                 expectedMaxPrompt,
-                "max_prompt_tokens is the budget-aware bound this server accepts right now"
+                "max_prompt_tokens is the text-only, budget-aware bound this server accepts right now"
+            )
+            let expectedVisionMaxPrompt = ServerController.advertisedMaxPromptTokens(
+                promptCap: cap,
+                contextLength: ceiling,
+                provisionedContextLength: visionProvisioned,
+                minimumPromptSlack: slack
+            )
+            XCTAssertEqual(
+                capabilities["vision_max_prompt_tokens"] as? Int,
+                expectedVisionMaxPrompt,
+                "the image-bearing bound is published separately so it does not shrink the text bound"
             )
             if let advertised = model["max_prompt_tokens"] as? Int, cap != Int.max {
                 XCTAssertLessThanOrEqual(advertised, cap)

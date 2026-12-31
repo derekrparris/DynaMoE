@@ -1071,8 +1071,8 @@ nonisolated enum KVCacheProvisioning {
             ? " In the DynaMoE app, /compact folds older history into a summary."
             : " In the DynaMoE app, /compact needs Apple Intelligence, which is unavailable on this Mac."
         let remedy = isAgentSession
-            ? " Shorten the prompt or attachments, lower max_tokens, lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, or run a smaller model.\(compactAdvice)."
-            : " Shorten the prompt or attachments, lower max_tokens, or run a smaller model.\(compactAdvice)."
+            ? " Shorten the prompt or attachments, lower max_tokens, lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, or run a smaller model.\(compactAdvice)"
+            : " Shorten the prompt or attachments, lower max_tokens, or run a smaller model.\(compactAdvice)"
         let budget = String(format: "%.2f", budgetGB)
         let physical = String(format: "%.0f", physicalGB)
         let footprint = String(format: "%.1f", modelFootprintGB)

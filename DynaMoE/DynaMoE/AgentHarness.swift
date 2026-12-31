@@ -9121,14 +9121,17 @@ public final class AgentHarness {
     public static let maximumToolOutputShareOfContext = 0.10
 
     /// The token budget one tool result actually gets: the operator's setting,
-    /// clamped to `maximumToolOutputShareOfContext` of the loaded model's
-    /// context window.
+    /// clamped to `maximumToolOutputShareOfContext` of the model serving the
+    /// turn/run's context window.
     ///
     /// `contextWindow` is the context the turn will be provisioned for
-    /// (`CompletionEngine.provisionedContextLength`); nil (nothing loaded, a
-    /// model whose window is unknown) leaves the setting untouched. A floor of
-    /// 600 tokens keeps a tiny window from reducing a tool result to nothing —
-    /// `charBudget` already floors its own answer at 600 characters.
+    /// (the cloud provider's window for a cloud turn, or
+    /// `CompletionEngine.provisionedContextLength` for local weights); nil
+    /// (nothing loaded, a model whose window is unknown) leaves the setting
+    /// untouched. The floor is 64 tokens rather than 600: `charBudget` already
+    /// floors its own answer at 600 characters, while a 600-token floor on a
+    /// small window overrode the 10% share (a 1,024-token window got 59% of
+    /// itself) and raised a configured setting below it.
     public static func effectiveToolOutputTokenBudget(
         configured: Int,
         contextWindow: Int?
@@ -9136,7 +9139,7 @@ public final class AgentHarness {
         let setting = max(1, configured)
         guard let contextWindow, contextWindow > 0 else { return setting }
         let share = Int(Double(contextWindow) * maximumToolOutputShareOfContext)
-        return max(600, min(setting, share))
+        return max(64, min(setting, share))
     }
 
     private static let htmlScriptStyleRegex = try? NSRegularExpression(

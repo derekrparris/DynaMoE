@@ -890,12 +890,21 @@ struct OpenAIModelList: ResponseEncodable {
         /// prompt has room, has to know which. Nil beside `vision: false`, and
         /// rounded because it is a model of a machine class rather than a promise.
         var visionCost: VisionCost?
+        /// The largest prompt this server will accept when an image is attached.
+        ///
+        /// `max_prompt_tokens` on the model is the TEXT-only bound: a NemoChonk
+        /// image charges the decoded vision tower, which lowers the affordable
+        /// window, and folding that charge into the model-level bound made
+        /// every text request look like it had to fit beside a picture. Nil
+        /// beside `vision: false` (or when the bound could not be resolved).
+        var visionMaxPromptTokens: Int?
 
         enum CodingKeys: String, CodingKey {
             case vision, thinking
             case thinkingLevels = "thinking_levels"
             case reasoningEffortValues = "reasoning_effort_values"
             case visionCost = "vision_cost"
+            case visionMaxPromptTokens = "vision_max_prompt_tokens"
         }
 
         struct VisionCost: Encodable {
@@ -943,11 +952,13 @@ struct OpenAIModelList: ResponseEncodable {
         /// fits" wants the weights' answer; the server's own refusal threshold
         /// travels separately as `max_prompt_tokens`.
         let contextLength: Int?
-        /// The largest prompt length this server will accept right now: the
-        /// smallest of the server's cap (`dynamoe_server_max_prompt_tokens`),
-        /// the checkpoint's position ceiling, and what this machine's KV budget
-        /// affords, less the family's minimum prompt slack. Nil only when none
-        /// of those bounds is known.
+        /// The largest prompt length this server will accept right now for a
+        /// TEXT-only request: the smallest of the server's cap
+        /// (`dynamoe_server_max_prompt_tokens`), the checkpoint's position
+        /// ceiling, and what this machine's KV budget affords, less the family's
+        /// minimum prompt slack. Nil only when none of those bounds is known.
+        /// The image-bearing bound travels separately as
+        /// `capabilities.vision_max_prompt_tokens`.
         let maxPromptTokens: Int?
         let capabilities: Capabilities?
 
@@ -970,6 +981,7 @@ struct OpenAIModelList: ResponseEncodable {
         for info: CompletionEngine.LoadedModelInfo,
         contextLength: Int?,
         maxPromptTokens: Int?,
+        visionMaxPromptTokens: Int? = nil,
         created: Int
     ) -> Model {
         Model(
@@ -986,7 +998,8 @@ struct OpenAIModelList: ResponseEncodable {
                     : nil,
                 visionCost: info.supportsVision
                     ? info.visionCost.map { Capabilities.VisionCost($0) }
-                    : nil
+                    : nil,
+                visionMaxPromptTokens: info.supportsVision ? visionMaxPromptTokens : nil
             )
         )
     }

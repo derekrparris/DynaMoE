@@ -1173,15 +1173,19 @@ final class ServerController: ObservableObject {
     /// The engine's refusal boundary is subtracted from the provisioned
     /// budget: NemoChonk / Inkling 2 refuse `prompt >= contextLength` (max
     /// accepted `provisioned - 1`), generic refuses `headroom < 64` (max
-    /// accepted `provisioned - 64`). When the server cap is disabled
-    /// (`promptCap == Int.max`, `dynamoe_server_max_prompt_tokens = 0`), the
-    /// budget bound is STILL advertised when `provisionedContextLength` is
-    /// known (the engine still refuses above it); it is nil only when neither
-    /// a server cap nor a budget bound exists.
+    /// accepted `provisioned - 64`), and DeepSeek V4.1 refuses above
+    /// `limit - 2`. When the server cap is disabled (`promptCap == Int.max`,
+    /// `dynamoe_server_max_prompt_tokens = 0`), the budget bound is STILL
+    /// advertised when `provisionedContextLength` is known (the engine still
+    /// refuses above it); it is nil only when neither a server cap nor a budget
+    /// bound exists.
     ///
     /// `promptCap` is a SERVER cap (`buildTurnPlan` refuses `promptTokenCount
     /// > promptTokenCap`), so `promptCap` itself is accepted and is never
     /// reduced by the engine's slack — only the engine bounds subtract slack.
+    ///
+    /// A zero bound is a real bound (nothing fits), not an unknown one, so it
+    /// clamps the answer to 0 rather than being skipped.
     nonisolated static func advertisedMaxPromptTokens(
         promptCap: Int,
         contextLength: Int?,
@@ -1193,13 +1197,78 @@ final class ServerController: ObservableObject {
         if promptCap != Int.max, promptCap > 0 {
             bounds.append(promptCap)
         }
-        if let contextLength, contextLength > 0 {
+        if let contextLength, contextLength >= 0 {
             bounds.append(max(0, contextLength - slack))
         }
-        if let provisionedContextLength, provisionedContextLength > 0 {
+        if let provisionedContextLength, provisionedContextLength >= 0 {
             bounds.append(max(0, provisionedContextLength - slack))
         }
         return bounds.min()
+    }
+
+    /// One consistent snapshot of everything `/v1/models` advertises about the
+    /// loaded checkpoint, read in a single MainActor hop so a model switch cannot
+    /// mix two checkpoints' context lengths, vision support and prompt slack.
+    struct ModelContextAdvertisement: Sendable {
+        var contextLength: Int?
+        var provisionedContextLength: Int?
+        var visionProvisionedContextLength: Int?
+        var supportsVision: Bool
+        var minimumPromptSlack: Int
+    }
+
+    /// The live snapshot the models routes advertise. The text-only bound and
+    /// the image-bearing bound are resolved separately (`useCache: false` so
+    /// both match `launchTurn`'s live `residentExpertBytesTotal` to the row)
+    /// because a NemoChonk image charges the decoded tower and lowers what the
+    /// budget affords while a text turn does not pay that charge.
+    @MainActor
+    static func advertisedModelContext() -> ModelContextAdvertisement {
+        let engine = CompletionEngine.shared
+        let config = engine.promptModelConfig
+        let contextLength = engine.advertisedModelContextLength()
+        let supportsVision = ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
+        let provisioned = engine.provisionedContextLength(includesVision: false, useCache: false)
+        let visionProvisioned = supportsVision
+            ? engine.provisionedContextLength(includesVision: true, useCache: false)
+            : nil
+        return ModelContextAdvertisement(
+            contextLength: contextLength,
+            provisionedContextLength: provisioned,
+            visionProvisionedContextLength: visionProvisioned,
+            supportsVision: supportsVision,
+            minimumPromptSlack: minimumPromptSlack(config: config)
+        )
+    }
+
+    /// Maps one advertisement snapshot to the model-level text-only bound and
+    /// the separate image-bearing capability bound.
+    nonisolated static func advertisedModelLimits(
+        promptCap: Int,
+        contextLength: Int?,
+        provisionedContextLength: Int?,
+        visionProvisionedContextLength: Int?,
+        supportsVision: Bool,
+        minimumPromptSlack: Int
+    ) -> (maxPromptTokens: Int?, visionMaxPromptTokens: Int?) {
+        let maxPromptTokens = advertisedMaxPromptTokens(
+            promptCap: promptCap,
+            contextLength: contextLength,
+            provisionedContextLength: provisionedContextLength,
+            minimumPromptSlack: minimumPromptSlack
+        )
+        let visionMaxPromptTokens: Int?
+        if supportsVision, let visionProvisionedContextLength {
+            visionMaxPromptTokens = advertisedMaxPromptTokens(
+                promptCap: promptCap,
+                contextLength: contextLength,
+                provisionedContextLength: visionProvisionedContextLength,
+                minimumPromptSlack: minimumPromptSlack
+            )
+        } else {
+            visionMaxPromptTokens = nil
+        }
+        return (maxPromptTokens, visionMaxPromptTokens)
     }
 
     /// Minimum positions a prompt must leave in the provisioned cache on the
@@ -1209,10 +1278,9 @@ final class ServerController: ObservableObject {
     ///   * 1 on NemoChonk / Inkling 2 (`NemoChonkPreflight` / `Inkling2Preflight`
     ///     refuse `prompt >= contextLength`, and return `contextLength - prompt`
     ///     as the reply budget — so `prompt = limit - 1` yields a 1-token reply);
-    ///   * 2 on DeepSeek V4.1: its runner accepts `prompt <= limit`, but caps
-    ///     generation at `limit - prompt - 1` (`DeepSeekV41TurnRunner.run`), so
-    ///     a prompt of `limit - 1` is accepted with ZERO generated tokens.
-    ///     Leaving 2 positions (`limit - 2`) is what yields a one-token reply.
+    ///   * 2 on DeepSeek V4.1: its runner refuses a prompt above `limit - 2`
+    ///     (`DeepSeekV41TurnRunner.run`), because generation is capped at
+    ///     `limit - prompt - 1`; `limit - 2` leaves a one-token reply.
     nonisolated static func minimumPromptSlack(config: ModelConfig?) -> Int {
         guard let config else { return 1 }
         if config.isDeepSeekV41Model { return 2 }
@@ -1387,36 +1455,28 @@ final class ServerController: ObservableObject {
                 }
             }
             logBox?.modify { $0.model = info.servedID }
-            // What this server refuses is a fact about the server, and what the
-            // weights support is a fact about the checkpoint; `Int.max` (the "no
-            // cap" sentinel) is reported as nil so neither is mistaken for the
-            // other after a client's JSON float conversion.
-            let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = await MainActor.run {
-                CompletionEngine.shared.advertisedModelContextLength()
-            }
-            // Price the vision tower's decoded weights when the checkpoint can
-            // take pictures: `/v1/models` advertises `capabilities.vision`, so
-            // its budget bound must cover an image-bearing request too (vision
-            // is ignored by families whose window does not depend on it).
-            let provisionedContextLength = await MainActor.run {
-                let engine = CompletionEngine.shared
-                return engine.provisionedContextLength(
-                    includesVision: ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
-                )
-            }
             switch wire {
             case .openai:
+                // One MainActor hop for everything advertised, and only for
+                // the OpenAI shape (Anthropic's model list carries no limits).
+                let advertisement = await MainActor.run {
+                    ServerController.advertisedModelContext()
+                }
+                let limits = ServerController.advertisedModelLimits(
+                    promptCap: ServerController.resolvedMaxPromptTokens,
+                    contextLength: advertisement.contextLength,
+                    provisionedContextLength: advertisement.provisionedContextLength,
+                    visionProvisionedContextLength: advertisement.visionProvisionedContextLength,
+                    supportsVision: advertisement.supportsVision,
+                    minimumPromptSlack: advertisement.minimumPromptSlack
+                )
                 return try context.responseEncoder.encode(
                     OpenAIModelList(data: [
                         OpenAIModelList.entry(
                             for: info,
-                            contextLength: contextLength,
-                            maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                                promptCap: promptCap, contextLength: contextLength,
-                                provisionedContextLength: provisionedContextLength,
-                                minimumPromptSlack: await MainActor.run { ServerController.minimumPromptSlackForLoadedModel() }
-                            ),
+                            contextLength: advertisement.contextLength,
+                            maxPromptTokens: limits.maxPromptTokens,
+                            visionMaxPromptTokens: limits.visionMaxPromptTokens,
                             created: Int(now.timeIntervalSince1970)
                         )
                     ]),
@@ -1462,32 +1522,29 @@ final class ServerController: ObservableObject {
             guard let requested, ServerController.serves(modelID: requested, info: info) else {
                 throw ServerAPIError.modelNotFound(requested ?? "")
             }
-            let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = await MainActor.run {
-                CompletionEngine.shared.advertisedModelContextLength()
-            }
-            // Price the vision tower's decoded weights when the checkpoint can
-            // take pictures: `/v1/models` advertises `capabilities.vision`, so
-            // its budget bound must cover an image-bearing request too (vision
-            // is ignored by families whose window does not depend on it).
-            let provisionedContextLength = await MainActor.run {
-                let engine = CompletionEngine.shared
-                return engine.provisionedContextLength(
-                    includesVision: ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
-                )
-            }
             let now = Date()
             switch wire {
             case .openai:
+                // Same single-hop advertisement as the list route, and only
+                // for the OpenAI shape (Anthropic's retrieve body carries no
+                // limits).
+                let advertisement = await MainActor.run {
+                    ServerController.advertisedModelContext()
+                }
+                let limits = ServerController.advertisedModelLimits(
+                    promptCap: ServerController.resolvedMaxPromptTokens,
+                    contextLength: advertisement.contextLength,
+                    provisionedContextLength: advertisement.provisionedContextLength,
+                    visionProvisionedContextLength: advertisement.visionProvisionedContextLength,
+                    supportsVision: advertisement.supportsVision,
+                    minimumPromptSlack: advertisement.minimumPromptSlack
+                )
                 return try context.responseEncoder.encode(
                     OpenAIModelList.entry(
                         for: info,
-                        contextLength: contextLength,
-                        maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                            promptCap: promptCap, contextLength: contextLength,
-                            provisionedContextLength: provisionedContextLength,
-                            minimumPromptSlack: await MainActor.run { ServerController.minimumPromptSlackForLoadedModel() }
-                        ),
+                        contextLength: advertisement.contextLength,
+                        maxPromptTokens: limits.maxPromptTokens,
+                        visionMaxPromptTokens: limits.visionMaxPromptTokens,
                         created: Int(now.timeIntervalSince1970)
                     ),
                     from: request,

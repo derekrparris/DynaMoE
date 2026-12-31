@@ -37,6 +37,32 @@ nonisolated struct AgentBackendDescriptor: Codable, Equatable, Sendable {
         modelId: nil,
         displayName: "Scripted"
     )
+
+    /// The cloud context window for this descriptor, or nil when the descriptor
+    /// does not name both a provider and a model.
+    ///
+    /// A missing id used to be turned into `""` at the call site, which made
+    /// `CloudContextPolicy` fall through to the single global fallback window:
+    /// an unknown descriptor acquired whatever window the operator set for a
+    /// different model instead of having no window. Nil is the honest answer —
+    /// no clamping, no compaction guessed from another model.
+    nonisolated func cloudContextWindow(defaults: UserDefaults = .standard) -> Int? {
+        guard let providerId, !providerId.isEmpty,
+              let modelId, !modelId.isEmpty else { return nil }
+        return CloudContextPolicy.window(
+            forModelId: modelId, providerId: providerId, defaults: defaults
+        )
+    }
+
+    /// The output limit this descriptor's model published in its catalog (or
+    /// learned from a refusal), or nil when the descriptor or catalog has none.
+    nonisolated func cloudObservedOutputLimit(defaults: UserDefaults = .standard) -> Int? {
+        guard let providerId, !providerId.isEmpty,
+              let modelId, !modelId.isEmpty else { return nil }
+        return CloudContextPolicy.observedLimit(
+            forModelId: modelId, providerId: providerId, defaults: defaults
+        )?.maxOutput
+    }
 }
 
 nonisolated enum AgentRunStatus: String, Codable, Equatable, Sendable, CaseIterable {

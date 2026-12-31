@@ -1089,15 +1089,13 @@ public final class SubagentInstance: Identifiable, ObservableObject {
         // The reply reserve the history budget subtracts BEFORE sizing the
         // history: cloud uses the backend's own `resolvedReplyBudget` (20% of
         // window, capped by output limit — NOT the raw 32,768 sampling default,
-        // which reserved half a 32k window); local engines clamp `max_tokens`
-        // to prompt headroom, so a small floor (minimumReplyFloor) suffices.
+        // which reserved half a 32k window); local uses a usable share of the
+        // window (`LocalContextPolicy.subagentReplyReserve`) so hard trim never
+        // converges on a prompt that leaves only a 64-token reply.
         let replyReserveTokens: Int?
         switch plan.backendDescriptor.kind {
         case .cloud:
-            contextWindow = CloudContextPolicy.window(
-                forModelId: plan.backendDescriptor.modelId ?? "",
-                providerId: plan.backendDescriptor.providerId ?? ""
-            )
+            contextWindow = plan.backendDescriptor.cloudContextWindow()
             if let cloudBackend = plan.backend as? CloudAgentBackend {
                 replyReserveTokens = cloudBackend.resolvedReplyBudget(
                     for: plan.sampling.maxTokens
@@ -1106,12 +1104,15 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                 replyReserveTokens = CloudContextPolicy.replyBudgetResolution(
                     requested: plan.sampling.maxTokens,
                     window: contextWindow,
-                    outputLimit: nil
+                    outputLimit: plan.backendDescriptor.cloudObservedOutputLimit()
                 ).effective
             }
         case .local:
             contextWindow = CompletionEngine.shared.provisionedContextLength
-            replyReserveTokens = LocalContextPolicy.minimumReplyFloor
+            replyReserveTokens = LocalContextPolicy.subagentReplyReserve(
+                requestedReplyTokens: plan.sampling.maxTokens,
+                window: contextWindow
+            )
         case .appleFoundationModel, .scripted:
             contextWindow = nil
             replyReserveTokens = nil

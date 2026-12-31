@@ -161,6 +161,54 @@ nonisolated enum LocalPromptContinuation {
         }
     }
 
+    /// Re-attaches earlier steps' relay reports and this step's own
+    /// continuation suffix to a freshly rendered compacted prompt.
+    ///
+    /// One composition for the production pre-flight rebuild and its parity
+    /// tests: the earlier reports land in the family's own sealed-turn frame
+    /// FIRST, then the step's own suffix is applied on top, so Gemma's
+    /// `.toolResponse` branch sees a real `<|turn>system ... <turn|>` turn
+    /// instead of a raw `<system>` block inside what it believed was still the
+    /// model's open turn.
+    static func appendingContinuation(
+        to basePrompt: String,
+        earlierReports: [String],
+        continuationSuffix: LocalContinuationSuffix?,
+        modelConfig: ModelConfig?,
+        modelSupportsThinking: Bool,
+        thinkingEnabled: Bool,
+        promptDialect: DeepSeekV41PromptDialect
+    ) -> String {
+        var prompt = basePrompt
+        if !earlierReports.isEmpty {
+            let earlierDirective = ChatPromptFormatter.harnessInstructionSuffix(
+                "Earlier delegated-subagent report(s) delivered in this run:\n\n"
+                    + LocalSubagentRelay.boundedContext(earlierReports),
+                modelConfig: modelConfig,
+                in: .afterSealedTurn
+            )
+            prompt = appendingSuffix(
+                to: prompt,
+                suffix: .init(text: earlierDirective, kind: .directive(opensAssistantTurn: false)),
+                modelConfig: modelConfig,
+                modelSupportsThinking: modelSupportsThinking,
+                thinkingEnabled: thinkingEnabled,
+                promptDialect: promptDialect
+            )
+        }
+        if let continuationSuffix {
+            prompt = appendingSuffix(
+                to: prompt,
+                suffix: continuationSuffix,
+                modelConfig: modelConfig,
+                modelSupportsThinking: modelSupportsThinking,
+                thinkingEnabled: thinkingEnabled,
+                promptDialect: promptDialect
+            )
+        }
+        return prompt
+    }
+
     /// Builds a pre-flight `.toolResponse` suffix for the relay reports
     /// gathered for the next step, or nil when there are none.
     ///

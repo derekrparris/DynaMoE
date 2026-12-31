@@ -5395,44 +5395,26 @@ struct ContentView: View {
             )
             let rebuildConfig = self.modelConfig
             let rebuildDialect = CompletionEngine.shared.promptDialect
-            var rebuiltPrompt = rendered.prompt
             // Relay reports delivered on EARLIER steps of this run never live
             // in `ChatSession.messages` (they are spliced into the live prompt
             // as continuation-only text), so a rebuild would drop them without
             // ever summarizing them. Re-attach those not already carried by
             // this step's own suffix, in the family's own system/directive
-            // frame.
+            // frame, then apply this step's continuation suffix on top.
             let currentSuffixText = continuationSuffix?.text ?? ""
             let earlierReports = LocalPromptContinuation.reportsNotInSuffix(
                 self.localTurnRelayReports[agentTurnId] ?? [],
                 suffixText: currentSuffixText
             )
-            if !earlierReports.isEmpty {
-                let earlierDirective = ChatPromptFormatter.harnessInstructionSuffix(
-                    "Earlier delegated-subagent report(s) delivered in this run:\n\n"
-                        + LocalSubagentRelay.boundedContext(earlierReports),
-                    modelConfig: rebuildConfig,
-                    in: .afterSealedTurn
-                )
-                rebuiltPrompt = LocalPromptContinuation.appendingSuffix(
-                    to: rebuiltPrompt,
-                    suffix: .init(text: earlierDirective, kind: .directive(opensAssistantTurn: false)),
-                    modelConfig: rebuildConfig,
-                    modelSupportsThinking: modelSupportsThinking,
-                    thinkingEnabled: thinkingEnabled,
-                    promptDialect: rebuildDialect
-                )
-            }
-            if let continuationSuffix {
-                rebuiltPrompt = LocalPromptContinuation.appendingSuffix(
-                    to: rebuiltPrompt,
-                    suffix: continuationSuffix,
-                    modelConfig: rebuildConfig,
-                    modelSupportsThinking: modelSupportsThinking,
-                    thinkingEnabled: thinkingEnabled,
-                    promptDialect: rebuildDialect
-                )
-            }
+            let rebuiltPrompt = LocalPromptContinuation.appendingContinuation(
+                to: rendered.prompt,
+                earlierReports: earlierReports,
+                continuationSuffix: continuationSuffix,
+                modelConfig: rebuildConfig,
+                modelSupportsThinking: modelSupportsThinking,
+                thinkingEnabled: thinkingEnabled,
+                promptDialect: rebuildDialect
+            )
 
             // Only reports whose text actually survived into the relaunched
             // prompt may be marked delivered. Anything else stays pending and
@@ -11501,18 +11483,27 @@ struct ContentView: View {
         let effectiveCarriedSpans = (promptTokens?.isEmpty == false) ? carriedImageSpans : []
         let hasTurnImages = !images.isEmpty || !effectiveCarriedSpans.isEmpty
         let pricedPromptTokenCount: Int
-        if let engineConfig = CompletionEngine.shared.promptModelConfig,
-           let priced = try? LocalPromptImagePricing.pricedPromptTokens(
-               modelConfig: engineConfig,
-               modelPath: CompletionEngine.shared.loadedModelPath,
-               promptTokenIds: promptTokenIds,
-               images: images,
-               carriedImageSpans: effectiveCarriedSpans
-           ) {
-            pricedPromptTokenCount = priced
+        if let engineConfig = CompletionEngine.shared.promptModelConfig {
+            let nemoImageTokenID = engineConfig.isNemoChonkModel
+                ? CompletionEngine.nemoImageMarker(
+                    modelPath: CompletionEngine.shared.loadedModelPath,
+                    tokenizer: tokenizer
+                ) : nil
+            if let priced = try? LocalPromptImagePricing.pricedPromptTokens(
+                modelConfig: engineConfig,
+                modelPath: CompletionEngine.shared.loadedModelPath,
+                promptTokenIds: promptTokenIds,
+                images: images,
+                carriedImageSpans: effectiveCarriedSpans,
+                nemoImageTokenID: nemoImageTokenID
+            ) {
+                pricedPromptTokenCount = priced
+            } else {
+                // Pricing failed (e.g. placeholder/image mismatch `launchTurn`
+                // will refuse by name, or no images on a non-vision family).
+                pricedPromptTokenCount = promptTokenIds.count
+            }
         } else {
-            // Pricing failed (e.g. placeholder/image mismatch `launchTurn`
-            // will refuse by name, or no images on a non-vision family).
             pricedPromptTokenCount = promptTokenIds.count
         }
         // Uncached read (`useCache: false`): pre-flight runs once per send and
