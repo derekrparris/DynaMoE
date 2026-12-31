@@ -182,6 +182,9 @@ public struct NestedTextConfig: Codable {
     public var numExpertsPerTok: Int?
     public var layerTypes: [String]?
     public var maxPositionEmbeddings: Int?
+    /// Tokenizer-declared context length (`model_max_length`), which some
+    /// checkpoints (Inkling 2 Mini) publish instead of `max_position_embeddings`.
+    public var modelMaxLength: Int?
     public var rmsNormEps: Float?
     public var partialRotaryFactor: Float?
     public var ropeParameters: RopeParametersConfig?
@@ -246,6 +249,7 @@ public struct NestedTextConfig: Codable {
         case numExpertsPerTok = "num_experts_per_tok"
         case layerTypes = "layer_types"
         case maxPositionEmbeddings = "max_position_embeddings"
+        case modelMaxLength = "model_max_length"
         case rmsNormEps = "rms_norm_eps"
         case partialRotaryFactor = "partial_rotary_factor"
         case ropeParameters = "rope_parameters"
@@ -311,6 +315,9 @@ public struct ModelConfig: Codable {
     public var topKExperts: Int?
     public var layerTypes: [String]?
     public var maxPositionEmbeddings: Int?
+    /// Tokenizer-declared context length (`model_max_length`), which some
+    /// checkpoints (Inkling 2 Mini) publish instead of `max_position_embeddings`.
+    public var modelMaxLength: Int?
     public var rmsNormEps: Float?
     public var partialRotaryFactor: Float?
     public var ropeParameters: RopeParametersConfig?
@@ -361,6 +368,10 @@ public struct ModelConfig: Codable {
     /// NOT decoded via CodingKeys — populated manually in `load(fromFilePath:)` because the
     /// top-level "rope_parameters" key may either be a flat object or a per-type dictionary.
     public var ropeParametersByLayerType: SlidingAttentionRopeParameters?
+    /// Set by `nemoChonkBridge` to `params.json`'s own `max_position_embeddings`
+    /// before it overwrites `maxPositionEmbeddings` with the policy ceiling.
+    /// Not decoded from `config.json` (never in `CodingKeys`).
+    public var bridgeDeclaredMaxPositionEmbeddings: Int?
 
     enum CodingKeys: String, CodingKey {
         case architectures
@@ -377,6 +388,7 @@ public struct ModelConfig: Codable {
         case topKExperts = "top_k_experts"
         case layerTypes = "layer_types"
         case maxPositionEmbeddings = "max_position_embeddings"
+        case modelMaxLength = "model_max_length"
         case rmsNormEps = "rms_norm_eps"
         case partialRotaryFactor = "partial_rotary_factor"
         case ropeParameters = "rope_parameters"
@@ -494,10 +506,27 @@ public struct ModelConfig: Codable {
     /// declared must not be read as a 262k-token claim, or the policy silently
     /// provisions against a number the checkpoint never made. Kept separate so
     /// the two questions cannot be confused again.
-    public var declaredMaxPositionEmbeddings: Int? {
+    nonisolated public var declaredMaxPositionEmbeddings: Int? {
         let declared = textConfig?.maxPositionEmbeddings ?? maxPositionEmbeddings
+            ?? textConfig?.modelMaxLength ?? modelMaxLength
         guard let declared, declared > 0 else { return nil }
         return declared
+    }
+
+    /// The window the checkpoint's own file declared before any bridge
+    /// rewrote `max_position_embeddings` to a policy ceiling.
+    ///
+    /// `ModelConfig.nemoChonkBridge` publishes the 262,144 policy ceiling as
+    /// `max_position_embeddings` so the slider and policy read one number, and
+    /// keeps `params.json`'s real declaration (1,048,576) here. Settings'
+    /// `localCeilingBasis` reads THIS so it says `.policyMaximum(declared:
+    /// 1_048_576)` rather than pretending the checkpoint declared 262,144.
+    nonisolated public var checkpointDeclaredMaxPositionEmbeddings: Int? {
+        if let bridgeDeclaredMaxPositionEmbeddings,
+           bridgeDeclaredMaxPositionEmbeddings > 0 {
+            return bridgeDeclaredMaxPositionEmbeddings
+        }
+        return declaredMaxPositionEmbeddings
     }
 
     public var effectiveRopeTheta: Float {
@@ -1121,6 +1150,7 @@ public struct ModelConfig: Codable {
         bridged.maxPositionEmbeddings = NemoChonkContextBudget.policyCeilingRows(
             forDeclaredMaxPositionEmbeddings: config.maxPositionEmbeddings
         )
+        bridged.bridgeDeclaredMaxPositionEmbeddings = config.maxPositionEmbeddings
         bridged.rmsNormEps = config.normEps
         bridged.ropeTheta = config.ropeTheta
         bridged.tieWordEmbeddings = config.tiedEmbeddings

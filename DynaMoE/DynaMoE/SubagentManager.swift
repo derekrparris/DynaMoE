@@ -1080,6 +1080,23 @@ public final class SubagentInstance: Identifiable, ObservableObject {
 
         let workingDirectoryURL = workingDirectory
             ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        // The context window of the model serving THIS run: a cloud run reads
+        // its provider's recorded window, a local weights run reads the local
+        // engine's provisioned context. Computed BEFORE `AgentRunContext.make`
+        // so the run's tool-output cap and its `AgentLoopInput` compaction
+        // budget are priced against the SAME model's window.
+        let contextWindow: Int?
+        switch plan.backendDescriptor.kind {
+        case .cloud:
+            contextWindow = CloudContextPolicy.window(
+                forModelId: plan.backendDescriptor.modelId ?? "",
+                providerId: plan.backendDescriptor.providerId ?? ""
+            )
+        case .local:
+            contextWindow = CompletionEngine.shared.provisionedContextLength
+        case .appleFoundationModel, .scripted:
+            contextWindow = nil
+        }
         let context: AgentRunContext
         do {
             context = try AgentRunContext.make(
@@ -1103,6 +1120,7 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                     if case .worktree(_, let branch) = plan.isolation { return branch }
                     return nil
                 }(),
+                contextWindow: contextWindow,
                 approvalHandler: { request in
                     // Routine in-sandbox work is what Turbo Mode exists to
                     // skip; the center still keeps a card for an apply, a
@@ -1149,17 +1167,6 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                 budget: plan.budget
             )
         }
-        // The context window the model serving this run will be provisioned
-        // for: a local run reads the engine's plan, a cloud run the provider's
-        // recorded window. The loop derives its in-loop compaction budget from
-        // it so a 32,768-position local model folds BEFORE the engine refuses
-        // the prompt rather than after.
-        let contextWindow: Int? = plan.backendDescriptor.kind == .cloud
-            ? CloudContextPolicy.window(
-                forModelId: plan.backendDescriptor.modelId ?? "",
-                providerId: plan.backendDescriptor.providerId ?? ""
-            )
-            : CompletionEngine.shared.provisionedContextLength
         let input = AgentLoopInput(
             role: plan.role,
             task: plan.taskDescription,

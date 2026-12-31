@@ -917,11 +917,12 @@ struct ChatDetailView: View {
     /// A cloud model's is the window recorded for it (or published by its
     /// catalog); a LOCAL weights model's is the context its next turn will be
     /// provisioned for (`localContextWindow`, resolved by the window from the
-    /// engine's own plan), so the header shows `tokens · N% of window` against
-    /// the same number a prompt is refused at. Nil for the on-device system
-    /// model and for any cloud model nobody recorded a window for — in which
-    /// case the header shows the plain token total instead of inventing a
-    /// ceiling.
+    /// engine's own plan for the checkpoint this session will run on), so the
+    /// header shows `tokens · N% of window` against the same number a prompt
+    /// is refused at. Nil for the on-device system model, for an unresolved
+    /// cloud selection, and for any cloud model nobody recorded a window for
+    /// — in which case the header shows the plain token total instead of
+    /// inventing a ceiling.
     ///
     /// Resolved from the recorded window facts directly rather than through
     /// `CloudModelRegistry.registeredSpecs`: this runs on every body
@@ -937,20 +938,47 @@ struct ChatDetailView: View {
     /// memo keyed on the hand-typed facts alone would keep reporting the window
     /// the turn is no longer priced against (`#95` review).
     private func cloudContextWindow(for session: ChatSession?) -> Int? {
-        guard let id = session?.selectedModelId,
-              let parsed = CloudModelAddress.parseModelId(id) else {
-            // Not a cloud model: a weights conversation's ceiling is the context
-            // its own turn will be provisioned for, when the window knows one.
-            // Without this the header showed a bare token count with no
-            // percentage and no ceiling, so a reader had no way to know the
-            // wall was near until the turn was refused at it.
-            //
-            // The on-device system model is not a weights conversation and has
-            // no provisioned KV context, so it keeps the plain token total.
-            if isAppleFoundationModelActive { return nil }
-            if let session, sessionUsesAppleFoundationModel(session) { return nil }
-            return session == nil ? nil : localContextWindow
+        guard let session else { return nil }
+        // Cloud backend by the conversation's OWN fields first (path, then id,
+        // then installed), never by `parseModelId` alone: an unresolved cloud
+        // selection (`cloud-model-unknown-...`) fails `parseModelId` and must
+        // NOT fall through to the local weights window.
+        let usesCloud = CloudModelAddress.conversationUsesCloudBackend(
+            modelId: session.selectedModelId,
+            modelPath: session.selectedModelPath,
+            installedIsCloud: isCloudModelActive
+        )
+        if CloudModelAddress.selectionIsUnresolved(
+            modelId: session.selectedModelId,
+            modelPath: session.selectedModelPath
+        ) {
+            return nil
         }
+        if usesCloud {
+            // A cloud conversation's window is its provider's recorded window
+            // (or nil when nobody recorded one) — never the local engine's.
+            guard let parsed = session.selectedModelId.flatMap({
+                CloudModelAddress.parseModelId($0)
+            }) ?? session.selectedModelPath.flatMap({
+                CloudModelAddress.parsePath($0)
+            }) else { return nil }
+            return recordedCloudWindow(for: parsed)
+        }
+        // Local weights conversation: check the SESSION's own AFM fields first
+        // (never window-global `isAppleFoundationModelActive`, which would
+        // suppress the window for a local-pinned chat while AFM is installed
+        // for another chat), then fall back to the installed backend only when
+        // the session names no model of its own.
+        if sessionUsesAppleFoundationModel(session) { return nil }
+        let namesOwnModel = (session.selectedModelId?.isEmpty == false)
+            || (session.selectedModelPath?.isEmpty == false)
+        if !namesOwnModel, isAppleFoundationModelActive { return nil }
+        return localContextWindow
+    }
+
+    private func recordedCloudWindow(
+        for parsed: (provider: CloudProvider, providerModelId: String)
+    ) -> Int? {
         let defaults = UserDefaults.standard
         let rawOverrides = defaults.string(forKey: CloudContextPolicy.defaultsKey(for: parsed.provider.id))
         let observedLimits = defaults.data(

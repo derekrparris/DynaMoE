@@ -283,7 +283,7 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 | `NemoChonkVision.swift` | 1,305 | The Pixtral tower from the checkpoint's own vision tensors |
 | `NemoChonkVisionBinding.swift` | 419 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 23 files, 353 cases:
+Tests — 23 files, 356 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
@@ -292,7 +292,7 @@ Tests — 23 files, 353 cases:
 | `NemoChonkTurnTests.swift` | 15 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip, image turns never resuming a prefix |
 | `NemoChonkFormatterTests.swift` | 27 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip, raw-generation verbatim replay and session round-trip, canonical-closer replay, template-spelled echoed object arguments |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
-| `NemoChonkEngineTests.swift` | 23 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the bridge's 32,768 ceiling and the engine's clamp, the truncated-shard refusal on the NemoChonk branch, the real turn (opt-in, 102 s) |
+| `NemoChonkEngineTests.swift` | 26 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the bridge's 262,144 policy ceiling (with 32,768 as the provisioning floor) and `provisionedRows` sizing (including `cached > affordable`), host-cache and vision charges in `provisionedContextLength`, the truncated-shard refusal on the NemoChonk branch, the real turn (opt-in, 102 s) |
 | `NemoChonkElementTests.swift` | 18 | BF16 round-to-nearest-even, E4M3 symmetry/saturation/idempotence, the UE8M0 byte, the E2M1 nibble order |
 | `NemoChonkMemoryPlanTests.swift` | 10 | Cache and arena sizing, the affordable context, host decoded-matrix and vision-float charges, catalog-less fallback parity |
 | `NemoChonkPrefixReuseTests.swift` | 10 | Prefix reuse, rollback, the commit count |
@@ -3442,15 +3442,17 @@ Reviewed at HEAD `91efaa9` (working tree clean). No P1/P2 found. The low-severit
   NemoChonk the bridged config publishes 32,768 positions while the server default cap is
   262,144, so `/v1/models` advertised `context_length: 32768` beside `max_prompt_tokens: 262144`;
   a client trusting the latter got a `400 context_length_exceeded` from the engine preflight.
-  `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:)` now advertises
-  `min(cap, contextLength)` (nil for a disabled cap), used by both the list and retrieve routes.
+  `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:provisionedContextLength:)` now advertises
+  `min(cap, contextLength, provisionedContextLength)` (nil for a disabled cap), so it never promises more
+  than this machine's KV budget affords, used by both the list and retrieve routes.
   Gate: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`.
 - **`ChatPromptFormatter.openAIToolCallEchoPrefix` and `anthropicToolCallEchoPrefix`** were
   MainActor-isolated static properties read from the new nonisolated `nemoChonkEchoedToolCalls`
   (and `ServerController.isToolCallEcho`), which produced Swift 6 errors in Swift 5 mode. Both are
   `nonisolated public static let` now.
-- **Docs.** `SETTINGS_GUIDE.md` and `README.md` now say the NemoChonk context is clamped to the
-  32,768-position provisioned ceiling, not the 1,048,576 architectural declaration.
+- **Docs.** `SETTINGS_GUIDE.md` and `README.md` now describe the NemoChonk policy ceiling (262,144,
+  from the 1,048,576 declaration through `policyMaxRows`), the 32,768 provisioning floor, and the
+  per-turn `provisionedRows` allocation.
 
 **The tally at `91efaa9`.** `cd core && cargo test` 42/42; `-O build-for-testing` succeeded;
 21 fast NemoChonk/shared classes 306 executed, 13 skipped, 0 failures; 34 shared-code classes
@@ -3466,7 +3468,8 @@ findings on both plans; `Tools/nemochonk_goldens.py --selftest` ok.
 An agent run on Mistral 5 Nano died mid-loop with
 `Mistral 5 Nano needs 43933 positions for this prompt but its cache was provisioned for 32768 positions`.
 The header read 27,900 tokens, the conversation had 20 messages, and the turn was refused
-before prefill, making the whole conversation unusable on this model. Four causes, each fixed:
+before prefill, making the whole conversation unusable on this model. Four causes, each fixed
+(and hardened in the PR #155 review pass):
 
 - **The ceiling was a hard-coded constant, not the model's window.**
   `NemoChonkContextBudget.provisionedCeilingRows` was a CAP, so a 262,144-position policy maximum
@@ -3474,41 +3477,92 @@ before prefill, making the whole conversation unusable on this model. Four cause
   KV budget afforded far more. The constant is now `minimumProvisionedRows` (the FLOOR), and
   `policyCeilingRows(for:)` is `max(policyMaxRows(config), minimumProvisionedRows)`.
   `ModelConfig.nemoChonkBridge` publishes that policy ceiling (262,144 on the published checkpoint)
-  as the bridged config's `max_position_embeddings`. `NemoChonkContextBudget.provisionedRows`
-  decides what a turn actually ALLOCATES: the 32,768 floor, grown to hold the prompt plus its
-  reply, capped by `NemoChonkMemoryPlan.affordableContextLength`, and grown geometrically from a
-  cached graph's own length. A short prompt still pays 671 MB, not 5.37 GB.
-  Gate: `NemoChonkEngineTests.testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt`.
-- **The local path had no pre-flight compaction.** `LocalContextPolicy` is the local counterpart of
-  `CloudContextPolicy.shouldCompact` (same 0.8 fraction, same reply reserve, same "a reply as
-  large as the window can never fit" guard), and `startAutoregressiveGeneration` now runs it
-  against `CompletionEngine.provisionedContextLength` before building the request. When it
-  triggers, `handleLocalContextPreflight` folds the older history into the rolling summary with
-  the on-device Apple Foundation Model (the SAME `summarizeAndRewriteLocalHistory` core `/compact`
-  uses, keeping the newest messages verbatim via `CloudCompactionBoundary.plan`), re-renders the
-  prompt with the extracted `renderLocalWeightsPrompt`, and relaunches the step. Bounded by
-  `LocalContextPolicy.maximumPreflightsPerRun` (3) per run, cleared when the turn ends.
-  Gates: `LocalContextPolicyTests` (in `LocalContextPreflightTests.swift`).
-- **The tool-output cap was not scaled to the window.** A 16,000-token setting allowed 40,000
-  characters, and the 37,734-character `shell_run` result that pushed 26,982 to 43,933 tokens was
-  half the window. `AgentHarness.effectiveToolOutputTokenBudget(configured:contextWindow:)` clamps
-  the setting to `maximumToolOutputShareOfContext` (10%) of the loaded model's provisioned
-  context (with a 600-token floor), and every in-app tool dispatch, the subagent relay and the
-  run-scoped harness read it. Gate: `ToolOutputCapTests.testTheToolOutputBudgetIsScaledToTheContextWindow`.
-- **The header gave no warning, and the refusal was not actionable.** `ChatDetailView` now shows
-  `tokens · N% of window` for a weights conversation against `localContextWindow`
-  (`CompletionEngine.provisionedContextLength`), and the prompt-too-long refusals name the
-  controls that exist (`CompletionLaunchError.localPromptTooLongRemedy`: `/compact`, Max Tool
-  Output, a larger-context model). `HeadlessAgentLoop`'s in-loop compaction budget is derived
-  from the model's window (`contextCharacterBudget(forContextWindow:)`) instead of a flat
-  160,000 characters, and `AgentLoopInput` carries that window.
+  as the bridged config's `max_position_embeddings`, and keeps `params.json`'s real declaration
+  (1,048,576) in `checkpointDeclaredMaxPositionEmbeddings` so Settings' `localCeilingBasis` still
+  reports `.policyMaximum(declared: 1_048_576)` rather than blaming a 262,144 checkpoint limit.
+  `NemoChonkContextBudget.provisionedRows` decides what a turn actually ALLOCATES: the 32,768 floor,
+  grown to hold the prompt plus its reply, capped by `NemoChonkMemoryPlan.affordableContextLength`,
+  and grown geometrically from a cached graph's own length — never returning `cached > affordable`
+  (a budget drop or a new vision charge caps a cached graph at `affordable`). On geometric growth
+  `launchTurn` drops its reference to the old cached device graph BEFORE building the replacement
+  and its arena, so old and new KV + arena + converted weights do not coexist past the budget, and
+  the host-fallback re-plan only carries a cached HOST forward's length (never a discarded device
+  graph's). A short prompt still pays 671 MB, not 5.37 GB.
+  Gates: `NemoChonkEngineTests.testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt`,
+  `NemoChonkEngineTests.testProvisionedRowsNeverReturnsCachedAboveAffordable`.
+- **The local path had no pre-flight compaction — and local refusal semantics differ from cloud.**
+  `LocalContextPolicy.shouldCompact` triggers when the prompt itself leaves fewer than
+  `minimumReplyFloor` (64, matching `KVCacheProvisioning.turnFit`'s `minimumPromptSlack`) positions
+  in the provisioned window. Unlike `CloudContextPolicy.shouldCompact`, `prompt + max_tokens > window`
+  never triggers it (local engines clamp `max_tokens` via `LocalContextPolicy.effectiveReplyTokens`,
+  which `startAutoregressiveGeneration` also applies to the request), and `reservedTokens >= window`
+  never disables it. The window comes from `CompletionEngine.provisionedContextLength(includesVision:)`,
+  which prices EACH family by its own `launchTurn` rule: NemoChonk via `NemoChonkMemoryPlan` (charging
+  host matrix cache when device is off/unavailable and vision-decoded weights when the turn carries
+  images), Inkling 2 via `Inkling2MemoryPlan` (`Inkling2Config.maxPositionEmbeddings` honoring
+  `model_max_length`, `Inkling2KVStorage` from `dynamoe_inkling_kv_storage`, catalog dense bytes),
+  DeepSeek V4.1 via `DeepSeekV41Config.maxPositionEmbeddings` (its runtime provisioning cap, never
+  generic `KVCacheProvisioning` with streamed Engram tables charged as resident), and generic via
+  `KVCacheProvisioning.turnFit` geometry with Ling's FP16 KV override and Gemma 4's FP8 fallback and
+  sliding-ring slot flags (or `nil` when unknown).
+  When pre-flight triggers, `handleLocalContextPreflight` runs as a first-class turn state: it parks
+  in `TurnStore` (`parkForPreflight`, keeping the task handle so `stopGeneration` reaches it and a
+  `preflightToken` so only its owner ends the park), is also registered in `deferredRelaunchTasks`
+  (so `cancelDeferredRelaunches`, model switch/load, ⌘↵ interrupt, retention and session deletion
+  cancel it), and on Stop/cancellation ends the park/record and clears the assistant placeholder.
+  Before relaunching it verifies task cancellation, session existence, park ownership, and that
+  `CompletionEngine.shared` still holds the same loaded checkpoint path. It folds older history via
+  `summarizeAndRewriteLocalHistory` (the `/compact` core), re-renders through `renderLocalWeightsPrompt`,
+  re-attaches the step's continuation-only suffix (`LocalContinuationSuffix` — relay reports framed in
+  the family's tool-result turn, forced-synthesis / truncated-call / action-intent directives) and
+  re-encodes (never splicing stale ids). `relayedReports` are marked delivered only for reports whose
+  `[SUBAGENT_RESULT] id=…` marker is actually present in the launched prompt. The pre-flight allowance
+  (`maximumPreflightsPerRun` = 3) is keyed by `agentTurnId` (`TurnIdentity`), not session UUID, and
+  pruned when no live identity references it, so a failed or stopped pre-flight never leaks into a
+  later send. A failed compaction surfaces its single failure outcome and does not relaunch into refusal.
+  Gates: `LocalContextPolicyTests`, `LocalPreflightLifecycleTests` (in `LocalContextPreflightTests.swift`).
+- **The tool-output cap was not scaled to the window — and must use the serving model's window.**
+  `AgentHarness.effectiveToolOutputTokenBudget(configured:contextWindow:)` clamps the setting to
+  `maximumToolOutputShareOfContext` (10%, 600-token floor) of `contextWindow`. Cloud chat tool calls
+  (`executeCloudToolCalls`) and cloud relay gathers pass the provider's `CloudContextPolicy.window`;
+  subagent runs pass their own backend's window into `AgentRunContext.make(contextWindow:)` (cloud
+  window for cloud runs, local window for local runs, `nil` for AFM/scripted); local weights turns pass
+  the local window only when the loaded engine is the checkpoint that session will run on.
+  `HeadlessAgentLoop.contextCharacterBudget(forContextWindow:reservedReplyTokens:)` uses the app's
+  2.5 chars/token conversion (`AgentHarness.charBudget`), subtracts a reply reserve before sizing the
+  history budget, caps at 160,000 characters, and floors at `min(24_000, promptBudget)` so it never
+  exceeds a small window's prompt share.
+  Gates: `ToolOutputCapTests`, `ProvisionedContextLengthTests`.
+- **The header gave no warning, and the refusal was not actionable.** `ChatDetailView` shows
+  `tokens · N% of window` for a weights conversation against `localContextWindow`, resolving cloud vs
+  local via `CloudModelAddress.conversationUsesCloudBackend` and `selectionIsUnresolved` (an unresolved
+  cloud selection or a cloud-pinned chat never shows the local window; a local-pinned chat while AFM is
+  globally active still shows its local window; a chat pinned to a different local checkpoint than the
+  loaded engine shows no percentage rather than the wrong model's). `CompletionLaunchError.localPromptTooLongRemedy`
+  and `KVCacheProvisioning.capacityMessage` keep "shorten the prompt or attachments / lower max_tokens"
+  first (for API clients and headless subagents) and only name `/compact` as available when Apple
+  Intelligence is ready. `/v1/models` `max_prompt_tokens` is `min(promptCap, contextLength, provisionedContextLength)`
+  so it never over-promises what this machine's KV budget affords.
+  Gates: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`,
+  `LocalPreflightLifecycleTests`.
 
-**The tally.** `xcodebuild build-for-testing` succeeded; `NemoChonkEngineTests`,
-`NemoChonkMemoryPlanTests`, `NemoChonkPromptTests`, `NemoChonkFormatterTests`,
-`NemoChonkReplyTests`, `NemoChonkToolDialectTests` 180 executed, 1 skipped, 0 failures;
-`LocalContextPolicyTests`, `ToolOutputCapTests`, `NemoChonkEngineTests`,
-`NemoChonkMemoryPlanTests` 38 executed, 1 skipped, 0 failures; 8 cloud/context/KV classes 90
-executed, 0 failures; 8 subagent/server/compaction classes 217 executed, 0 failures.
+**The tally (after the PR #155 review pass).** `xcodebuild build-for-testing` succeeded with
+zero new warnings against the pre-fix baseline (1,679 vs 1,684 warning lines; the three
+`??` non-optional warnings at `CompletionEngine.swift:1184-1186` are gone).
+`Tools/plan_lint.py`: 0 findings on both plans. XCTest (`-parallel-testing-enabled NO`,
+three-part `-only-testing:DynaMoETests/<Class>` identifiers, per-case lines verified):
+`LocalContextPolicyTests` (4), `ToolOutputCapTests` (3), `ProvisionedContextLengthTests` (4),
+`LocalPreflightLifecycleTests` (7), `NemoChonkEngineTests` (25 executed + 1 opt-in skip = 26 cases),
+`NemoChonkMemoryPlanTests` (10), `ServerHardeningLogicTests` (9), `TurnStoreLogicTests` (29),
+`NemoChonkPromptTests` (65), `NemoChonkFormatterTests` (27), `NemoChonkReplyTests` (34),
+`NemoChonkToolDialectTests` (21), `TurnFitLogicTests` (12), `KVCacheProvisioningLogicTests` (16),
+`CloudContextPolicyTests` (24), `CloudCompactionAttemptsTests` (6), `SubagentLoopTests` (77),
+`CloudProfileAddressingTests` (40), `ConcurrentTurnLogicTests` (32), `SubagentPR104ReviewFixesTests` (16),
+`LocalSubagentRelayTests` (2), `AppleFoundationModelServiceTests` (28),
+`DeepSeekV41PromptRenderTests` (11), `DeepSeekV41ChatPromptFormatterTests` (11),
+`ConcurrentTurnIntegrationTests` (11), `AgentRunGuardStateTests` (12), `SubagentRelayWaitTests` (3),
+`DeepSeekV41ContextProvisioningTests` (7), `LocalAgentBackendLogicTests` (25) — 571 distinct cases
+executed (572 including the 1 opt-in skip), 0 failures.
 
 
 ## 5. Verification commands

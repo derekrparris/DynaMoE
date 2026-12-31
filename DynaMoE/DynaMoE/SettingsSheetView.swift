@@ -846,7 +846,7 @@ struct SettingsSheetView: View {
             modelPath: activeModelPath,
             defaultModelId: localModelManager.defaultModelId,
             modelType: modelConfig?.modelType,
-            declaredMaxPositionEmbeddings: modelConfig?.declaredMaxPositionEmbeddings,
+            declaredMaxPositionEmbeddings: modelConfig?.checkpointDeclaredMaxPositionEmbeddings,
             cloudWindowFacts: activeCloudWindowFacts
         )
     }
@@ -899,7 +899,7 @@ struct SettingsSheetView: View {
             let config = localConfig(atPath: activeModelPath) ?? modelConfig
             return ResolvedCeilingRows(
                 rows: KVCacheProvisioning.localMaxOutputTokens(config: config),
-                declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings
+                declaredMaxPositionEmbeddings: config?.checkpointDeclaredMaxPositionEmbeddings
             )
         }
         if let nonLocal = resolveNonLocalMaxOutputCeiling(model: model, fallbackAddress: nil) {
@@ -908,7 +908,7 @@ struct SettingsSheetView: View {
         let config = localConfig(for: model)
         return ResolvedCeilingRows(
             rows: KVCacheProvisioning.localMaxOutputTokens(config: config),
-            declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings
+            declaredMaxPositionEmbeddings: config?.checkpointDeclaredMaxPositionEmbeddings
         )
     }
 
@@ -920,7 +920,7 @@ struct SettingsSheetView: View {
         EditingModelCeilingKey(
             modelId: model.id,
             activeModelPath: activeModelPath,
-            declaredMaxPositionEmbeddings: modelConfig?.declaredMaxPositionEmbeddings,
+            declaredMaxPositionEmbeddings: modelConfig?.checkpointDeclaredMaxPositionEmbeddings,
             cloudWindowFacts: cloudWindowFacts(for: model.id)
                 ?? cloudWindowFacts(for: model.snapshotPath)
         )

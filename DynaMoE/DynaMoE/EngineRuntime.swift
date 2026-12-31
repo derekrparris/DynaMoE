@@ -971,7 +971,9 @@ nonisolated enum KVCacheProvisioning {
     }
 
     static func localCeilingBasis(config: ModelConfig?) -> LocalCeilingBasis {
-        localCeilingBasis(declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings)
+        localCeilingBasis(
+            declaredMaxPositionEmbeddings: config?.checkpointDeclaredMaxPositionEmbeddings
+        )
     }
 
     /// Split out from the config-taking overload because the Settings pane
@@ -1035,7 +1037,8 @@ nonisolated enum KVCacheProvisioning {
         isAgentSession: Bool,
         sessionFloor: Int,
         modelFootprintGB: Double,
-        physicalGB: Double
+        physicalGB: Double,
+        canCompactWithAppleFoundationModel: Bool = false
     ) -> String {
         let affordable = affordableRows == Int.max ? "unbounded" : "\(affordableRows)"
         var reserve = isAgentSession
@@ -1050,12 +1053,17 @@ nonisolated enum KVCacheProvisioning {
         } else {
             request = "Context does not fit: \(promptTokens) prompt tokens leave no generation room in \(provisioned) provisioned KV rows"
         }
-        // The remedy names controls that exist: `/compact` folds older history
-        // into the rolling summary, so "shorten the prompt" on a long agent
-        // transcript has an actual action beside it.
+        // Keep the caller-actionable advice (shorten the prompt/attachments,
+        // lower max_tokens) FIRST: API clients and headless subagents receive
+        // this string verbatim and can do neither `/compact` nor Settings.
+        // `/compact` is named conditionally, only when the on-device model
+        // that local compaction requires is actually available.
+        let compactAdvice = canCompactWithAppleFoundationModel
+            ? " In the DynaMoE app, /compact folds older history when Apple Intelligence is available"
+            : " In the DynaMoE app, folding older history requires Apple Intelligence (or a larger-context model)"
         let remedy = isAgentSession
-            ? " Lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, reduce loaded tools or max_tokens, run /compact to fold older history, or run a smaller model."
-            : " Shorten the prompt or reduce max_tokens, run /compact to fold older history, or run a smaller model."
+            ? " Shorten the prompt or attachments, lower max_tokens, lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, or run a smaller model.\(compactAdvice)."
+            : " Shorten the prompt or attachments, lower max_tokens, or run a smaller model.\(compactAdvice)."
         let budget = String(format: "%.2f", budgetGB)
         let physical = String(format: "%.0f", physicalGB)
         let footprint = String(format: "%.1f", modelFootprintGB)

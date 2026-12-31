@@ -39,9 +39,9 @@ nonisolated public enum NemoChonkContextBudget {
     /// and validates; this is the PROVISIONING floor, not the model's window.
     public static let minimumProvisionedRows = 32_768
 
-    /// The old name, kept for the callers that ask "what is the family's floor"
-    /// (`ModelConfig.nemoChonkBridge` used to publish it as the bridged
-    /// config's whole window). Equal to `minimumProvisionedRows`.
+    /// Deprecated alias for `minimumProvisionedRows` (32,768 is the FLOOR, not
+    /// a ceiling). Kept only for source compatibility with older tests.
+    @available(*, deprecated, renamed: "minimumProvisionedRows")
     public static let provisionedCeilingRows = minimumProvisionedRows
 
     /// The ceiling the launch path provisions against: the policy's row ceiling
@@ -89,8 +89,9 @@ nonisolated public enum NemoChonkContextBudget {
     ///     (doubling), so a growing agent loop pays a handful of re-prefills
     ///     rather than one per step — the same rule DeepSeek V4.1's
     ///     `DeepSeekV41ContextProvisioning.contextLength` uses. A cached graph
-    ///     larger than the need is kept as-is (it is already allocated, and the
-    ///     plan charges what it holds).
+    ///     larger than the need is kept as-is ONLY while it still fits inside
+    ///     `affordable`; a budget drop (or a new vision charge) caps it at
+    ///     `affordable` so the turn never allocates past its memory budget.
     ///
     /// Never above `affordable`, and never below 1.
     public static func provisionedRows(
@@ -108,7 +109,14 @@ nonisolated public enum NemoChonkContextBudget {
         let need = (overflow1 || overflow2) ? Int.max : needed
         let required = min(ceiling, max(floor, need))
         guard let cached, cached > 0 else { return required }
-        guard cached < required else { return cached }
+        // A cached graph's length is only kept up to what THIS turn's budget
+        // affords: `affordable` moves at runtime (an image turn charges the
+        // decoded tower, or the operator lowers the budget mode), and keeping
+        // a 160,000-row cache when the budget now affords 60,000 would allocate
+        // past the plan's own budget. Reusing a smaller graph is still fine --
+        // `cachedNemoChonkDeviceIsUsable` checks `>= contextLength` and a graph
+        // below `required` is grown below.
+        guard cached < required else { return min(ceiling, cached) }
         let doubled = cached > Int.max / 2 ? Int.max : cached * 2
         return min(ceiling, max(required, doubled))
     }

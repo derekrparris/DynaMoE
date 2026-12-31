@@ -1160,21 +1160,28 @@ final class ServerController: ObservableObject {
     }
 
     /// What `/v1/models` advertises as `max_prompt_tokens` for a loaded
-    /// checkpoint: the smaller of the server's cap and the checkpoint's own
-    /// position ceiling, because BOTH refuse a prompt.
+    /// checkpoint: the smallest of the server's cap, the checkpoint's own
+    /// position ceiling, and what this machine's KV budget actually affords
+    /// (`provisionedContextLength`), because ALL THREE refuse a prompt.
     ///
-    /// Mistral 5 Nano is why this exists: its bridged config publishes the
-    /// 32,768-position provisioned ceiling as `max_position_embeddings`, while
-    /// the server's default cap is 262,144, so advertising the cap alone
-    /// invited requests the engine's own preflight then refused with
-    /// `context_length_exceeded`. A disabled cap (`Int.max`) still advertises
-    /// nil (no cap), and a nil unknown context advertises the cap as before.
+    /// `context_length` stays the model's policy ceiling (what the weights
+    /// support), while `max_prompt_tokens` is the promise about what THIS
+    /// server will accept right now. Advertising 262,144 on a machine whose
+    /// KV budget only affords 60,000 rows invited clients to send prompts the
+    /// engine's own preflight then refused with `400 context_length_exceeded`.
+    /// A disabled server cap (`Int.max`) still advertises nil ("no server cap"),
+    /// matching `OpenAIModelList`'s documented contract.
     nonisolated static func advertisedMaxPromptTokens(
-        promptCap: Int, contextLength: Int?
+        promptCap: Int,
+        contextLength: Int?,
+        provisionedContextLength: Int? = nil
     ) -> Int? {
         guard promptCap != Int.max else { return nil }
-        guard let contextLength, contextLength > 0 else { return promptCap }
-        return min(promptCap, contextLength)
+        let bounds = [contextLength, provisionedContextLength]
+            .compactMap { $0 }
+            .filter { $0 > 0 }
+        guard let bound = bounds.min() else { return promptCap }
+        return min(promptCap, bound)
     }
 
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
@@ -1337,6 +1344,7 @@ final class ServerController: ObservableObject {
             let promptCap = ServerController.resolvedMaxPromptTokens
             let contextLength = CompletionEngine.shared.promptModelConfig?
                 .effectiveMaxPositionEmbeddings
+            let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
@@ -1345,7 +1353,8 @@ final class ServerController: ObservableObject {
                             for: info,
                             contextLength: contextLength,
                             maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                                promptCap: promptCap, contextLength: contextLength
+                                promptCap: promptCap, contextLength: contextLength,
+                                provisionedContextLength: provisionedContextLength
                             ),
                             created: Int(now.timeIntervalSince1970)
                         )
@@ -1395,6 +1404,7 @@ final class ServerController: ObservableObject {
             let promptCap = ServerController.resolvedMaxPromptTokens
             let contextLength = CompletionEngine.shared.promptModelConfig?
                 .effectiveMaxPositionEmbeddings
+            let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
             let now = Date()
             switch wire {
             case .openai:
@@ -1403,7 +1413,8 @@ final class ServerController: ObservableObject {
                         for: info,
                         contextLength: contextLength,
                         maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                            promptCap: promptCap, contextLength: contextLength
+                            promptCap: promptCap, contextLength: contextLength,
+                            provisionedContextLength: provisionedContextLength
                         ),
                         created: Int(now.timeIntervalSince1970)
                     ),

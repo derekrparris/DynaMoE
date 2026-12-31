@@ -93,6 +93,21 @@ final class ServerHardeningLogicTests: XCTestCase {
         XCTAssertNil(
             ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: 32_768)
         )
+        // A constrained machine's KV budget lowers `max_prompt_tokens` below
+        // the policy ceiling so `/v1/models` never over-promises what the
+        // engine's preflight will refuse.
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(
+                promptCap: 262_144, contextLength: 262_144, provisionedContextLength: 60_000
+            ),
+            60_000
+        )
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(
+                promptCap: 262_144, contextLength: 262_144, provisionedContextLength: 300_000
+            ),
+            262_144
+        )
     }
 
     func testServerAPIErrorFactoryStatuses() {

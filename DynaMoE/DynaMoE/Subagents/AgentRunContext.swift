@@ -69,19 +69,22 @@ final class AgentRunContext {
         workspaceIsolated: Bool,
         workspaceRepositoryRoot: URL? = nil,
         workspaceBranch: String? = nil,
+        contextWindow: Int? = nil,
         approvalHandler: (@Sendable (AgentApprovalRequest) async -> Bool)?
     ) throws -> AgentRunContext {
         let harness = AgentHarness.makeRunScoped()
         // The operator's Max Tool Output setting, clamped to a share of the
-        // context the loaded model will be provisioned for (the same rule the
-        // chat's own tool loops apply), so a run's tool results cannot take
-        // half of a small model's window.
+        // window of the model serving THIS run (the caller passes the cloud
+        // provider's recorded window for a cloud run, or the local engine's
+        // provisioned context for a local weights run). Nil leaves the setting
+        // untouched -- a cloud run must never be clamped to whatever local
+        // checkpoint happens to sit in `CompletionEngine.shared`.
         let configuredOutputTokens = UserDefaults.standard.object(
             forKey: "dynamoe_max_tool_output_length"
         ) as? Int ?? harness.maxToolOutputLength
         harness.maxToolOutputLength = AgentHarness.effectiveToolOutputTokenBudget(
             configured: configuredOutputTokens,
-            contextWindow: CompletionEngine.shared.provisionedContextLength
+            contextWindow: contextWindow
         )
         try harness.configureRunScope(
             runId: runId,

@@ -524,14 +524,33 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
     /// What a reader can actually DO about a prompt that will not fit, appended
     /// to every local prompt-too-long refusal.
     ///
-    /// "Shorten the prompt" is not an action on a twenty-message agent
-    /// transcript — the prompt is the conversation. The refusals now name the
-    /// controls that exist: `/compact` folds older history into the rolling
-    /// summary (with the on-device system model, or the provider model for a
-    /// cloud conversation), a smaller Max Tool Output keeps each tool result
-    /// from taking half the window, and switching models raises the ceiling.
-    nonisolated static let localPromptTooLongRemedy =
-        " Run /compact to fold older history, lower Max Tool Output in Settings ▸ Agent & Tools, or switch to a model with a larger context."
+    /// Keeps the caller-actionable advice FIRST ("shorten the prompt or the
+    /// attachments, or lower max_tokens"): these errors also reach
+    /// `/v1/chat/completions` and `/v1/messages` clients and headless subagent
+    /// runs, none of which can run `/compact` or open Settings. The in-app
+    /// controls are named as in-app controls, and `/compact` is only promised
+    /// when Apple Intelligence's on-device model is actually available to run
+    /// it (local `/compact` refuses without it). Lowering Max Tool Output is
+    /// described as applying to future tool results, since it cannot shrink
+    /// tool outputs already in the transcript.
+    /// Remedy text for an in-app or server refusal, reading live Apple
+    /// Intelligence availability on the main actor (`launchTurn` is MainActor).
+    static func localPromptTooLongRemedy() -> String {
+        localPromptTooLongRemedy(
+            canCompactWithAppleFoundationModel: AppleFoundationModelService.checkAvailability().isReady
+        )
+    }
+
+    nonisolated static func localPromptTooLongRemedy(
+        canCompactWithAppleFoundationModel: Bool
+    ) -> String {
+        let compactAdvice = canCompactWithAppleFoundationModel
+            ? " In the DynaMoE app, /compact folds older history into a summary."
+            : " In the DynaMoE app, /compact needs Apple Intelligence, which is unavailable on this Mac."
+        return " Shorten the prompt or the attachments, or lower max_tokens."
+            + compactAdvice
+            + " Lowering Max Tool Output in Settings ▸ Agent & Tools caps future tool results, or switch to a model with a larger context."
+    }
 }
 
 // MARK: - Turn Handle

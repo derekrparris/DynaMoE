@@ -212,7 +212,8 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                 messages,
                 overheadCharacters: input.systemPrompt.count
                     + Self.toolSchemaCharacterCount(toolDefinitions),
-                contextWindow: input.contextWindow
+                contextWindow: input.contextWindow,
+                reservedReplyTokens: min(input.sampling.maxTokens, remainingTokens)
             )
 
             let deltaTextId = UUID()
@@ -876,28 +877,52 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// The engine's own context refusal remains the final backstop; this
     /// budget exists so a healthy run never reaches it.
     static let contextCharacterBudget = 160_000
-    /// The share of a known context window the in-loop history may fill before
-    /// it folds, leaving room for the system block, the tool schemas and the
-    /// reply. The default 160,000-character budget is sized for a 128k-262k
-    /// model; a 32,768-position model gets a budget derived from its own window
-    /// so the loop folds BEFORE the engine refuses the prompt.
-    static let contextBudgetShareOfWindow = 0.6
-    /// The smallest history budget the loop will derive: below this, folding
-    /// would thrash on every step with nothing to gain.
+    /// Fallback reply reserve (as a share of the window) when the caller does
+    /// not pass its turn's reply budget explicitly.
+    static let defaultReplyReserveShare = 0.2
+    /// The smallest history budget the loop will derive when the window can
+    /// afford it: below this, folding would thrash on every step with nothing
+    /// to gain. Never allowed to exceed the window's own prompt budget — on a
+    /// small window a 24,000-character floor would exceed the whole window.
     static let minimumContextCharacterBudget = 24_000
+    /// Characters per token, the app's own conservative conversion
+    /// (`AgentHarness.charBudget` = `tokens * 5 / 2`). Using 4 here made
+    /// `0.6 * window * 4` characters equal 96% of the window, leaving 4% for
+    /// the reply.
+    static let charactersPerToken = 2.5
 
-    /// The character budget for a run's history, given the model's context
-    /// window in tokens (nil when unknown).
+    /// The character budget for `overhead + history` in a run's prompt, given
+    /// the model's context window in tokens (nil when unknown) and the reply
+    /// budget the turn will ask for.
     ///
-    /// `characters = tokens * 4` is the app's conservative token estimate;
-    /// `contextBudgetShareOfWindow` of the window leaves the rest for the
-    /// system prompt, tool schemas and the reply. The result is capped by the
-    /// historical 160,000-character budget so a large-window model keeps the
-    /// behaviour every test and measurement was taken against.
-    static func contextCharacterBudget(forContextWindow window: Int?) -> Int {
+    /// The conversion is the app's 2.5 chars/token (`AgentHarness.charBudget`).
+    /// Room for the reply (`reservedReplyTokens`, defaulting to 20% of the
+    /// window, clamped to `[512, window / 2]` tokens so an oversized subagent
+    /// `maxTokens` of 32,768 on a 32,768 window still leaves half the window
+    /// for prompt and half for reply) is subtracted from the window's
+    /// characters FIRST. What remains IS the budget `compactContextIfNeeded`
+    /// compares `overheadCharacters + history` against, so a history inside
+    /// this budget plus its reply reserve fits inside `window` at the app's
+    /// own conversion — before the engine's refusal gate, which
+    /// `HeadlessAgentLoop` has no retry for.
+    ///
+    /// Capped at the historical 160,000 characters (so large-window models
+    /// keep the budget every existing measurement used) and floored at
+    /// `min(minimumContextCharacterBudget, promptBudget)` so the floor never
+    /// exceeds what the window affords.
+    static func contextCharacterBudget(
+        forContextWindow window: Int?,
+        reservedReplyTokens: Int? = nil
+    ) -> Int {
         guard let window, window > 0 else { return contextCharacterBudget }
-        let derived = Int(Double(window) * contextBudgetShareOfWindow) * 4
-        return max(minimumContextCharacterBudget, min(contextCharacterBudget, derived))
+        let windowChars = Int(Double(window) * charactersPerToken)
+        let requestedReserve = reservedReplyTokens ?? Int(Double(window) * defaultReplyReserveShare)
+        let maxReserve = max(512, window / 2)
+        let reserveTokens = min(max(512, requestedReserve), maxReserve)
+        let reserveChars = Int(Double(reserveTokens) * charactersPerToken)
+        let promptBudget = max(0, windowChars - reserveChars)
+        let floor = min(minimumContextCharacterBudget, promptBudget)
+        return max(floor, min(contextCharacterBudget, promptBudget))
     }
 
     private static let agedAssistantTextLimit = 2_000
@@ -927,9 +952,13 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     static func compactContextIfNeeded(
         _ messages: [AgentBackendMessage],
         overheadCharacters: Int = 0,
-        contextWindow: Int? = nil
+        contextWindow: Int? = nil,
+        reservedReplyTokens: Int? = nil
     ) -> [AgentBackendMessage] {
-        let budget = contextCharacterBudget(forContextWindow: contextWindow)
+        let budget = contextCharacterBudget(
+            forContextWindow: contextWindow,
+            reservedReplyTokens: reservedReplyTokens
+        )
         let rawTotal = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         guard rawTotal > budget else { return messages }
 

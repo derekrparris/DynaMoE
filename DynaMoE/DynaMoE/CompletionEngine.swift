@@ -1033,21 +1033,58 @@ public final class CompletionEngine: @unchecked Sendable {
         return summary
     }
 
-    /// The context length this loaded checkpoint's next turn will be provisioned
-    /// for, or nil when nothing is loaded.
+    /// The context length this loaded checkpoint's next TEXT turn will be
+    /// provisioned/refused against, or nil when nothing is loaded (or the
+    /// family cannot be priced exactly).
     ///
     /// This is the number a prompt is REFUSED against, so it is what a caller's
-    /// pre-flight (the chat's local auto-compaction, the header's ceiling) has
-    /// to compare with. It is the same arithmetic `launchTurn` runs -- the
-    /// checkpoint's declared window through the policy ceiling, clamped by the
-    /// machine's KV budget -- resolved for the CURRENT persisted memory settings
-    /// and cached per checkpoint + settings so a per-frame reader does not
-    /// re-run the plan.
+    /// pre-flight (the chat's local auto-compaction, the header's ceiling, the
+    /// tool-output cap) compares with. Each family is priced through the SAME
+    /// plan/provisioning rule `launchTurn` uses — never a generic formula
+    /// applied to a family that does not run on the generic KV cache:
     ///
-    /// The answer is the AFFORDABLE length, not the ceiling: on a small machine
-    /// a 262,144-position ceiling still provisions less, and telling the UI (or
-    /// the pre-flight) the ceiling would compact too late.
+    ///   * **Mistral 5 Nano (NemoChonk):** `NemoChonkMemoryPlan.affordableContextLength`
+    ///     inside `NemoChonkContextBudget.policyCeilingRows`, charging the host
+    ///     decoded-matrix cache when the device graph is off/unavailable
+    ///     (`dynamoe_nemochonk_device_off` or no Metal device). `launchTurn`
+    ///     provisions `provisionedRows(...)` which is always `>= min(affordable,
+    ///     prompt + 1)` and refuses iff `prompt >= contextLength`, so a prompt
+    ///     is refused iff `prompt >= affordableContextLength`. Vision turns
+    ///     also charge `visionDecodedBytes` — pass `includesVision: true` to
+    ///     `provisionedContextLength(includesVision:)` for those.
+    ///   * **Inkling 2:** `Inkling2MemoryPlan.affordableContextLength` at
+    ///     `Inkling2Config.maxPositionEmbeddings` (which honors `model_max_length`,
+    ///     1,048,576 on the published checkpoint) with `Inkling2KVStorage` from
+    ///     `dynamoe_inkling_kv_storage` and the catalog's `denseWeightBytes`.
+    ///     `launchTurn` refuses iff `prompt >= contextLength` at exactly this
+    ///     `contextLength` (`Inkling2Preflight.check`).
+    ///   * **DeepSeek V4.1:** `DeepSeekV41Config.maxPositionEmbeddings`. DeepSeek
+    ///     does NOT price its cache through `KVCacheProvisioning.budgetGB` (its
+    ///     Engram tables stream from SSD and are never resident, and its latent
+    ///     cache is tiny): `launchTurn` provisions
+    ///     `DeepSeekV41ContextProvisioning.contextLength(needed: min(cap, maxTokens
+    ///     + prompt + 1), cached:..., cap: cap)`, which is always `>= min(cap,
+    ///     prompt + 1)`, and `DeepSeekV41TurnRunner` refuses iff `prompt > limit`.
+    ///     So a prompt is refused iff `prompt > cap`.
+    ///   * **Generic:** `min(affordableSeqLen, policyMaxRows)` through
+    ///     `KVCacheProvisioning.turnFit`'s own geometry, with Ling's FP16 KV
+    ///     override, Gemma 4's FP8 pipeline fallback and sliding-ring slot
+    ///     flags, and the streamed resident footprint (dense backbone +
+    ///     resident experts, never streamed weights). `launchTurn` refuses iff
+    ///     `provisioned - prompt < 64`, which for `maxTokens >= 1` is exactly
+    ///     `prompt > min(affordable, policyMaxRows) - 64`.
+    ///
+    /// Nil when nothing is loaded or a family's config/catalog cannot be read:
+    /// the caller then has no window and must not guess one.
     public var provisionedContextLength: Int? {
+        provisionedContextLength(includesVision: false)
+    }
+
+    /// The context length the next local turn will be provisioned/refused
+    /// against, pricing vision-decoded weights when the turn carries images
+    /// (`includesVision: true` for a NemoChonk turn with attachments or carried
+    /// image spans; ignored by families whose window does not depend on it).
+    public func provisionedContextLength(includesVision: Bool) -> Int? {
         stateLock.lock()
         let config = modelConfig
         let loadedSummary = summary
@@ -1057,23 +1094,37 @@ public final class CompletionEngine: @unchecked Sendable {
         stateLock.unlock()
         guard let config, let loadedSummary else { return nil }
         let memory = TurnMemorySettings.persisted()
-        // Keyed on everything the answer depends on: the loaded checkpoint (its
-        // path and the tensor count, which changes with the model) and the
-        // memory settings. The header reads this per body pass, and the plan
-        // build plus binary search is not something to redo per streamed frame.
+        let defaults = UserDefaults.standard
+        let nemoDeviceDisabled = defaults.bool(forKey: Self.nemoChonkDeviceOffKey)
+            || MTLCreateSystemDefaultDevice() == nil
+        let inklingStorageRaw = defaults.string(forKey: "dynamoe_inkling_kv_storage") ?? ""
+        // Resident expert bytes move as the working set fills; bucket them so
+        // a per-frame header read does not re-run the plan on every expert
+        // admission, while a real working-set change still invalidates.
+        let residentExpertBytes = WorkingSetManager.shared.residentExpertBytesTotal
+        let residentExpertBucket = residentExpertBytes / (256 * 1_024 * 1_024)
         let key = ProvisionedContextKey(
             path: path,
             tensorCount: loadedSummary.tensorCount,
+            sizeGb: loadedSummary.sizeGb,
             executionMode: memory.executionMode.rawValue,
             budgetMode: memory.budgetMode.rawValue,
-            kvPrecision: memory.kvPrecision.rawValue
+            kvPrecision: memory.kvPrecision.rawValue,
+            includesVision: includesVision,
+            nemoDeviceDisabled: nemoDeviceDisabled,
+            inklingStorage: inklingStorageRaw,
+            residentExpertBucket: residentExpertBucket
         )
         if cachedKey == key { return cachedValue }
         let resolved = Self.provisionedContextLength(
             config: config,
             summary: loadedSummary,
             modelPath: path,
-            memory: memory
+            memory: memory,
+            includesVision: includesVision,
+            defaults: defaults,
+            nemoDeviceDisabled: nemoDeviceDisabled,
+            residentExpertBytes: residentExpertBytes
         )
         stateLock.lock()
         cachedProvisionedContextKey = key
@@ -1086,9 +1137,14 @@ public final class CompletionEngine: @unchecked Sendable {
     struct ProvisionedContextKey: Equatable {
         var path: String?
         var tensorCount: UInt32
+        var sizeGb: Double
         var executionMode: String
         var budgetMode: String
         var kvPrecision: String
+        var includesVision: Bool
+        var nemoDeviceDisabled: Bool
+        var inklingStorage: String
+        var residentExpertBucket: UInt64
     }
 
     /// The last resolved provisioned context and the inputs it was resolved
@@ -1096,43 +1152,93 @@ public final class CompletionEngine: @unchecked Sendable {
     private var cachedProvisionedContextKey: ProvisionedContextKey?
     private var cachedProvisionedContextValue: Int?
 
-    /// Pure form of `provisionedContextLength`, for the gates and the tests.
-    ///
-    /// Mirrors the launch path's budget arithmetic:
-    ///   * the ceiling is `KVCacheProvisioning.policyMaxRows` -- the
-    ///     checkpoint's declared window clamped to the policy's 262,144
-    ///     absolute maximum, never below its 32,768 floor -- which is the
-    ///     number every local family is refused against;
-    ///   * the budget is `KVCacheProvisioning.budgetGB` with the checkpoint's
-    ///     own resident footprint, resolved against the persisted memory
-    ///     execution mode exactly as `launchTurn` resolves it;
-    ///   * what the budget affords is the family's own answer: Mistral 5 Nano
-    ///     prices its sparse K/V rows through `NemoChonkMemoryPlan`, every
-    ///     other family through `KVCacheProvisioning.affordableSeqLen` on its
-    ///     KV geometry.
-    ///
-    /// Nil when the checkpoint cannot be priced at all (a NemoChonk snapshot
-    /// with no readable `params.json`): the caller then has no window and must
-    /// not guess one.
+    /// Effective KV precision and sliding-ring layout for the generic path,
+    /// mirroring `launchTurn`'s overrides (Ling forces FP16; Gemma 4 falls back
+    /// from FP8 to FP16 when `store_kv_cache_gemma_fp8` is missing, and prices
+    /// sliding layers as `window + slack` ring slots).
+    struct GenericKVLayout: Equatable {
+        var precision: KVCachePrecision
+        var slidingSlotFlags: [Bool]?
+        var slidingRingLen: Int
+        var actualLayers: Int
+        var totalLoops: Int
+        var numKvHeads: Int
+        var headDim: Int
+    }
+
+    static func genericKVLayout(
+        config: ModelConfig,
+        summary: ModelSummary,
+        requestedPrecision: KVCachePrecision,
+        gemmaFP8Available: Bool
+    ) -> GenericKVLayout {
+        var kvPrec = requestedPrecision
+        if config.isLingModel && kvPrec != .fp16 {
+            kvPrec = .fp16
+        }
+        if config.isGemma4Model && kvPrec == .fp8 && !gemmaFP8Available {
+            kvPrec = .fp16
+        }
+        let totalLoops = max(1, config.effectiveNumLoops)
+        let numKvHeads = config.effectiveNumKeyValueHeads
+        let headDim = config.effectiveHeadDim
+        let totalModelLayers = summary.layerCount > 0
+            ? Int(summary.layerCount) : config.effectiveNumHiddenLayers
+        let actualLayers = max(1, totalModelLayers)
+        let layerAttnTypes = config.resolveLayerAttentionTypes(totalLayers: actualLayers)
+        let gemmaSlidingWindow = Int(config.effectiveSlidingWindow ?? 0)
+        let gemmaRingSlack = max(gemmaPrefillChunkCap, 16)
+        let isGemma4Ring = config.isGemma4Model && gemmaSlidingWindow > 0
+        let gemmaSlidingRingLen = isGemma4Ring ? (gemmaSlidingWindow + gemmaRingSlack) : 0
+        var gemmaSlidingSlotFlags: [Bool]? = nil
+        if isGemma4Ring {
+            var flags = [Bool](repeating: false, count: max(1, totalLoops) * actualLayers)
+            var fullCount = 0
+            for l in 0..<actualLayers where l < layerAttnTypes.count {
+                guard layerAttnTypes[l] == .fullAttention else { continue }
+                for loopIdx in 0..<max(1, totalLoops) {
+                    let slot = (loopIdx * actualLayers) + fullCount
+                    if slot < flags.count {
+                        flags[slot] = config.isSlidingAttentionLayer(at: l)
+                    }
+                }
+                fullCount += 1
+            }
+            gemmaSlidingSlotFlags = flags
+        }
+        return GenericKVLayout(
+            precision: kvPrec,
+            slidingSlotFlags: gemmaSlidingSlotFlags,
+            slidingRingLen: gemmaSlidingRingLen,
+            actualLayers: actualLayers,
+            totalLoops: totalLoops,
+            numKvHeads: numKvHeads,
+            headDim: headDim
+        )
+    }
+
+    /// Pure form of `provisionedContextLength(includesVision:)`, for the gates
+    /// and the tests. Mirrors `launchTurn`'s per-family provisioning rule (see
+    /// the property's doc for the exact refusal equivalence of each family).
     static func provisionedContextLength(
         config: ModelConfig,
         summary: ModelSummary,
         modelPath: String?,
-        memory: TurnMemorySettings
+        memory: TurnMemorySettings,
+        includesVision: Bool = false,
+        defaults: UserDefaults = .standard,
+        nemoDeviceDisabled: Bool? = nil,
+        residentExpertBytes: UInt64? = nil,
+        physicalGB: Double = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824,
+        gemmaFP8Available: Bool? = nil
     ) -> Int? {
-        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-        let ceiling = KVCacheProvisioning.policyMaxRows(config: config)
         if config.isNemoChonkModel {
-            guard let modelPath else { return nil }
-            let nemoConfig: NemoChonkConfig
-            do {
-                nemoConfig = try NemoChonkConfig.decode(
-                    contentsOf: URL(fileURLWithPath: modelPath)
-                        .appendingPathComponent("params.json")
-                )
-            } catch {
-                return nil
-            }
+            guard let modelPath,
+                  let nemoConfig = try? NemoChonkConfig.decode(
+                      contentsOf: URL(fileURLWithPath: modelPath)
+                          .appendingPathComponent("params.json")
+                  )
+            else { return nil }
             let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
             let denseGB = Double(NemoChonkContextBudget.denseWeightBytes(
                 catalog: catalog, config: nemoConfig
@@ -1145,14 +1251,66 @@ public final class CompletionEngine: @unchecked Sendable {
                 physicalGB: physicalGB, modelFootprintGB: denseGB,
                 budgetMode: budgetMode, residentFootprintGB: denseGB
             )
+            let deviceDisabled = nemoDeviceDisabled
+                ?? (defaults.bool(forKey: Self.nemoChonkDeviceOffKey)
+                    || MTLCreateSystemDefaultDevice() == nil)
+            let hostMatrixCacheBytes = deviceDisabled
+                ? NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit : 0
+            let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: config)
             let plan = NemoChonkMemoryPlan.make(
                 config: nemoConfig, catalog: catalog,
-                contextLength: min(ceiling, nemoConfig.maxPositionEmbeddings)
+                contextLength: min(policyCeiling, nemoConfig.maxPositionEmbeddings),
+                hostMatrixCacheBytes: hostMatrixCacheBytes,
+                includesVisionDecodedWeights: includesVision
             )
-            return plan.affordableContextLength(budgetGB: budgetGB)
+            return max(1, plan.affordableContextLength(budgetGB: budgetGB))
         }
-        // Generic local path: the same ceiling and budget `launchTurn` reads,
-        // priced through the same KV geometry.
+
+        if config.isInkling2Model {
+            guard let modelPath,
+                  let inklingConfig = try? Inkling2Config.decode(
+                      contentsOf: URL(fileURLWithPath: modelPath)
+                          .appendingPathComponent("config.json")
+                  )
+            else { return nil }
+            let catalog = Inkling2WeightCatalog(
+                mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+                layerCount: inklingConfig.numHiddenLayers
+            )
+            let storage = Inkling2KVStorage(
+                rawValue: defaults.string(forKey: "dynamoe_inkling_kv_storage") ?? ""
+            ) ?? .float32
+            let plan = Inkling2MemoryPlan.make(
+                config: inklingConfig, catalog: catalog,
+                contextLength: inklingConfig.maxPositionEmbeddings,
+                kvElementBytes: storage.bytesPerElement,
+                kvScaleBytesPerHead: storage.scaleBytesPerHead
+            )
+            let denseGB = Double(plan.denseWeightBytes) / 1_073_741_824
+            let effectiveMode = memory.executionMode.resolveEffectiveMode(modelFootprintGB: denseGB)
+            let budgetMode: MemoryBudgetMode =
+                (effectiveMode == .residentRAM || memory.budgetMode == .unrestricted)
+                ? .unrestricted : memory.budgetMode
+            let budgetGB = KVCacheProvisioning.budgetGB(
+                physicalGB: physicalGB, modelFootprintGB: denseGB,
+                budgetMode: budgetMode, residentFootprintGB: denseGB
+            )
+            return max(1, plan.affordableContextLength(budgetGB: budgetGB))
+        }
+
+        if config.isDeepSeekV41Model {
+            guard let modelPath,
+                  let dsConfig = try? DeepSeekV41Config.decode(
+                      contentsOf: URL(fileURLWithPath: modelPath)
+                          .appendingPathComponent("config.json")
+                  )
+            else { return nil }
+            return max(1, dsConfig.maxPositionEmbeddings)
+        }
+
+        // Generic local path: the same ceiling, KV overrides, ring layout and
+        // budget `launchTurn`'s `turnFit` reads.
+        let ceiling = KVCacheProvisioning.policyMaxRows(config: config)
         let modelFootprintGB = summary.sizeGb
         let effectiveMode = memory.executionMode.resolveEffectiveMode(
             modelFootprintGB: modelFootprintGB
@@ -1160,15 +1318,13 @@ public final class CompletionEngine: @unchecked Sendable {
         let budgetMode: MemoryBudgetMode =
             (effectiveMode == .residentRAM || memory.budgetMode == .unrestricted)
             ? .unrestricted : memory.budgetMode
-        // A streamed model is charged for what it holds (dense backbone plus
-        // the resident experts), not for its file size — the same rule
-        // `launchTurn` applies before calling `budgetGB`.
         let residentFootprintGB: Double? = effectiveMode == .dynamicStreaming
             ? min(
                 modelFootprintGB,
                 streamedResidentFootprintGB(
                     summary: summary,
-                    residentExpertBytes: WorkingSetManager.shared.residentExpertBytesTotal
+                    residentExpertBytes: residentExpertBytes
+                        ?? WorkingSetManager.shared.residentExpertBytesTotal
                 )
             )
             : nil
@@ -1178,20 +1334,34 @@ public final class CompletionEngine: @unchecked Sendable {
             budgetMode: budgetMode,
             residentFootprintGB: residentFootprintGB
         )
+        let fp8Available = gemmaFP8Available ?? Self.gemmaFP8StoreKernelAvailable()
+        let layout = genericKVLayout(
+            config: config, summary: summary,
+            requestedPrecision: memory.kvPrecision,
+            gemmaFP8Available: fp8Available
+        )
         let geometry = KVCacheProvisioning.geometry(
             config: config,
-            actualLayers: max(1, Int(summary.layerCount)),
-            totalLoops: max(1, config.effectiveNumLoops ?? 1),
-            numKvHeads: config.effectiveNumKeyValueHeads ?? 8,
-            headDim: config.effectiveHeadDim ?? 128,
-            precision: memory.kvPrecision,
-            slidingSlotFlags: nil,
-            slidingRingLen: 0
+            actualLayers: layout.actualLayers,
+            totalLoops: layout.totalLoops,
+            numKvHeads: layout.numKvHeads,
+            headDim: layout.headDim,
+            precision: layout.precision,
+            slidingSlotFlags: layout.slidingSlotFlags,
+            slidingRingLen: layout.slidingRingLen
         )
         let affordable = KVCacheProvisioning.affordableSeqLen(
             geometry: geometry, budgetGB: budgetGB
         )
-        return min(ceiling, affordable)
+        return max(1, min(ceiling, affordable))
+    }
+
+    /// Whether `store_kv_cache_gemma_fp8` exists in the default Metal library,
+    /// matching `launchTurn`'s `storeKvGemmaFP8Pipeline != nil` check.
+    static func gemmaFP8StoreKernelAvailable() -> Bool {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary() else { return false }
+        return library.makeFunction(name: "store_kv_cache_gemma_fp8") != nil
     }
 
     /// Claims the single-flight generation slot for a caller that is about to spend
@@ -1551,7 +1721,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 throw CompletionLaunchError.promptTooLong(
                     "⚠️ Inkling 2 needs \(prompt) positions for this prompt but its "
                         + "cache was provisioned for \(available)."
-                        + CompletionLaunchError.localPromptTooLongRemedy
+                        + CompletionLaunchError.localPromptTooLongRemedy()
                 )
             } catch {
                 // `check` reports only the prompt-length case today; anything a
@@ -2748,13 +2918,12 @@ public final class CompletionEngine: @unchecked Sendable {
                 physicalGB: physicalGB, modelFootprintGB: denseGB,
                 budgetMode: budgetMode, residentFootprintGB: denseGB
             )
-            // The provisioned ceiling is the family's own (32,768), not the
-            // checkpoint's 1,048,576 declaration: `policyMaxRows` clamps a
-            // declared 1M to 262,144, and a 262,144-position plan allocates
-            // 5.37 GB of sparse K/V rows eagerly (8 sparse blocks x (2 x 256 +
-            // 128) x 262,144 x 4 B) for a 10-token prompt. The bridge publishes
-            // the same number, so the Settings slider, the policy ceiling and
-            // this plan all agree.
+            // The policy ceiling is the checkpoint's declared window through
+            // `policyMaxRows` (262,144 on the published 1,048,576 declaration),
+            // never below the 32,768 floor. It is a CEILING, not a provision:
+            // `provisionedRows` below allocates the 32,768 floor (671 MB) until
+            // a prompt actually needs more, so a 10-token prompt never pays
+            // for 5.37 GB of eager sparse K/V rows.
             let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: modelConfig)
             // The plan is the ONE place the budget arithmetic lives: it charges
             // the fixed state, the converted MXFP8 buffers and the growing
@@ -2828,7 +2997,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its "
                             + "cache was provisioned for \(available) positions and the last one "
                             + "is reserved for the first sampled token."
-                            + CompletionLaunchError.localPromptTooLongRemedy
+                            + CompletionLaunchError.localPromptTooLongRemedy()
                     )
                 } catch NemoChonkPreflightError.emptyPrompt {
                     throw CompletionLaunchError.engineNotReady(
@@ -2852,16 +3021,27 @@ public final class CompletionEngine: @unchecked Sendable {
             // `dynamoe_nemochonk_device_off` after one device turn used to keep
             // serving the cached device graph while the plan charged the host
             // matrix cache the device never allocates.
-            let cached = cachedNemoChonkDevice
-            if Self.cachedNemoChonkDeviceIsUsable(
-                deviceDisabled: nemoDeviceDisabled,
-                cachedPath: cached?.path,
-                cachedContextLength: cached?.contextLength ?? -1,
-                snapshotPath: snapshotDir.path,
-                contextLength: contextLength
-            ) {
-                deviceForward = cached?.forward
+            //
+            // When the cached graph CANNOT serve this turn (its length is too
+            // small, the checkpoint changed, or device is off), drop the
+            // engine's reference to it HERE, before the replacement graph and
+            // its arena are allocated, and do not bind it to a local `let`
+            // whose scope outlives the build. Otherwise the old graph's KV
+            // buffers, ~6.4 GiB arena and ~2.3 GiB converted BF16 weights stay
+            // resident alongside the new graph's -- roughly 10 GiB above what
+            // `plan` budgeted on every geometric growth step.
+            if let cached = cachedNemoChonkDevice,
+               Self.cachedNemoChonkDeviceIsUsable(
+                   deviceDisabled: nemoDeviceDisabled,
+                   cachedPath: cached.path,
+                   cachedContextLength: cached.contextLength,
+                   snapshotPath: snapshotDir.path,
+                   contextLength: contextLength
+               ) {
+                deviceForward = cached.forward
                 nemoChonkDeviceHalfStatus = "cached"
+            } else {
+                cachedNemoChonkDevice = nil
             }
             stateLock.unlock()
             if deviceForward == nil,
@@ -3008,11 +3188,22 @@ public final class CompletionEngine: @unchecked Sendable {
                     hostMatrixCacheBytes: nemoHostMatrixCacheBytes,
                     includesVisionDecodedWeights: nemoHasImages
                 )
+                // Only a cached HOST forward's length may carry into the host
+                // re-plan. `cachedContextLength` above was captured from the
+                // device graph (or an earlier host graph) before the device
+                // build; feeding a discarded device graph's 131,072 rows into
+                // this call would keep a tiny prompt on a 131,072-row host
+                // cache instead of the 32,768 floor.
+                stateLock.lock()
+                let reusableHostContextLength = cachedNemoChonkForward.flatMap {
+                    $0.path == snapshotDir.path ? $0.contextLength : nil
+                }
+                stateLock.unlock()
                 contextLength = NemoChonkContextBudget.provisionedRows(
                     promptTokens: nemoPricedPromptTokens,
                     requestedReplyTokens: request.sampling.maxTokens,
                     affordable: ceilingPlan.affordableContextLength(budgetGB: budgetGB),
-                    cached: cachedContextLength
+                    cached: reusableHostContextLength
                 )
                 plan = contextLength == ceilingPlan.contextLength
                     ? ceilingPlan

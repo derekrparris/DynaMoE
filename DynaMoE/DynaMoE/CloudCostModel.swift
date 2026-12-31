@@ -392,37 +392,46 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     }
 }
 
-/// How much of a LOCAL checkpoint's provisioned context may be used before the
-/// next step compacts first.
+/// When a LOCAL weights turn compacts its history before launching, and how
+/// large a reply budget it asks for.
 ///
-/// The cloud path has had a pre-flight since #96: a prompt plus its reply
-/// reserve that would not fit the model's recorded window compacts older
-/// history before spending the request. The local weights path had NONE -- it
-/// built the prompt, encoded it and launched, and the engine refused one
-/// position past its provisioned cache. On a 32,768-position provision that was
-/// a wall a 20-message agent transcript hit with no way out: the refusal landed
-/// in the assistant bubble and every later send re-rendered the same prompt.
+/// The local rule is NOT `CloudContextPolicy.shouldCompact`. A cloud provider
+/// rejects `prompt + max_tokens > window`, so the cloud pre-flight reserves the
+/// whole reply budget. Every LOCAL family clamps the reply budget instead and
+/// refuses only on the PROMPT's own length:
 ///
-/// This is the local counterpart of `CloudContextPolicy.shouldCompact`, and it
-/// deliberately keeps the same threshold shape so a local conversation and a
-/// cloud one compact at the same share of their window:
+///   * NemoChonk (`NemoChonkPreflight.check`) and Inkling 2
+///     (`Inkling2Preflight.check`) refuse iff `prompt >= contextLength` and
+///     return `min(requestedReply, contextLength - prompt)` otherwise;
+///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) refuses iff `prompt > limit` and
+///     caps generation at `limit - prompt - 1`;
+///   * the generic path (`KVCacheProvisioning.turnFit`) refuses iff
+///     `provisioned - prompt < 64` (`minimumPromptSlack`) and returns
+///     `.maxTokensReduced` otherwise.
 ///
-///   * the reserve is the turn's reply budget, so the threshold is
-///     `window - reservedTokens` -- a prompt that fits the window but leaves no
-///     room to answer is not a prompt that fits;
-///   * a zero reserve (no reply budget asked for) keeps the 80% safety margin,
-///     because the estimate itself has error;
-///   * a reply budget as large as the whole window can never be made to fit by
-///     summarizing, so it answers false and the caller clamps the budget
-///     instead (`CloudContextPolicy.replyBudgetResolution` is the cloud form).
+/// So a prompt in `[window - reserve, window)` is one the engine RUNS with a
+/// shorter reply -- compacting it would delete verbatim history the turn did
+/// not need to lose. The trigger here is therefore the family's own refusal
+/// condition with a minimum reply floor:
 ///
-/// `window` is the length the engine will PROVISION for this turn, not the
-/// checkpoint's declared window: on a small machine the memory budget answers
-/// less, and a pre-flight comparing against the ceiling would compact too late.
+///   * `minimumReplyFloor` (64 tokens, matching `turnFit`'s
+///     `minimumPromptSlack`) is left for a reply: a prompt with fewer than 64
+///     positions left (`promptTokens > window - minimumReplyFloor`) compacts
+///     before launch; any prompt the engine would accept with at least 64
+///     positions of reply room does NOT compact.
+///   * `reservedTokens` (`max_tokens`) NEVER triggers compaction on its own and
+///     NEVER disables compaction: `reservedTokens >= window` is simply clamped
+///     by `effectiveReplyTokens` to what fits beside the prompt, exactly as the
+///     engines themselves clamp it.
+///
+/// `window` is the context length the engine will provision/refuse against for
+/// this family (`CompletionEngine.provisionedContextLength`), not the
+/// checkpoint's declared window.
 public nonisolated enum LocalContextPolicy {
-    /// Share of the provisioned context a prompt may reach with no reply
-    /// reserve. The same 0.8 `CloudContextPolicy.autoCompactFraction` uses.
-    public static let autoCompactFraction = CloudContextPolicy.autoCompactFraction
+    /// Minimum positions left for a reply before a prompt is treated as not
+    /// fitting. Matches `KVCacheProvisioning.turnFit`'s `minimumPromptSlack`
+    /// (64 rows) and leaves NemoChonk / Inkling 2 / DeepSeek a real reply.
+    public static let minimumReplyFloor = 64
 
     /// Below this a "context" is a units mistake, not a context size.
     public static let minimumPlausibleContext = 1_024
@@ -441,20 +450,40 @@ public nonisolated enum LocalContextPolicy {
         return provisioned
     }
 
-    /// Whether a prompt of `promptTokens` plus a reply reserve of
-    /// `reservedTokens` would crowd a window of `window`.
+    /// Whether a prompt of `promptTokens` leaves too little room in `window`
+    /// for the local engine to accept it with a minimal reply.
+    ///
+    /// `reservedTokens` is deliberately NOT part of the condition: a local
+    /// engine clamps an oversized reply budget rather than refusing the prompt
+    /// for it, so `prompt + reservedTokens > window` is never by itself a
+    /// reason to compact, and `reservedTokens >= window` never disables
+    /// compaction.
     public static func shouldCompact(
         promptTokens: Int,
         window: Int?,
-        reservedTokens: Int
+        reservedTokens: Int = 0
     ) -> Bool {
         guard let window, window >= minimumPlausibleContext else { return false }
-        let prompt = Double(max(0, promptTokens))
-        let reserve = Double(max(0, reservedTokens))
-        // Compaction cannot make room for a reply larger than the window.
-        guard reserve < Double(window) else { return false }
-        if reserve == 0 { return prompt >= Double(window) * autoCompactFraction }
-        return prompt + reserve > Double(window)
+        let prompt = max(0, promptTokens)
+        // Overflow-safe form of `prompt + minimumReplyFloor > window`.
+        return prompt > window - minimumReplyFloor
+    }
+
+    /// The reply budget a local turn should actually request given its prompt
+    /// and the window it will be refused against: the requested budget clamped
+    /// to the positions left after the prompt (and never below 1 when the
+    /// prompt fits at all). This is what keeps `max_tokens` from being an
+    /// unbounded number in the request even though the engine also clamps it.
+    public static func effectiveReplyTokens(
+        requested: Int,
+        promptTokens: Int,
+        window: Int?
+    ) -> Int {
+        let wanted = max(1, requested)
+        guard let window, window > 0 else { return wanted }
+        let headroom = window - max(0, promptTokens) - 1
+        guard headroom >= 1 else { return 1 }
+        return min(wanted, headroom)
     }
 }
 

@@ -53,7 +53,9 @@ final class NemoChonkEngineTests: XCTestCase {
 
     /// The bridged `ModelConfig` the app sees for this family: no `config.json`
     /// exists, so `ModelConfig.nemoChonkBridge` synthesizes one from
-    /// `params.json` (including the 32,768-position provisioning ceiling).
+    /// `params.json` (publishing the 262,144 policy ceiling as
+    /// `max_position_embeddings` and keeping 1,048,576 in
+    /// `checkpointDeclaredMaxPositionEmbeddings`).
     private func bridgedConfig() throws -> ModelConfig {
         let snapshot = try publishedSnapshot()
         return try XCTUnwrap(ModelConfig.nemoChonkBridge(snapshot))
@@ -190,16 +192,22 @@ final class NemoChonkEngineTests: XCTestCase {
         let provisioned = try XCTUnwrap(CompletionEngine.provisionedContextLength(
             config: config, summary: summary, modelPath: snapshot.path, memory: memory
         ))
-        // The policy ceiling is 262,144 and the plan's budget for this machine
-        // affords at least the 32,768 floor; on a machine with room it affords
-        // far more, which is what the old flat constant prevented.
-        XCTAssertGreaterThanOrEqual(provisioned, NemoChonkContextBudget.minimumProvisionedRows)
+        // `provisionedRows` caps the floor by `affordable`, and on a 16 GB Mac
+        // `budgetGB` bottoms out at 0.25 GB (less than the ~2.33 GiB of fixed
+        // state + converted weights), where `affordableContextLength` returns 1.
+        // Gate the `>= 32,768` assertion on a machine whose budget affords the
+        // floor (>= 24 GB physical RAM, like the `>= 64` guard below).
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        if physicalGB >= 24 {
+            XCTAssertGreaterThanOrEqual(provisioned, NemoChonkContextBudget.minimumProvisionedRows)
+        } else {
+            XCTAssertGreaterThanOrEqual(provisioned, 1)
+        }
         XCTAssertLessThanOrEqual(
             provisioned, KVCacheProvisioning.absoluteMaxProvisionedRows
         )
         // The 32,768 floor is a FLOOR: a machine whose budget affords more
         // provisions more, and the 43,933-position prompt of #152 is inside it.
-        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         if physicalGB >= 64 {
             XCTAssertGreaterThan(
                 provisioned, 43_933,
@@ -209,6 +217,82 @@ final class NemoChonkEngineTests: XCTestCase {
                 promptTokens: 26_982, window: provisioned, reservedTokens: 8_192
             ), "the 26,982-token prompt the odometer showed must not be pre-compacted")
         }
+    }
+
+    /// `provisionedContextLength` prices NemoChonk with the SAME host matrix
+    /// cache and vision-decoded weight charges `launchTurn` uses: a host turn
+    /// (`dynamoe_nemochonk_device_off` or no Metal) charges up to 24 GiB of host
+    /// matrix cache, and a turn carrying images charges `visionDecodedBytes`.
+    /// Omitting them overstated the window on constrained machines.
+    func testProvisionedContextLengthPricesHostCacheAndVisionCharges() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let nemoConfig = try publishedConfig()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try engine.getSummary()
+        defer { withExtendedLifetime(engine) {} }
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        // Pick `budgetGB` directly (and pass the matching `physicalGB` with
+        // `.unrestricted` so `KVCacheProvisioning.budgetGB` reproduces it):
+        // `budgetGB = fixedBytes(device, positions: 100_000) + 0.5 GB`, which
+        // sits strictly between the device text plan's fixed cost and the
+        // 262,144 ceiling, so the extra host-cache / vision terms provably
+        // lower `affordableContextLength` without flooring at 1.
+        let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: config)
+        let ceilingContext = min(policyCeiling, nemoConfig.maxPositionEmbeddings)
+        let probePlan = NemoChonkMemoryPlan.make(
+            config: nemoConfig, catalog: catalog, contextLength: ceilingContext,
+            hostMatrixCacheBytes: 0, includesVisionDecodedWeights: false
+        )
+        // `affordableContextLength` compares `fixedBytes - denseWeightBytes`
+        // against `budgetGB` (which already had dense weights subtracted).
+        let nonDenseFixed = probePlan.fixedBytes(positions: 100_000) - probePlan.denseWeightBytes
+        let targetBudgetGB = Double(nonDenseFixed) / 1_073_741_824 + 0.5
+        let denseGB = Double(probePlan.denseWeightBytes) / 1_073_741_824
+        // `budgetGB = max(0.25, physicalGB * 0.75 - denseGB - 2.5)` for `.unrestricted`.
+        let physicalGB = (targetBudgetGB + denseGB + 2.5) / 0.75
+        let budgetGB = KVCacheProvisioning.budgetGB(
+            physicalGB: physicalGB, modelFootprintGB: denseGB,
+            budgetMode: .unrestricted, residentFootprintGB: denseGB
+        )
+        let unrestrictedMemory = TurnMemorySettings(
+            executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp16
+        )
+
+        let deviceWindow = try XCTUnwrap(CompletionEngine.provisionedContextLength(
+            config: config, summary: summary, modelPath: snapshot.path, memory: unrestrictedMemory,
+            includesVision: false, nemoDeviceDisabled: false, physicalGB: physicalGB
+        ))
+        let hostWindow = try XCTUnwrap(CompletionEngine.provisionedContextLength(
+            config: config, summary: summary, modelPath: snapshot.path, memory: unrestrictedMemory,
+            includesVision: false, nemoDeviceDisabled: true, physicalGB: physicalGB
+        ))
+        let visionWindow = try XCTUnwrap(CompletionEngine.provisionedContextLength(
+            config: config, summary: summary, modelPath: snapshot.path, memory: unrestrictedMemory,
+            includesVision: true, nemoDeviceDisabled: false, physicalGB: physicalGB
+        ))
+
+        let expectedDevice = NemoChonkMemoryPlan.make(
+            config: nemoConfig, catalog: catalog, contextLength: ceilingContext,
+            hostMatrixCacheBytes: 0, includesVisionDecodedWeights: false
+        ).affordableContextLength(budgetGB: budgetGB)
+        let expectedHost = NemoChonkMemoryPlan.make(
+            config: nemoConfig, catalog: catalog, contextLength: ceilingContext,
+            hostMatrixCacheBytes: NemoChonkSnapshotWeights.defaultMatrixCacheTotalByteLimit,
+            includesVisionDecodedWeights: false
+        ).affordableContextLength(budgetGB: budgetGB)
+        let expectedVision = NemoChonkMemoryPlan.make(
+            config: nemoConfig, catalog: catalog, contextLength: ceilingContext,
+            hostMatrixCacheBytes: 0, includesVisionDecodedWeights: true
+        ).affordableContextLength(budgetGB: budgetGB)
+
+        XCTAssertEqual(deviceWindow, expectedDevice)
+        XCTAssertEqual(hostWindow, expectedHost)
+        XCTAssertEqual(visionWindow, expectedVision)
+        XCTAssertGreaterThan(deviceWindow, 1, "precondition: budget is above the 1-row floor")
+        XCTAssertLessThan(deviceWindow, ceilingContext, "precondition: budget binds below the policy ceiling")
+        XCTAssertLessThan(hostWindow, deviceWindow, "host matrix cache must reduce the affordable window")
+        XCTAssertLessThan(visionWindow, deviceWindow, "decoded vision weights must reduce the affordable window")
     }
 
     func testRoutedExpertsAreNotChargedAsDense() {
@@ -242,9 +326,18 @@ final class NemoChonkEngineTests: XCTestCase {
             KVCacheProvisioning.absoluteMaxProvisionedRows
         )
         XCTAssertEqual(bridged.maxPositionEmbeddings, 262_144)
+        // The policy ceiling is published as `max_position_embeddings`, while
+        // the checkpoint's REAL 1,048,576 declaration stays available for
+        // Settings' `localCeilingBasis` (so Settings says `.policyMaximum(declared:
+        // 1_048_576)` rather than "checkpoint's own 262,144-position limit").
         XCTAssertEqual(
             bridged.declaredMaxPositionEmbeddings,
             KVCacheProvisioning.absoluteMaxProvisionedRows
+        )
+        XCTAssertEqual(bridged.checkpointDeclaredMaxPositionEmbeddings, 1_048_576)
+        XCTAssertEqual(
+            KVCacheProvisioning.localCeilingBasis(config: bridged),
+            .policyMaximum(declared: 1_048_576)
         )
         XCTAssertEqual(
             KVCacheProvisioning.policyMaxRows(config: bridged),
@@ -270,10 +363,7 @@ final class NemoChonkEngineTests: XCTestCase {
             NemoChonkContextBudget.minimumProvisionedRows
         )
         XCTAssertEqual(NemoChonkContextBudget.minimumProvisionedRows, 32_768)
-        XCTAssertEqual(
-            NemoChonkContextBudget.provisionedCeilingRows,
-            NemoChonkContextBudget.minimumProvisionedRows
-        )
+
         var small = ModelConfig()
         small.maxPositionEmbeddings = 8_192
         XCTAssertEqual(
@@ -687,6 +777,46 @@ final class NemoChonkEngineTests: XCTestCase {
                 affordable: 262_144, cached: nil
             ),
             262_144
+        )
+    }
+
+    /// A cached graph's length is NEVER returned above `affordable`: attaching
+    /// an image (charging ~6.2 GiB of decoded vision weights) or lowering the
+    /// memory budget mode drops `affordable`, and reusing a 160,000-row graph
+    /// when the budget now affords 60,000 would allocate past the KV budget.
+    func testProvisionedRowsNeverReturnsCachedAboveAffordable() {
+        // cached (160,000) > required (32,768) and > affordable (60,000).
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 1_000, requestedReplyTokens: 1_024,
+                affordable: 60_000, cached: 160_000
+            ),
+            60_000
+        )
+        // cached above affordable even when the prompt itself is tiny and
+        // affordable is below the 32,768 floor.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 10, requestedReplyTokens: 10,
+                affordable: 8_000, cached: 131_072
+            ),
+            8_000
+        )
+        // cached > affordable, and the prompt ALSO exceeds affordable.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 90_000, requestedReplyTokens: 4_096,
+                affordable: 60_000, cached: 160_000
+            ),
+            60_000
+        )
+        // Control: cached <= affordable is still kept when it covers the need.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 1_000, requestedReplyTokens: 1_024,
+                affordable: 200_000, cached: 160_000
+            ),
+            160_000
         )
     }
 
