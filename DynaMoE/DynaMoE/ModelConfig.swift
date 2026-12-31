@@ -182,9 +182,6 @@ public struct NestedTextConfig: Codable, Sendable {
     public var numExpertsPerTok: Int?
     public var layerTypes: [String]?
     public var maxPositionEmbeddings: Int?
-    /// Tokenizer-declared context length (`model_max_length`), which some
-    /// checkpoints (Inkling 2 Mini) publish instead of `max_position_embeddings`.
-    public var modelMaxLength: Int?
     public var rmsNormEps: Float?
     public var partialRotaryFactor: Float?
     public var ropeParameters: RopeParametersConfig?
@@ -249,7 +246,6 @@ public struct NestedTextConfig: Codable, Sendable {
         case numExpertsPerTok = "num_experts_per_tok"
         case layerTypes = "layer_types"
         case maxPositionEmbeddings = "max_position_embeddings"
-        case modelMaxLength = "model_max_length"
         case rmsNormEps = "rms_norm_eps"
         case partialRotaryFactor = "partial_rotary_factor"
         case ropeParameters = "rope_parameters"
@@ -315,9 +311,6 @@ public struct ModelConfig: Codable, Sendable {
     public var topKExperts: Int?
     public var layerTypes: [String]?
     public var maxPositionEmbeddings: Int?
-    /// Tokenizer-declared context length (`model_max_length`), which some
-    /// checkpoints (Inkling 2 Mini) publish instead of `max_position_embeddings`.
-    public var modelMaxLength: Int?
     public var rmsNormEps: Float?
     public var partialRotaryFactor: Float?
     public var ropeParameters: RopeParametersConfig?
@@ -388,7 +381,6 @@ public struct ModelConfig: Codable, Sendable {
         case topKExperts = "top_k_experts"
         case layerTypes = "layer_types"
         case maxPositionEmbeddings = "max_position_embeddings"
-        case modelMaxLength = "model_max_length"
         case rmsNormEps = "rms_norm_eps"
         case partialRotaryFactor = "partial_rotary_factor"
         case ropeParameters = "rope_parameters"

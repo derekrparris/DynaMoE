@@ -1012,7 +1012,14 @@ nonisolated enum KVCacheProvisioning {
         requestedMaxTokens: Int,
         policyMaxRows: Int = maxProvisionedRows
     ) -> Int {
-        max(sessionFloor, min(policyMaxRows, promptTokens + max(1, requestedMaxTokens) + turnHeadroomRows))
+        // Saturating arithmetic: a pathological `max_tokens` (a huge stored
+        // UserDefaults value) must cap at `policyMaxRows`, not trap.
+        let (withReply, overflow1) = promptTokens.addingReportingOverflow(
+            max(1, requestedMaxTokens)
+        )
+        let (needed, overflow2) = withReply.addingReportingOverflow(turnHeadroomRows)
+        let capped = (overflow1 || overflow2) ? policyMaxRows : min(policyMaxRows, needed)
+        return max(sessionFloor, capped)
     }
 
     /// Short label for a KV precision in capacity messages.
@@ -1240,7 +1247,7 @@ enum DeepSeekV41ContextProvisioning {
         guard let cached, cached > 0 else {
             return min(ceiling, max(required, initialFloorRows))
         }
-        guard cached < required else { return cached }
+        guard cached < required else { return min(ceiling, cached) }
         let doubled = cached > Int.max / 2 ? Int.max : cached * 2
         return min(ceiling, max(required, doubled))
     }

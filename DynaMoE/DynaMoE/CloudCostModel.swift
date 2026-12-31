@@ -403,22 +403,23 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
 ///   * NemoChonk (`NemoChonkPreflight.check`) and Inkling 2
 ///     (`Inkling2Preflight.check`) refuse iff `prompt >= contextLength` and
 ///     return `min(requestedReply, contextLength - prompt)` otherwise;
-///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) refuses iff `prompt > limit` and
-///     caps generation at `limit - prompt - 1`;
+///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) accepts `prompt <= limit` and
+///     caps generation at `limit - prompt - 1`, so a prompt of `limit - 1`
+///     yields ZERO generated tokens: its minimum reply slack is 2;
 ///   * the generic path (`KVCacheProvisioning.turnFit`) refuses iff
 ///     `provisioned - prompt < 64` (`minimumPromptSlack`) and returns
 ///     `.maxTokensReduced` otherwise.
 ///
-/// So a prompt in `[window - reserve, window)` is one the engine RUNS with a
+/// So a prompt that still leaves a real reply is one the engine RUNS with a
 /// shorter reply -- compacting it would delete verbatim history the turn did
 /// not need to lose. The trigger here is therefore the family's own refusal
-/// condition with a minimum reply floor:
+/// condition plus the family's minimum reply slack, passed by the caller:
 ///
 ///   * `minimumReplyFloor` (64 tokens, matching `turnFit`'s
-///     `minimumPromptSlack`) is left for a reply: a prompt with fewer than 64
-///     positions left (`promptTokens > window - minimumReplyFloor`) compacts
-///     before launch; any prompt the engine would accept with at least 64
-///     positions of reply room does NOT compact.
+///     `minimumPromptSlack`) is the default slack; NemoChonk / Inkling 2 pass
+///     1 and DeepSeek V4.1 passes 2 (`ServerController.minimumPromptSlack`).
+///     A prompt with fewer positions left than the family's slack
+///     (`promptTokens > window - slack`) compacts before launch.
 ///   * `reservedTokens` (`max_tokens`) NEVER triggers compaction on its own and
 ///     NEVER disables compaction: `reservedTokens >= window` is simply clamped
 ///     by `effectiveReplyTokens` to what fits beside the prompt, exactly as the
@@ -428,9 +429,12 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
 /// this family (`CompletionEngine.provisionedContextLength`), not the
 /// checkpoint's declared window.
 public nonisolated enum LocalContextPolicy {
-    /// Minimum positions left for a reply before a prompt is treated as not
+    /// Default minimum positions left before a prompt is treated as not
     /// fitting. Matches `KVCacheProvisioning.turnFit`'s `minimumPromptSlack`
-    /// (64 rows) and leaves NemoChonk / Inkling 2 / DeepSeek a real reply.
+    /// (64 rows). Families whose engines refuse later pass their own slack
+    /// (`ServerController.minimumPromptSlack`: 1 on NemoChonk / Inkling 2,
+    /// 2 on DeepSeek V4.1 because its runner reserves one position past the
+    /// prompt).
     public static let minimumReplyFloor = 64
 
     /// Below this a "context" is a units mistake, not a context size.
@@ -453,10 +457,12 @@ public nonisolated enum LocalContextPolicy {
     /// Whether a prompt of `promptTokens` leaves too little room in `window`
     /// for the local engine to accept it with a minimal reply.
     ///
-    /// `minimumPromptSlack` is the family's own refusal slack: 64 on generic
+    /// `minimumPromptSlack` is the family's own reply slack: 64 on generic
     /// (`KVCacheProvisioning.minimumPromptSlack` — `turnFit` refuses
-    /// `headroom < 64`), 1 on NemoChonk / Inkling 2 / DeepSeek V4.1 (which
-    /// refuse `prompt >= provisioned`, i.e. `headroom < 1`).
+    /// `headroom < 64`), 1 on NemoChonk / Inkling 2 (which refuse
+    /// `prompt >= provisioned`, i.e. `headroom < 1`), and 2 on DeepSeek V4.1
+    /// (accepted up to `limit` but generation is capped at `limit - prompt - 1`,
+    /// so `limit - 1` yields zero tokens).
     ///
     /// `reservedTokens` is deliberately NOT part of the condition: a local
     /// engine clamps an oversized reply budget rather than refusing the prompt
@@ -485,8 +491,10 @@ public nonisolated enum LocalContextPolicy {
     ///   * Generic (`minimumPromptSlack == 64`): `turnFit`'s own clamp —
     ///     `headroom = window - prompt`, `max(64, headroom - 512)` when
     ///     `headroom >= 64`, else 1 (the prompt will be refused anyway).
-    ///   * DeepSeek V4.1 (`reservesLastPosition == true`): the runner caps
-    ///     `maxTokens` at `limit - prompt - 1`, so `max(1, window - prompt - 1)`.
+    ///   * DeepSeek V4.1 (`reservesLastPosition == true`, slack 2): the runner
+    ///     caps `maxTokens` at `limit - prompt - 1`, so
+    ///     `min(requested, max(1, window - prompt - 1))`; at `window - 2` that
+    ///     is one generated token.
     public static func effectiveReplyTokens(
         requested: Int,
         promptTokens: Int,

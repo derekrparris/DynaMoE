@@ -712,8 +712,9 @@ final class NemoChonkEngineTests: XCTestCase {
     }
 
     /// The provisioned rows a turn allocates: the 32,768 floor, grown to hold
-    /// the prompt plus its reply, capped by what the budget affords, and never
-    /// below a cached graph's own (already allocated) length.
+    /// the prompt plus its reply, capped by what the budget affords. A cached
+    /// graph's own length is kept only while it still fits the budget
+    /// (`cached > affordable` is capped at `affordable`).
     func testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt() {
         // A short prompt on a machine whose budget affords the policy ceiling
         // still provisions only the 32,768 floor (671 MB), not 262,144 (5.37 GB).

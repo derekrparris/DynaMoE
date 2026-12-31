@@ -567,6 +567,23 @@ public final class CompletionEngine: @unchecked Sendable {
         return true
     }
 
+    /// Whether a cached Inkling 2 graph (forward and its paired device
+    /// workspace) may be reused for a turn whose memory plan priced
+    /// `plannedContextLength` rows.
+    ///
+    /// `launchTurn`'s Inkling plan prices exactly `affordableContextLength`, so
+    /// only a graph built at that same length is reusable: a LARGER one (from a
+    /// turn that ran under a higher memory budget, or before an image charge
+    /// lowered it) would exceed what this turn's plan budgets, and a smaller
+    /// one cannot cover the prompt. This is the same invariant
+    /// `nemoChonkCachedGraphIsReusable` enforces for NemoChonk.
+    nonisolated static func inklingCachedGraphIsReusable(
+        cachedContextLength: Int,
+        plannedContextLength: Int
+    ) -> Bool {
+        cachedContextLength > 0 && cachedContextLength == plannedContextLength
+    }
+
     /// The device executor, when one was built for this checkpoint.
     ///
     /// The device graph is the one a turn should run: 0.13 s/token against the
@@ -1088,7 +1105,11 @@ public final class CompletionEngine: @unchecked Sendable {
     ///     prompt + 1)` and refuses iff `prompt >= contextLength`, so a prompt
     ///     is refused iff `prompt >= affordableContextLength`. Vision turns
     ///     also charge `visionDecodedBytes` — pass `includesVision: true` to
-    ///     `provisionedContextLength(includesVision:)` for those.
+    ///     `provisionedContextLength(includesVision:)` for those. (A device
+    ///     graph that fails to BUILD at runtime makes `launchTurn` re-plan the
+    ///     host fallback with its own matrix-cache charge, which is not
+    ///     predictable here; the launch still refuses safely rather than
+    ///     overrunning.)
     ///   * **Inkling 2:** `Inkling2MemoryPlan.affordableContextLength` at
     ///     `Inkling2Config.maxPositionEmbeddings` (which honors `model_max_length`,
     ///     1,048,576 on the published checkpoint) with `Inkling2KVStorage` from
@@ -1115,6 +1136,37 @@ public final class CompletionEngine: @unchecked Sendable {
     /// the caller then has no window and must not guess one.
     public var provisionedContextLength: Int? {
         provisionedContextLength(includesVision: false)
+    }
+
+    /// The checkpoint's own position ceiling as `/v1/models` advertises it.
+    ///
+    /// Family-aware: Inkling 2's window lives in its own config
+    /// (`Inkling2Config.maxPositionEmbeddings`, which honors `model_max_length`)
+    /// rather than `ModelConfig.max_position_embeddings`, so reading
+    /// `ModelConfig.effectiveMaxPositionEmbeddings` alone reports the 262,144
+    /// fallback.
+    public func advertisedModelContextLength() -> Int? {
+        stateLock.lock()
+        let config = modelConfig
+        let path = activeLoadedModelPath
+        stateLock.unlock()
+        guard let config else { return nil }
+        return Self.advertisedModelContextLength(config: config, modelPath: path)
+    }
+
+    nonisolated static func advertisedModelContextLength(
+        config: ModelConfig,
+        modelPath: String?
+    ) -> Int {
+        if config.isInkling2Model,
+           let modelPath,
+           let inklingConfig = try? Inkling2Config.decode(
+               contentsOf: URL(fileURLWithPath: modelPath).appendingPathComponent("config.json")
+           ),
+           inklingConfig.maxPositionEmbeddings > 0 {
+            return inklingConfig.maxPositionEmbeddings
+        }
+        return config.effectiveMaxPositionEmbeddings
     }
 
     /// The context length the next local turn will be provisioned/refused
@@ -1151,6 +1203,8 @@ public final class CompletionEngine: @unchecked Sendable {
             path: path,
             tensorCount: loadedSummary.tensorCount,
             sizeGb: loadedSummary.sizeGb,
+            layerCount: loadedSummary.layerCount,
+            declaredMaxPositionEmbeddings: config.checkpointDeclaredMaxPositionEmbeddings,
             executionMode: memory.executionMode.rawValue,
             budgetMode: memory.budgetMode.rawValue,
             kvPrecision: memory.kvPrecision.rawValue,
@@ -1184,6 +1238,8 @@ public final class CompletionEngine: @unchecked Sendable {
         var path: String?
         var tensorCount: UInt32
         var sizeGb: Double
+        var layerCount: UInt32
+        var declaredMaxPositionEmbeddings: Int?
         var executionMode: String
         var budgetMode: String
         var kvPrecision: String
@@ -1758,11 +1814,19 @@ public final class CompletionEngine: @unchecked Sendable {
             var deviceHalf: (executor: Inkling2MetalForward, workspace: Inkling2DeviceWorkspace)?
             stateLock.lock()
             if let cached = cachedInklingForward,
-               cached.path == snapshotDir.path, cached.contextLength >= contextLength,
+               cached.path == snapshotDir.path,
+               Self.inklingCachedGraphIsReusable(
+                   cachedContextLength: cached.contextLength,
+                   plannedContextLength: contextLength
+               ),
                cached.storage == inklingStorage {
                 forward = cached.forward
                 if let device = cachedInklingDevice,
-                   device.path == snapshotDir.path, device.contextLength >= contextLength,
+                   device.path == snapshotDir.path,
+                   Self.inklingCachedGraphIsReusable(
+                       cachedContextLength: device.contextLength,
+                       plannedContextLength: contextLength
+                   ),
                    device.storage == inklingStorage,
                    // The identity of the pair, not just its price: an executor
                    // built beside a forward that has since been replaced would
@@ -3802,12 +3866,14 @@ public final class CompletionEngine: @unchecked Sendable {
             // position (`limit - prompt - 1`), so provisioning the bare budget made every
             // budgeted turn answer one token short of what the client asked for: a
             // `max_tokens` of 3 produced 2 tokens here, and 8 produced 7 in `#89`.
+            let (withPrompt, overflow1) = request.sampling.maxTokens
+                .addingReportingOverflow(pricedPromptTokens)
+            let (withLastPosition, overflow2) = withPrompt.addingReportingOverflow(1)
             let neededContextLength = max(
                 1,
-                min(
-                    dsConfig.maxPositionEmbeddings,
-                    request.sampling.maxTokens + pricedPromptTokens + 1
-                )
+                (overflow1 || overflow2)
+                    ? dsConfig.maxPositionEmbeddings
+                    : min(dsConfig.maxPositionEmbeddings, withLastPosition)
             )
             // Reuse the runtime a previous turn built when it was provisioned for at
             // least this much context, and grow the provisioning geometrically when it
@@ -3826,7 +3892,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     cached: cached.contextLength,
                     cap: dsConfig.maxPositionEmbeddings
                 )
-                if cached.contextLength >= contextLength {
+                if cached.contextLength == contextLength {
                     built = cached.runtime
                     reused = true
                 }
@@ -15299,6 +15365,11 @@ if layer.attnGateProjTensor != nil,
         self.shardFileOrigins = shardFileOrigins
         self.activeLoadedModelPath = activeLoadedModelPath
         self.cachedPromptDialect = nil
+        // A new checkpoint (or an unload) invalidates the provisioned-context
+        // answer: its config, layer count and family predicates may all differ
+        // even at the same path.
+        self.cachedProvisionedContextKey = nil
+        self.cachedProvisionedContextValue = nil
         // A new checkpoint (or an unload) has different layers, or none.
         self.cachedLayerDescriptors = descriptors
         self.cachedGenericRoleTensors = roles

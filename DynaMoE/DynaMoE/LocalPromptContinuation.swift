@@ -161,17 +161,55 @@ nonisolated enum LocalPromptContinuation {
         }
     }
 
+    /// Builds a pre-flight `.toolResponse` suffix for the relay reports
+    /// gathered for the next step, or nil when there are none.
+    ///
+    /// The guard is on `reports.isEmpty`, NOT on the framed string being
+    /// empty: the ChatML, Ling and Spark tool-response formatters always write
+    /// a role frame (and an assistant prefix) even for zero responses, so
+    /// testing their output for emptiness turned every tool continuation with
+    /// no completed subagents into an empty tool/user turn injected into the
+    /// rebuilt prompt.
+    static func relayToolResponseSuffix(
+        reports: [String],
+        framing: ([String]) -> String
+    ) -> LocalContinuationSuffix? {
+        guard !reports.isEmpty else { return nil }
+        let turn = framing(reports)
+        guard !turn.isEmpty else { return nil }
+        return LocalContinuationSuffix(text: turn, kind: .toolResponse)
+    }
+
+    /// The reports in `reports` whose `[SUBAGENT_RESULT] id=<uuid>` marker is
+    /// actually present in `prompt`.
+    ///
+    /// `markSubagentSummariesRelayed` must only be handed these: a report a
+    /// rebuild dropped or elided stays pending and is re-gathered later rather
+    /// than being marked read.
+    static func deliveredReports(_ reports: [String], in prompt: String) -> [String] {
+        reports.filter { report in
+            guard let id = ContentView.relayedRunId(inOutput: report) else { return false }
+            return prompt.contains("[SUBAGENT_RESULT] id=\(id.uuidString)")
+        }
+    }
+
+    /// The reports in `reports` whose marker is NOT already present in
+    /// `suffixText`. Used by a pre-flight rebuild to re-attach earlier steps'
+    /// relay reports without duplicating the ones this step's own suffix
+    /// already carries.
+    static func reportsNotInSuffix(_ reports: [String], suffixText: String) -> [String] {
+        reports.filter { report in
+            guard let id = ContentView.relayedRunId(inOutput: report) else { return true }
+            return !suffixText.contains("[SUBAGENT_RESULT] id=\(id.uuidString)")
+        }
+    }
+
     /// Whether `prompt` actually delivers every report in `reports` to the
     /// model. Checked before `markSubagentSummariesRelayed` so a report that
     /// was dropped or elided stays pending instead of being marked read.
     static func promptDeliversReports(_ prompt: String, reports: [String]) -> Bool {
         guard !reports.isEmpty else { return true }
-        for report in reports {
-            guard let id = ContentView.relayedRunId(inOutput: report) else { return false }
-            let marker = "[SUBAGENT_RESULT] id=\(id.uuidString)"
-            guard prompt.contains(marker) else { return false }
-        }
-        return true
+        return deliveredReports(reports, in: prompt).count == reports.count
     }
 
     // MARK: - Family framing helpers

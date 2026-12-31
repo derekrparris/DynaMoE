@@ -889,11 +889,6 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// Fallback reply reserve (as a share of the window) when the caller does
     /// not pass its turn's reply budget explicitly.
     static let defaultReplyReserveShare = 0.2
-    /// The smallest history budget the loop will derive when the window can
-    /// afford it: below this, folding would thrash on every step with nothing
-    /// to gain. Never allowed to exceed the window's own prompt budget — on a
-    /// small window a 24,000-character floor would exceed the whole window.
-    static let minimumContextCharacterBudget = 24_000
     /// Characters per token, the app's own conservative conversion
     /// (`AgentHarness.charBudget` = `tokens * 5 / 2`). Using 4 here made
     /// `0.6 * window * 4` characters equal 96% of the window, leaving 4% for
@@ -926,8 +921,12 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         reservedReplyTokens: Int? = nil
     ) -> Int {
         guard let window, window > 0 else { return contextCharacterBudget }
-        let windowChars = Int(Double(window) * charactersPerToken)
-        let requestedReserve = reservedReplyTokens ?? Int(Double(window) * defaultReplyReserveShare)
+        // Clamp before the Double conversion: any window this large already
+        // returns the 160,000-character cap, and `Int(Double(window) * 2.5)`
+        // traps when the Double exceeds `Int.max` (a huge recorded cloud window).
+        let boundedWindow = min(window, 1_000_000)
+        let windowChars = Int(Double(boundedWindow) * charactersPerToken)
+        let requestedReserve = reservedReplyTokens ?? Int(Double(boundedWindow) * defaultReplyReserveShare)
         // Minimum reserve is `minimumReplyFloor` (64 tokens), NOT 512: a caller
         // that explicitly passes a small local reserve (64 tokens on a local
         // engine that clamps `max_tokens`) must get that reserve, not 512.
@@ -1126,9 +1125,11 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         // `hardTrimTextLimit * messageCount` (or `overheadCharacters` alone can
         // approach `budget`). Scale EVERY message's ceiling to an equal share
         // of `targetHistory`, then shrink the widest remaining messages until
-        // `historyTotal <= targetHistory` (so `total <= budget` whenever
-        // `overheadCharacters <= budget`). Message count and roles/call ids
-        // are preserved; only text and argument payloads shrink.
+        // `historyTotal <= targetHistory` — so `total <= budget` whenever
+        // `overheadCharacters <= budget` and every preserved call's fixed
+        // metadata (`fixedNames + 2 * calls.count`, irreducible without
+        // orphaning its tool results) fits `targetHistory`. Message count and
+        // roles/call ids are preserved; only text and argument payloads shrink.
         var historyTotal = trimmed.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
         guard historyTotal > targetHistory, !trimmed.isEmpty else { return trimmed }
         // Recompute `share` from the CURRENT `historyTotal` (not `targetHistory`
@@ -1202,7 +1203,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
                     ? ((try? JSONSerialization.data(withJSONObject: call.arguments))
                         .flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
                     : call.rawArguments
-                // `foldedJSON` falls back to `{"_compacted":true}` (20 chars)
+                // `foldedJSON` falls back to `{"_compacted":true}` (19 chars)
                 // for non-string values or many keys; below 24 chars use `"{}"`
                 // so the per-call ceiling is never exceeded by the fallback.
                 let foldedCandidate = perCallLimit < 24

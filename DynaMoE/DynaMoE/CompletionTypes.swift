@@ -217,7 +217,11 @@ internal struct TurnImage: Sendable, Equatable {
     var sha256: String = ""
 
     nonisolated var isWellFormed: Bool {
-        width > 0 && height > 0 && rgb.count == width * height * 3
+        guard width > 0, height > 0 else { return false }
+        let (pixels, pixelsOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelsOverflow else { return false }
+        let (bytes, bytesOverflow) = pixels.multipliedReportingOverflow(by: 3)
+        return !bytesOverflow && rgb.count == bytes
     }
 }
 

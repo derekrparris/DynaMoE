@@ -96,7 +96,10 @@ final class LocalPreflightImagePricingTests: XCTestCase {
         XCTAssertTrue(LocalContextPolicy.shouldCompact(
             promptTokens: priced, window: window, reservedTokens: 8_192
         ))
-        // And when it fits inside the window, effectiveReplyTokens uses expanded headroom:
+        // And when it fits inside the window, effectiveReplyTokens uses expanded
+        // headroom. NemoChonk's own rule: 1-position slack and NO reserved last
+        // position (`NemoChonkPreflight` returns `contextLength - prompt`), so
+        // `window - smallerPriced` (688), not `window - smallerPriced - 1`.
         let smallerIds = [UInt32](repeating: 42, count: 29_000) + [marker]
         let smallerPriced = try LocalPromptImagePricing.pricedPromptTokens(
             modelConfig: config, modelPath: dir.path,
@@ -105,14 +108,15 @@ final class LocalPreflightImagePricingTests: XCTestCase {
         XCTAssertEqual(smallerPriced, 32_080)
         XCTAssertEqual(
             LocalContextPolicy.effectiveReplyTokens(
-                requested: 8_192, promptTokens: smallerPriced, window: window
+                requested: 8_192, promptTokens: smallerPriced, window: window,
+                minimumPromptSlack: 1, reservesLastPosition: false
             ),
-            window - smallerPriced - 1
+            window - smallerPriced
         )
     }
 
-    /// Inkling 2: one 4096x4096 image expands to 103x103 = 10,609 positions;
-    /// 6 images add ~63,600 positions pre-flight must see. Also verifies
+    /// Inkling 2: one 4096x4096 image expands to 103x103 = 10,609 positions
+    /// pre-flight must see. Also verifies
     /// carried spans (spliced continuation) are NOT double-counted.
     func testInkling2ImageExpansionAndCarriedSpansPricing() throws {
         let json = Inkling2ConfigTests.smallJSON
@@ -643,7 +647,8 @@ final class PreflightLifecycleRound2Tests: XCTestCase {
         // Step 0 mints identity A and sets mode .plan.
         let idA = store.continueIdentity(sessionId: chat, isContinuation: false)
         store.setMode(.plan, for: chat)
-        // Step-0 pre-flight parks (no prior record -> toolSet nil on park).
+        // Step-0 pre-flight parks (with no prior record, `parkForPreflight`
+        // builds a tool set from the turn's pinned mode).
         let token = store.parkForPreflight(
             sessionId: chat, kind: .localWeights, runsAgentLoop: true
         )
@@ -679,7 +684,7 @@ final class HeadlessLoopBudgetRound2Tests: XCTestCase {
     /// 40,960 (~50%). Local subagents pass `minimumReplyFloor` (64 tokens) and
     /// can use ~99% of the window.
     func testEffectiveReplyReserveLeavesExpectedHistoryBudget() {
-        // Cloud 20% reserve on 32,768: 6,553 tokens -> 16,382 chars reserve.
+        // Cloud 20% reserve on 32,768: 6,554 tokens -> 16,385 chars reserve.
         let cloudReserve = CloudContextPolicy.replyBudgetResolution(
             requested: AgentSampling.defaultMaxTokens, window: 32_768, outputLimit: nil
         ).effective
@@ -790,7 +795,9 @@ final class RefusalAndServerBoundaryRound2Tests: XCTestCase {
         XCTAssertEqual(ServerController.minimumPromptSlack(config: nemoCfg), 1)
         var dsCfg = ModelConfig()
         dsCfg.modelType = "deepseek_v41"
-        XCTAssertEqual(ServerController.minimumPromptSlack(config: dsCfg), 1)
+        // DeepSeek's runner caps generation at limit - prompt - 1, so its
+        // boundary keeps one extra position for a generated token.
+        XCTAssertEqual(ServerController.minimumPromptSlack(config: dsCfg), 2)
         var qwenCfg = ModelConfig()
         qwenCfg.modelType = "qwen3"
         XCTAssertEqual(ServerController.minimumPromptSlack(config: qwenCfg), 64)

@@ -63,10 +63,12 @@ final class ServerHardeningLogicTests: XCTestCase {
         XCTAssertEqual(ServerController.resolvedMaxPromptTokens, Int.max)
     }
 
-    /// `/v1/models` advertises the SMALLER of the server's cap and the
+    /// `/v1/models` advertises the SMALLER of the server's cap, the
     /// checkpoint's own position ceiling and the KV budget's provisioned
-    /// length, less the family's minimum prompt slack — because all three
-    /// refuse a prompt at or past that boundary.
+    /// length — because the engine refuses a prompt at or past those bounds.
+    /// The server's own cap is INCLUSIVE (`buildTurnPlan` refuses only
+    /// `promptTokenCount > promptTokenCap`), so it is advertised unchanged;
+    /// only the engine bounds subtract the family's minimum prompt slack.
     func testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext() {
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 32_768),

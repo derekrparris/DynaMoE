@@ -78,27 +78,28 @@ final class LocalPreflightFamilySlackTests: XCTestCase {
 
     /// DeepSeek V4.1's runner caps generation at `limit - prompt - 1`, so
     /// `prompt = limit - 1` produces ZERO tokens. `/v1/models` must advertise
-    /// at most `limit - 2` (leaving 1 reply token), and the reply clamp must
-    /// use `limit - prompt - 1`.
+    /// at most `limit - 2` (leaving 1 reply token), pre-flight must fire at
+    /// `limit - 1`, and the reply clamp must use `limit - prompt - 1`.
     func testDeepSeekBoundaryLeavesAtLeastOneGeneratedToken() {
         var ds = ModelConfig()
         ds.modelType = "deepseek_v41"
-        XCTAssertEqual(ServerController.minimumPromptSlack(config: ds), 1)
+        let slack = ServerController.minimumPromptSlack(config: ds)
+        XCTAssertEqual(slack, 2)
         XCTAssertTrue(ServerController.reservesLastCachePosition(config: ds))
 
-        // With the server cap disabled, max_prompt_tokens is limit - 1 (accepted
-        // without refusal); with the default 262,144 server cap it is 262,144.
+        // With the server cap disabled, max_prompt_tokens is limit - 2 (leaving
+        // one generated token); with the default 262,144 server cap it is 262,144.
         let advertised = ServerController.advertisedMaxPromptTokens(
             promptCap: Int.max, contextLength: 1_048_576,
             provisionedContextLength: 1_048_576,
-            minimumPromptSlack: ServerController.minimumPromptSlack(config: ds)
+            minimumPromptSlack: slack
         )
-        XCTAssertEqual(advertised, 1_048_575)
+        XCTAssertEqual(advertised, 1_048_574)
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(
                 promptCap: 262_144, contextLength: 1_048_576,
                 provisionedContextLength: 1_048_576,
-                minimumPromptSlack: ServerController.minimumPromptSlack(config: ds)
+                minimumPromptSlack: slack
             ),
             262_144
         )
@@ -108,15 +109,20 @@ final class LocalPreflightFamilySlackTests: XCTestCase {
         XCTAssertEqual(
             LocalContextPolicy.effectiveReplyTokens(
                 requested: 8_192, promptTokens: prompt, window: 1_048_576,
-                minimumPromptSlack: 1, reservesLastPosition: true
+                minimumPromptSlack: slack, reservesLastPosition: true
             ),
             1
         )
+        // `limit - 2` still leaves one reply token -> no compaction; `limit - 1`
+        // leaves zero -> pre-flight fires before the zero-token turn.
         XCTAssertFalse(LocalContextPolicy.shouldCompact(
-            promptTokens: 1_048_575, window: 1_048_576, minimumPromptSlack: 1
+            promptTokens: 1_048_574, window: 1_048_576, minimumPromptSlack: slack
         ))
         XCTAssertTrue(LocalContextPolicy.shouldCompact(
-            promptTokens: 1_048_576, window: 1_048_576, minimumPromptSlack: 1
+            promptTokens: 1_048_575, window: 1_048_576, minimumPromptSlack: slack
+        ))
+        XCTAssertTrue(LocalContextPolicy.shouldCompact(
+            promptTokens: 1_048_576, window: 1_048_576, minimumPromptSlack: slack
         ))
     }
 
@@ -374,6 +380,44 @@ final class HeadlessHardTrimPairingTests: XCTestCase {
             for id in expectedCallIds where resultCallIds.contains(id) {
                 XCTAssertTrue(seenCallIds.contains(id), "window=\(window): result for \(id) survived without its call")
             }
+        }
+
+        // The pass above never drives a per-message limit below the OLD drop
+        // threshold (`fixedNames + 24` = 34 for one `file_write` call: the
+        // smallest limit it passes is 280 at window 512, 400 at larger ones).
+        // Overhead near the budget makes `targetHistory` tiny, so each call's
+        // ceiling really falls below that threshold -- the state where the
+        // pre-fix code dropped calls -- and pairing must still hold.
+        for window in [512, 1_024] {
+            let budget = HeadlessAgentLoop.contextCharacterBudget(
+                forContextWindow: window, reservedReplyTokens: 64
+            )
+            let overhead = budget - 30
+            let compacted = HeadlessAgentLoop.compactContextIfNeeded(
+                messages, overheadCharacters: overhead,
+                contextWindow: window, reservedReplyTokens: 64
+            )
+            var seenCallIds = Set<String>()
+            for msg in compacted {
+                switch msg {
+                case .assistant(_, _, let calls, _):
+                    for call in calls { seenCallIds.insert(call.id) }
+                case .toolResult(let callId, _, _, _):
+                    XCTAssertTrue(
+                        seenCallIds.contains(callId),
+                        "tight budget window=\(window): toolResult \(callId) has no preceding assistant tool_call"
+                    )
+                case .user:
+                    break
+                }
+            }
+            let historyChars = compacted.reduce(0) {
+                $0 + HeadlessAgentLoop.contextCharacterCount(of: $1)
+            }
+            XCTAssertLessThanOrEqual(
+                historyChars, max(0, budget - overhead),
+                "tight budget window=\(window): history must fit the remaining budget"
+            )
         }
     }
 }

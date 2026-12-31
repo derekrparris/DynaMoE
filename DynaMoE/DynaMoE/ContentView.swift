@@ -249,12 +249,19 @@ struct ContentView: View {
     /// Keyed by `TurnIdentity.agentTurnId` (the operator turn's identity, which
     /// every step of one run shares and every fresh send replaces), NOT by
     /// session UUID: a failed or stopped run's count can never leak into a later
-    /// send, and `pruneLocalPreflightCounts` drops entries no live identity
+    /// send, and `pruneLocalTurnState` drops entries no live identity
     /// references.
     @State private var localPreflightCounts: [UUID: Int] = [:]
     /// The assistant placeholder each in-flight local pre-flight owns, so
     /// cancelling a pre-flight never clears a newer turn's bubble.
     @State private var localPreflightPlaceholderIds: [UUID: UUID] = [:]
+    /// Relay reports a local agent run has already delivered to the model in
+    /// its spliced continuation prompts, keyed by `TurnIdentity.agentTurnId`.
+    /// They never live in `ChatSession.messages`, so a later pre-flight rebuild
+    /// would otherwise drop them from the prompt without ever summarizing them;
+    /// the rebuild re-attaches them (unless the step's own suffix already
+    /// carries the same report). Pruned with `localPreflightCounts`.
+    @State private var localTurnRelayReports: [UUID: [String]] = [:]
     /// Sessions pinned against retention while a generation unwinds or a
     /// replacement is being sent. `stopAutoregressiveGeneration` flips
     /// `isGeneratingText` false immediately, but the cancelled task can still
@@ -426,10 +433,10 @@ struct ContentView: View {
         // (a launch refusal before `turns.begin`, a pre-launch early return, or
         // a pre-flight Stop). Keyed by turn identity, so a new send's identity
         // never inherits a failed run's count.
-        pruneLocalPreflightCounts()
+        pruneLocalTurnState()
         guard let sessionId, let ended = turns.record(sessionId) else { return }
         turns.end(sessionId)
-        pruneLocalPreflightCounts()
+        pruneLocalTurnState()
         activityRegistry.end(sessionId: sessionId)
         // A turn can move the checkout (a branch switch, a commit, a PR the
         // agent opened): re-derive the toolbar's git context and force the PR
@@ -481,21 +488,41 @@ struct ContentView: View {
     private func forgetTurn(_ sessionId: UUID?) {
         guard let sessionId else { return }
         turns.forget(sessionId)
-        pruneLocalPreflightCounts()
+        pruneLocalTurnState()
         activityRegistry.end(sessionId: sessionId)
         // A deleted conversation has no queue left to retry, and a set entry
         // would otherwise retain its id for the life of the window.
         queuedPromptsAwaitingEngine.remove(sessionId)
     }
 
-    /// Drops pre-flight counts for turn identities that are no longer live in
-    /// `TurnStore`. Bounded so a failed or stopped pre-flight can never
-    /// permanently reduce a later send's allowance, and memory cannot grow
-    /// without bound.
-    private func pruneLocalPreflightCounts() {
-        guard !localPreflightCounts.isEmpty else { return }
+    /// Drops pre-flight counts and delivered-relay entries for turn identities
+    /// that are no longer live in `TurnStore`. Bounded so a failed or stopped
+    /// pre-flight can never permanently reduce a later send's allowance, and
+    /// memory cannot grow without bound.
+    private func pruneLocalTurnState() {
         let liveTurnIds = Set(turns.identities.values.map(\.agentTurnId))
-        localPreflightCounts = localPreflightCounts.filter { liveTurnIds.contains($0.key) }
+        if !localPreflightCounts.isEmpty {
+            localPreflightCounts = localPreflightCounts.filter { liveTurnIds.contains($0.key) }
+        }
+        if !localTurnRelayReports.isEmpty {
+            localTurnRelayReports = localTurnRelayReports.filter { liveTurnIds.contains($0.key) }
+        }
+    }
+
+    /// Remembers relay reports this local run has delivered so a later
+    /// pre-flight rebuild can put them back in the prompt (they are never
+    /// written to `ChatSession.messages`). Deduplicated by run id.
+    private func recordLocalTurnRelayReports(_ reports: [String], for agentTurnId: UUID) {
+        guard !reports.isEmpty else { return }
+        var stored = localTurnRelayReports[agentTurnId] ?? []
+        let known = Set(stored.compactMap { Self.relayedRunId(inOutput: $0) })
+        for report in reports {
+            guard let id = Self.relayedRunId(inOutput: report) else { continue }
+            guard !known.contains(id),
+                  !stored.contains(where: { Self.relayedRunId(inOutput: $0) == id }) else { continue }
+            stored.append(report)
+        }
+        localTurnRelayReports[agentTurnId] = stored
     }
 
     /// Cancels running local context pre-flight passes (all of them, or only
@@ -524,20 +551,19 @@ struct ContentView: View {
             activityRegistry.end(sessionId: sid)
             if let placeholderId {
                 clearThinkingPlaceholder(sessionId: sid, messageId: placeholderId)
-            }
-            if let idx = sessions.firstIndex(where: { $0.id == sid }),
+            } else if let idx = sessions.firstIndex(where: { $0.id == sid }),
                let mIdx = sessions[idx].messages.lastIndex(where: {
                    $0.role == .assistant && $0.isThinking && $0.content.isEmpty
                        && ($0.thinkingContent ?? "").isEmpty && $0.rawGeneration == nil
                        && ($0.toolCalls ?? []).isEmpty
                }) {
-                // Fallback for a pre-flight park restored without a recorded
-                // placeholder id: only clear a completely untouched bubble.
+                // Fallback for a pre-flight park without a recorded placeholder
+                // id: only clear a completely untouched bubble.
                 sessions[idx].messages[mIdx].isThinking = false
                 sessions[idx].messages[mIdx].prefillStatus = nil
             }
         }
-        pruneLocalPreflightCounts()
+        pruneLocalTurnState()
     }
 
     /// True when the given generation still owns its conversation's turn.
@@ -4919,7 +4945,8 @@ struct ContentView: View {
         previousRecap: String?,
         summaryInstructions: String,
         recapInstructions: String,
-        transcriptChunks: [String]
+        transcriptChunks: [String],
+        isStillOwner: () -> Bool = { true }
     ) async -> Bool {
         do {
             // Older chunks merge into the rolling summary one pass each.
@@ -5067,12 +5094,19 @@ struct ContentView: View {
             // because the progress bubble is transient and the status pill
             // is gone after relaunch; a compaction that visibly stopped
             // then left no trace at all.
+            //
+            // Only while this pass still owns the conversation: a Stop can
+            // hand the session to a newer turn and this task can unwind
+            // afterwards, and appending a notice then would land after the
+            // new turn's rows and overwrite its status.
+            if let progressId,
+               let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
+            }
+            guard isStillOwner() else { return false }
             let notice = "⏹ Compaction stopped — the conversation was left unchanged."
             self.showStatus(notice, sessionId: sessionId)
             if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                if let progressId {
-                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
-                }
                 self.sessions[liveIdx].messages.append(ChatMessage(role: .system, content: notice))
             }
             return false
@@ -5080,6 +5114,11 @@ struct ContentView: View {
             // Scoped to the conversation it happened in: the pill says
             // "the conversation", and an unscoped notice drew it over
             // whichever chat was on screen.
+            if let progressId,
+               let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
+            }
+            guard isStillOwner() else { return false }
             let notice = "⚠️ Compaction failed: \(error.localizedDescription) — the conversation was left unchanged."
             self.showStatus(
                 "⚠️ Compaction failed: \(error.localizedDescription)",
@@ -5092,9 +5131,6 @@ struct ContentView: View {
             // parks a persistent `.system` row and takes its bubble down;
             // this one does the same, so the failure is stated once.
             if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                if let progressId {
-                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
-                }
                 self.sessions[liveIdx].messages.append(
                     ChatMessage(role: .system, content: notice)
                 )
@@ -5147,6 +5183,7 @@ struct ContentView: View {
     @discardableResult
     private func handleLocalContextPreflight(
         sessionId: UUID,
+        agentTurnId: UUID,
         promptTokens: Int,
         window: Int,
         messageId: UUID?,
@@ -5253,7 +5290,12 @@ struct ContentView: View {
             defer {
                 self.deferredRelaunchTasks[relaunchKey] = nil
                 self.deferredRelaunchSessions[relaunchKey] = nil
-                self.localPreflightPlaceholderIds[sessionId] = nil
+                // Clear only OUR placeholder tracking: a cancelled pass can
+                // unwind after the next send has already parked a new pre-flight
+                // under the same session id.
+                if self.localPreflightPlaceholderIds[sessionId] == messageId {
+                    self.localPreflightPlaceholderIds[sessionId] = nil
+                }
                 self.finishManualCompaction(sessionId: sessionId, runId: compactionRunId)
                 self.releaseRetentionProtection(sessionId)
                 self.clearStatus(ifIdentity: compactionStatusId)
@@ -5262,13 +5304,24 @@ struct ContentView: View {
                     // deleted session, failed compaction): end the standing
                     // park/record and clear the empty assistant placeholder so
                     // the chat is not stuck spinning with a shut send gate.
+                    //
+                    // Only when this park is still the session's: Stop hands
+                    // the session to the next send immediately, while this task
+                    // may still be suspended in the Apple Foundation Model call.
+                    // Touching the session then would wipe the NEW turn's
+                    // tracked placeholder id and remove its sidebar activity row
+                    // (later `setPhase` calls no-op on a missing entry).
+                    let stillOwnsPark = self.turns.record(sessionId)?.preflightToken == parkToken
                     self.endPark(sessionId: sessionId, token: parkToken)
-                    if self.turns.record(sessionId)?.preflightToken == parkToken {
-                        self.endTurn(sessionId)
-                    }
+                    // Clearing OUR OWN captured placeholder id is always safe
+                    // (ids are unique); the session-wide activity end is not,
+                    // and belongs only to the turn that still owns the session.
                     self.clearThinkingPlaceholder(sessionId: sessionId, messageId: messageId)
-                    self.activityRegistry.end(sessionId: sessionId)
-                    self.pruneLocalPreflightCounts()
+                    if stillOwnsPark {
+                        self.endTurn(sessionId)
+                        self.activityRegistry.end(sessionId: sessionId)
+                    }
+                    self.pruneLocalTurnState()
                 }
             }
 
@@ -5282,7 +5335,22 @@ struct ContentView: View {
                 previousRecap: previousRecap,
                 summaryInstructions: summaryInstructions,
                 recapInstructions: recapInstructions,
-                transcriptChunks: transcriptChunks
+                transcriptChunks: transcriptChunks,
+                isStillOwner: {
+                    // Ours while no NEWER turn has taken the session: Stop
+                    // ends this park (record nil) before the task unwinds, so
+                    // a nil record with no successor's placeholder tracked is
+                    // still our stop to report; a successor's record or its
+                    // own tracked placeholder means the notice must stay off.
+                    if let record = self.turns.record(sessionId) {
+                        return record.preflightToken == parkToken
+                    }
+                    if let tracked = self.localPreflightPlaceholderIds[sessionId],
+                       tracked != messageId {
+                        return false
+                    }
+                    return true
+                }
             )
             // Cancellation / ownership / model-identity gates before ANY
             // relaunch. A failed compaction also stops here (one clear outcome,
@@ -5325,27 +5393,53 @@ struct ContentView: View {
                 excludingMessageId: messageId,
                 userSystemPrompt: turnSampling.systemPrompt
             )
-            let rebuiltPrompt: String
-            if let continuationSuffix {
+            let rebuildConfig = self.modelConfig
+            let rebuildDialect = CompletionEngine.shared.promptDialect
+            var rebuiltPrompt = rendered.prompt
+            // Relay reports delivered on EARLIER steps of this run never live
+            // in `ChatSession.messages` (they are spliced into the live prompt
+            // as continuation-only text), so a rebuild would drop them without
+            // ever summarizing them. Re-attach those not already carried by
+            // this step's own suffix, in the family's own system/directive
+            // frame.
+            let currentSuffixText = continuationSuffix?.text ?? ""
+            let earlierReports = LocalPromptContinuation.reportsNotInSuffix(
+                self.localTurnRelayReports[agentTurnId] ?? [],
+                suffixText: currentSuffixText
+            )
+            if !earlierReports.isEmpty {
+                let earlierDirective = ChatPromptFormatter.harnessInstructionSuffix(
+                    "Earlier delegated-subagent report(s) delivered in this run:\n\n"
+                        + LocalSubagentRelay.boundedContext(earlierReports),
+                    modelConfig: rebuildConfig,
+                    in: .afterSealedTurn
+                )
                 rebuiltPrompt = LocalPromptContinuation.appendingSuffix(
-                    to: rendered.prompt,
-                    suffix: continuationSuffix,
-                    modelConfig: self.modelConfig,
+                    to: rebuiltPrompt,
+                    suffix: .init(text: earlierDirective, kind: .directive(opensAssistantTurn: false)),
+                    modelConfig: rebuildConfig,
                     modelSupportsThinking: modelSupportsThinking,
                     thinkingEnabled: thinkingEnabled,
-                    promptDialect: CompletionEngine.shared.promptDialect
+                    promptDialect: rebuildDialect
                 )
-            } else {
-                rebuiltPrompt = rendered.prompt
+            }
+            if let continuationSuffix {
+                rebuiltPrompt = LocalPromptContinuation.appendingSuffix(
+                    to: rebuiltPrompt,
+                    suffix: continuationSuffix,
+                    modelConfig: rebuildConfig,
+                    modelSupportsThinking: modelSupportsThinking,
+                    thinkingEnabled: thinkingEnabled,
+                    promptDialect: rebuildDialect
+                )
             }
 
             // Only reports whose text actually survived into the relaunched
             // prompt may be marked delivered. Anything else stays pending and
             // will be re-gathered on a later step.
-            let deliverableReports = relayedReports.filter { report in
-                guard let id = ContentView.relayedRunId(inOutput: report) else { return false }
-                return rebuiltPrompt.contains("[SUBAGENT_RESULT] id=\(id.uuidString)")
-            }
+            let deliverableReports = LocalPromptContinuation.deliveredReports(
+                relayedReports, in: rebuiltPrompt
+            )
 
             self.showStatus(
                 "🗂 Compacted \(evictedCount) messages to fit this model's \(window.formatted())-position context — continuing.",
@@ -10734,7 +10828,11 @@ struct ContentView: View {
         // "Stopping" is the honest word: the preemption CANCELS the run (its
         // report and, for an isolated writer, its unapplied worktree are kept),
         // it does not pause it.
-        let isFreshOperatorSend = agentStep == 0 && !isInThinkingContinuation && !preservingTurnIdentity
+        // A step-0 pre-flight relaunch (`preservingTurnIdentity`) is still the
+        // operator's fresh send: it must keep the fresh-send preemption rights
+        // and viewed-image seeding while `isContinuation` below stays true so
+        // it keeps the run's turn identity and pinned mode.
+        let isFreshOperatorSend = agentStep == 0 && !isInThinkingContinuation
         // Computed here rather than beside `turnMode` below because the turn
         // identity just below needs it, and the two MUST agree: this is the
         // same predicate the mint block used when it sat with `turnMode`.
@@ -11381,10 +11479,12 @@ struct ContentView: View {
         }
 
         // The LOCAL pre-flight: compacts BEFORE launch only when the prompt
-        // itself leaves less than `LocalContextPolicy.minimumReplyFloor` in
-        // the context the engine will provision/refuse against. Local engines
-        // clamp `max_tokens` rather than refusing on `prompt + max_tokens`, so
-        // the reply budget is clamped below (`effectiveReplyTokens`) and never
+        // itself leaves fewer positions than this family's minimum prompt
+        // slack (`ServerController.minimumPromptSlack`: 64 on generic, 1 on
+        // NemoChonk / Inkling 2, 2 on DeepSeek V4.1) in the context the
+        // engine will provision/refuse against. Local engines clamp
+        // `max_tokens` rather than refusing on `prompt + max_tokens`, so the
+        // reply budget is clamped below (`effectiveReplyTokens`) and never
         // used as a compaction trigger or a reason to skip pre-flight.
         //
         // The allowance is keyed by `agentTurnId` (the operator turn's identity
@@ -11440,6 +11540,7 @@ struct ContentView: View {
            (localPreflightCounts[agentTurnId] ?? 0) < LocalContextPolicy.maximumPreflightsPerRun {
             if handleLocalContextPreflight(
                 sessionId: turnSessionId,
+                agentTurnId: agentTurnId,
                 promptTokens: pricedPromptTokenCount,
                 window: window,
                 messageId: messageId,
@@ -11532,10 +11633,10 @@ struct ContentView: View {
         // could still be refused) is what used to lose reports permanently.
         // Only mark reports the prompt that ACTUALLY launched provably carries
         // (a pre-flight rebuild or a budget trim may have left some out).
-        let deliveredReports = relayedReports.filter { report in
-            guard let id = Self.relayedRunId(inOutput: report) else { return false }
-            return formattedPrompt.contains("[SUBAGENT_RESULT] id=\(id.uuidString)")
-        }
+        let deliveredReports = LocalPromptContinuation.deliveredReports(
+            relayedReports, in: formattedPrompt
+        )
+        recordLocalTurnRelayReports(deliveredReports, for: agentTurnId)
         markSubagentSummariesRelayed(deliveredReports, sessionId: turnSessionId)
 
         // In-app turn log: one request-log row per chat/agent turn (source
@@ -11594,7 +11695,7 @@ struct ContentView: View {
             sampling: turnSampling
         )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
-        if !isContinuation, let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }) {
+        if isFreshOperatorSend, let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }) {
             let prior = Self.previouslyViewedImageDigests(in: sessions[sIdx].messages)
             if !prior.isEmpty {
                 turns.seedViewedImageDigests(prior, for: turnSessionId, generationId: myGenerationId)
@@ -11628,6 +11729,13 @@ struct ContentView: View {
         let turnModelConfig = modelConfig
         let turnLoadedModelPath = activeLoadedModelPath
         let isNemoChonkTurn = turnModelConfig?.isNemoChonkModel == true
+        // Resolved on the main actor and captured by value, like the model
+        // config: `localToolOutputContextWindow` reads `sessions` (@State) and
+        // the tool loop below runs inside the detached task.
+        let turnLocalContextWindow = localToolOutputContextWindow(for: turnSessionId)
+        let turnToolOutputTokenBudget = effectiveToolOutputTokenBudget(
+            contextWindow: turnLocalContextWindow
+        )
 
         let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
@@ -12445,9 +12553,7 @@ struct ContentView: View {
                                 await AgentHarness.shared.executeTool(
                                     call: call,
                                     workingDirectory: baseWdURL,
-                                    maxOutputLength: self.effectiveToolOutputTokenBudget(
-                                        contextWindow: localToolOutputContextWindow(for: turnSessionId)
-                                    ),
+                                    maxOutputLength: turnToolOutputTokenBudget,
                                     mode: turnMode,
                                     turnId: agentTurnId,
                                     sessionId: turnSessionId,
@@ -12691,7 +12797,7 @@ struct ContentView: View {
                         // here and there must leave them pending.
                         let relayResponses = await self.gatherCompletedSubagentRelayResponses(
                             forSession: turnSessionId,
-                            contextWindow: localToolOutputContextWindow(for: turnSessionId)
+                            contextWindow: turnLocalContextWindow
                         )
                         // The continuation-only text for the NEXT step that is
                         // NOT in `messages`: the relay reports, framed in the
@@ -12699,13 +12805,14 @@ struct ContentView: View {
                         // belonged to THIS step's prompt and was just answered
                         // by `finalDecoded`, which IS stored on `messageId`, so
                         // it is never carried past this step.)
-                        let relayOnlyTurn = (try? framedToolResponses(
-                            relayResponses,
-                            decodedImages: Array(repeating: [], count: relayResponses.count)
-                        ))?.turn ?? ""
-                        let nextSuffix: LocalContinuationSuffix? = relayOnlyTurn.isEmpty
-                            ? nil
-                            : LocalContinuationSuffix(text: relayOnlyTurn, kind: .toolResponse)
+                        let nextSuffix = LocalPromptContinuation.relayToolResponseSuffix(
+                            reports: relayResponses
+                        ) { reports in
+                            (try? framedToolResponses(
+                                reports,
+                                decodedImages: Array(repeating: [], count: reports.count)
+                            ))?.turn ?? ""
+                        }
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (turnModelConfig?.isGemma4Model == true)
@@ -12953,7 +13060,7 @@ struct ContentView: View {
                             // once the relay turn launches.
                             let pendingRelay = await self.gatherCompletedSubagentRelayResponses(
                                 forSession: turnSessionId,
-                                contextWindow: localToolOutputContextWindow(for: turnSessionId)
+                                contextWindow: turnLocalContextWindow
                             )
                             if !pendingRelay.isEmpty {
                                 let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: turnModelConfig, promptDialect: CompletionEngine.shared.promptDialect)

@@ -83,9 +83,27 @@ final class LocalContextPolicyTests: XCTestCase {
     }
 
     func testEffectiveReplyTokensClampsToPromptHeadroom() {
+        // NemoChonk / Inkling 2: 1-position slack, no reserved last position.
         XCTAssertEqual(
             LocalContextPolicy.effectiveReplyTokens(
-                requested: 200_000, promptTokens: 10_000, window: 32_768
+                requested: 200_000, promptTokens: 10_000, window: 32_768,
+                minimumPromptSlack: 1, reservesLastPosition: false
+            ),
+            22_768
+        )
+        // Generic `turnFit`: 64-position slack, 512-row headroom, 64 floor.
+        XCTAssertEqual(
+            LocalContextPolicy.effectiveReplyTokens(
+                requested: 200_000, promptTokens: 10_000, window: 32_768,
+                minimumPromptSlack: 64, reservesLastPosition: false
+            ),
+            22_256
+        )
+        // DeepSeek V4.1: 2-position slack, last position reserved.
+        XCTAssertEqual(
+            LocalContextPolicy.effectiveReplyTokens(
+                requested: 200_000, promptTokens: 10_000, window: 32_768,
+                minimumPromptSlack: 2, reservesLastPosition: true
             ),
             22_767
         )

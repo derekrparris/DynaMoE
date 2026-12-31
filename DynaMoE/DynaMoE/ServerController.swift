@@ -1194,29 +1194,29 @@ final class ServerController: ObservableObject {
             bounds.append(promptCap)
         }
         if let contextLength, contextLength > 0 {
-            bounds.append(max(1, contextLength - slack))
+            bounds.append(max(0, contextLength - slack))
         }
         if let provisionedContextLength, provisionedContextLength > 0 {
-            bounds.append(max(1, provisionedContextLength - slack))
+            bounds.append(max(0, provisionedContextLength - slack))
         }
         return bounds.min()
     }
 
     /// Minimum positions a prompt must leave in the provisioned cache on the
-    /// loaded family to be accepted without a prompt-length refusal:
+    /// loaded family to be accepted AND still generate at least one token:
     ///   * 64 on generic (`KVCacheProvisioning.minimumPromptSlack` — `turnFit`
     ///     refuses `headroom < 64`);
     ///   * 1 on NemoChonk / Inkling 2 (`NemoChonkPreflight` / `Inkling2Preflight`
     ///     refuse `prompt >= contextLength`, and return `contextLength - prompt`
     ///     as the reply budget — so `prompt = limit - 1` yields a 1-token reply);
-    ///   * 1 on DeepSeek V4.1 as well (its runner accepts `prompt <= limit` and
-    ///     caps generation at `limit - prompt - 1`, so `limit - 1` is accepted
-    ///     without refusal; `reservesLastCachePosition` handles its reply cap).
+    ///   * 2 on DeepSeek V4.1: its runner accepts `prompt <= limit`, but caps
+    ///     generation at `limit - prompt - 1` (`DeepSeekV41TurnRunner.run`), so
+    ///     a prompt of `limit - 1` is accepted with ZERO generated tokens.
+    ///     Leaving 2 positions (`limit - 2`) is what yields a one-token reply.
     nonisolated static func minimumPromptSlack(config: ModelConfig?) -> Int {
         guard let config else { return 1 }
-        if config.isNemoChonkModel || config.isInkling2Model || config.isDeepSeekV41Model {
-            return 1
-        }
+        if config.isDeepSeekV41Model { return 2 }
+        if config.isNemoChonkModel || config.isInkling2Model { return 1 }
         return KVCacheProvisioning.minimumPromptSlack
     }
 
@@ -1393,9 +1393,18 @@ final class ServerController: ObservableObject {
             // other after a client's JSON float conversion.
             let promptCap = ServerController.resolvedMaxPromptTokens
             let contextLength = await MainActor.run {
-                CompletionEngine.shared.promptModelConfig?.effectiveMaxPositionEmbeddings
+                CompletionEngine.shared.advertisedModelContextLength()
             }
-            let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
+            // Price the vision tower's decoded weights when the checkpoint can
+            // take pictures: `/v1/models` advertises `capabilities.vision`, so
+            // its budget bound must cover an image-bearing request too (vision
+            // is ignored by families whose window does not depend on it).
+            let provisionedContextLength = await MainActor.run {
+                let engine = CompletionEngine.shared
+                return engine.provisionedContextLength(
+                    includesVision: ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
+                )
+            }
             switch wire {
             case .openai:
                 return try context.responseEncoder.encode(
@@ -1455,9 +1464,18 @@ final class ServerController: ObservableObject {
             }
             let promptCap = ServerController.resolvedMaxPromptTokens
             let contextLength = await MainActor.run {
-                CompletionEngine.shared.promptModelConfig?.effectiveMaxPositionEmbeddings
+                CompletionEngine.shared.advertisedModelContextLength()
             }
-            let provisionedContextLength = await MainActor.run { CompletionEngine.shared.provisionedContextLength }
+            // Price the vision tower's decoded weights when the checkpoint can
+            // take pictures: `/v1/models` advertises `capabilities.vision`, so
+            // its budget bound must cover an image-bearing request too (vision
+            // is ignored by families whose window does not depend on it).
+            let provisionedContextLength = await MainActor.run {
+                let engine = CompletionEngine.shared
+                return engine.provisionedContextLength(
+                    includesVision: ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
+                )
+            }
             let now = Date()
             switch wire {
             case .openai:
@@ -2968,12 +2986,6 @@ final class ServerController: ObservableObject {
         }
     }
 
-    /// Stamp a non-streaming turn failure's generated-token count onto the
-    /// log row. `recordTurnOutcome` runs only on success and `runTurn` throws
-    /// on `.failedTurn`, so without this a failure after output would leave
-    /// the persisted error row's output-token count nil — mirroring the
-    /// streaming paths' `recordStreamedPartialOutcome` minus the streamed
-    /// text, which the non-streaming pipeline does not retain per row.
     /// Maps a terminal `.failedTurn` event onto the wire-shaped error so a
     /// runner-side prompt-length refusal surfaces as `400 context_length_exceeded`
     /// (OpenAI) / `invalid_request_error` (Anthropic), never HTTP 500 or SSE
@@ -2988,6 +3000,33 @@ final class ServerController: ObservableObject {
         return ServerAPIError.internalError(failure.message)
     }
 
+    /// The `error` object an OpenAI SSE writer emits for a terminal
+    /// `.failedTurn`.
+    ///
+    /// `promptTooLong` is the one new wire classification: it surfaces as
+    /// `invalid_request_error` + `context_length_exceeded`, matching the
+    /// non-streaming route. Every other failure keeps the streaming frame this
+    /// server has always emitted (`server_error`, or `cancelled` with no code),
+    /// so adding the new classification changes no unrelated failure.
+    nonisolated static func openAIStreamingFailure(
+        _ failure: TurnFailure
+    ) -> (message: String, type: String, code: String?) {
+        if failure.cancelled || failure.kind == .cancelled {
+            return (TurnExecutionQueue.cancelledDuringTheTurn, "cancelled", nil)
+        }
+        if failure.kind == .promptTooLong {
+            let apiError = wireFailureError(failure)
+            return (apiError.message, apiError.openAIWireType, apiError.openAICode)
+        }
+        return (failure.message, "server_error", nil)
+    }
+
+    /// Stamp a non-streaming turn failure's generated-token count onto the
+    /// log row. `recordTurnOutcome` runs only on success and `runTurn` throws
+    /// on `.failedTurn`, so without this a failure after output would leave
+    /// the persisted error row's output-token count nil — mirroring the
+    /// streaming paths' `recordStreamedPartialOutcome` minus the streamed
+    /// text, which the non-streaming pipeline does not retain per row.
     nonisolated static func recordFailedTurnTokenCount(logBox: ServerRequestLogBox?, failure: TurnFailure) {
         logBox?.modify { row in
             row.outputTokens = failure.tokensGenerated
@@ -3283,12 +3322,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    let apiError = Self.wireFailureError(failure)
-                    logErrorMessage = apiError.recordableMessage
+                    let payload = Self.openAIStreamingFailure(failure)
+                    logErrorMessage = payload.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: apiError.message,
-                        type: apiError.openAIWireType,
-                        code: apiError.openAICode
+                        message: payload.message,
+                        type: payload.type,
+                        code: payload.code
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3587,12 +3626,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    let apiError = Self.wireFailureError(failure)
-                    logErrorMessage = apiError.recordableMessage
+                    let payload = Self.openAIStreamingFailure(failure)
+                    logErrorMessage = payload.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: apiError.message,
-                        type: apiError.openAIWireType,
-                        code: apiError.openAICode
+                        message: payload.message,
+                        type: payload.type,
+                        code: payload.code
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))

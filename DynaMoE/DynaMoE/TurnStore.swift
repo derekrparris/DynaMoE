@@ -889,16 +889,6 @@ struct TurnStore {
         return token
     }
 
-    /// Drops a parked record, but only the park its own task created.
-    ///
-    /// The token is the guard, and it has to be: two parks can stand for the same
-    /// conversation in sequence. A preemption retry that loses its claim
-    /// re-enters the slot wait from INSIDE the outer task, which parks again and
-    /// registers its own wait; the outer task then unwinds and would clear the
-    /// inner wait's record if it cleared by state alone. That record is the only
-    /// thing holding the send gate shut and the Stop control drawn for as long as
-    /// the inner wait lasts, so blanking it accepted a second send for the same
-    /// prompt, which the inner wait then launched as a duplicate turn.
     /// Parks a turn whose step is running a LOCAL context pre-flight compaction
     /// before its next launch.
     ///
@@ -957,6 +947,16 @@ struct TurnStore {
         records.compactMap { $0.value.preflightToken != nil ? $0.key : nil }
     }
 
+    /// Drops a parked record, but only the park its own task created.
+    ///
+    /// The token is the guard, and it has to be: two parks can stand for the same
+    /// conversation in sequence. A preemption retry that loses its claim
+    /// re-enters the slot wait from INSIDE the outer task, which parks again and
+    /// registers its own wait; the outer task then unwinds and would clear the
+    /// inner wait's record if it cleared by state alone. That record is the only
+    /// thing holding the send gate shut and the Stop control drawn for as long as
+    /// the inner wait lasts, so blanking it accepted a second send for the same
+    /// prompt, which the inner wait then launched as a duplicate turn.
     @discardableResult
     mutating func endPark(sessionId: UUID?, token: UUID) -> Bool {
         guard let sessionId,

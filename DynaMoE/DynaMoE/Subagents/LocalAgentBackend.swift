@@ -175,6 +175,10 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                         // a failure contradicts the "Stopping…" the operator was
                         // shown and throws away the run's partial report.
                         if prepared.claim.wasCancelled { throw AgentBackendError.cancelled }
+                        if let launchError = error as? CompletionLaunchError,
+                           case .promptTooLong(let message) = launchError {
+                            throw AgentBackendError.refused(message)
+                        }
                         throw error
                     }
                 }

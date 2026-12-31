@@ -3444,7 +3444,7 @@ Reviewed at HEAD `91efaa9` (working tree clean). No P1/P2 found. The low-severit
   a client trusting the latter got a `400 context_length_exceeded` from the engine preflight.
   `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:provisionedContextLength:minimumPromptSlack:)`
   now advertises the smallest of `promptCap`, `contextLength` and `provisionedContextLength` less the family's
-  minimum prompt slack (`1` on Mistral 5 Nano / Inkling 2 / DeepSeek V4.1, `64` on generic), and still advertises
+  minimum prompt slack (`1` on Mistral 5 Nano / Inkling 2, `2` on DeepSeek V4.1, `64` on generic), and still advertises
   the budget bound when the server cap is disabled (`0`), so it never promises a prompt the engine refuses.
   Gate: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`.
 - **`ChatPromptFormatter.openAIToolCallEchoPrefix` and `anthropicToolCallEchoPrefix`** were
@@ -3637,7 +3637,7 @@ pre-flight park state:
   `prompt >= contextLength` and return `contextLength - prompt` as the reply budget) that compacted prompts
   of `window - 63 ... window - 1` that the engine would have accepted, and under-clamped `max_tokens` by one
   on every NemoChonk/Inkling turn. `LocalContextPolicy.shouldCompact` and `effectiveReplyTokens` now take
-  `minimumPromptSlack` (1 on NemoChonk / Inkling 2 / DeepSeek V4.1, 64 on generic `turnFit`) and
+  `minimumPromptSlack` (1 on NemoChonk / Inkling 2, 2 on DeepSeek V4.1, 64 on generic `turnFit`) and
   `reservesLastPosition` (DeepSeek's runner cap `limit - prompt - 1`; generic `turnFit`'s own
   `max(64, headroom - turnHeadroomRows)` clamp is mirrored on generic). Pre-flight reads the slack from the
   loaded engine's config (`CompletionEngine.shared.promptModelConfig`), and prices images against that same
@@ -3682,17 +3682,32 @@ pre-flight park state:
   `@State` off-actor.
 
 **The tally (after the PR #155 third review pass).** `xcodebuild build-for-testing` (arm64,
-`-parallel-testing-enabled NO`) succeeded with **zero new warnings** against the pre-fix `main` baseline
-(1,589 vs 1,679 warning lines; 90 pre-existing actor-isolation warnings removed, none added).
+`-parallel-testing-enabled NO`) succeeded with **zero new warnings** against a fresh `main` (`a45ae79`)
+baseline (1,589 vs 1,691 warning lines; 102 warning lines removed, 94 of them actor-isolation, none added).
 `Tools/plan_lint.py`: **0 findings** on both plans. XCTest (`-parallel-testing-enabled NO`, three-part
-`-only-testing:DynaMoETests/<Class>` identifiers in batches of four with per-class presence verified and
-single-class fallback, per-case `passed`/`skipped` lines counted): **70 test classes plus the 2 targeted
-`DynaMoETests` Gemma tool-format cases, 1,078 passed, 17 skipped (opt-in real-checkpoint/cloud gates),
-0 failures — 1,095 distinct cases** (the 1,050 from round 2 plus `CloudAgentBackendLogicTests` and 13 new
-cases in `LocalPreflightFamilySlackTests` (4), `LocalPromptContinuationAllFamiliesParityTests` (2),
+`-only-testing:DynaMoETests/<Class>` identifiers in batches with per-class presence verified, per-case
+`passed`/`skipped` lines counted): **70 test classes plus the 2 targeted `DynaMoETests` Gemma tool-format
+cases, 1,078 passed, 17 skipped (opt-in real-checkpoint/cloud gates), 0 failures — 1,095 distinct cases**
+(the 1,050 from round 2 plus `CloudAgentBackendLogicTests` and 9 new cases in
+`LocalPreflightFamilySlackTests` (4), `LocalPromptContinuationAllFamiliesParityTests` (2),
 `HeadlessHardTrimPairingTests` (1) and `PreflightParkRound3Tests` (2) — 4 new classes, 9 new cases, plus
 `CloudAgentBackendLogicTests`'s 36 cases: 34 passed, 2 opt-in cloud skips — 34 + 9 = 43 new passed cases,
 15 + 2 = 17 skipped, 1,035 + 43 = 1,078 passed).
+
+**The fourth review pass (`dcc68d4` review)** added `DynaMoETests/PR155Round4ReviewTests.swift` (7 classes,
+11 cases) and fixed: DeepSeek's minimum prompt slack is now 2 (advertised/pre-flight boundary = `limit - 2`,
+the largest prompt that still generates one token); an empty relay list no longer builds a non-empty
+pre-flight suffix on ChatML / Ling / Spark; a cancelled pre-flight task's `defer` only clears its own
+placeholder id, sidebar activity entry and status while no newer turn owns the session; earlier steps'
+relay reports are re-attached on a pre-flight rebuild (they never live in `ChatSession.messages`) unless the
+current suffix already carries them; a step-0 pre-flight relaunch still counts as a fresh send for
+background preemption and viewed-image seeding; Inkling 2 no longer reuses an over-budget cached forward;
+`/v1/models` advertises Inkling's own window and prices NemoChonk vision; OpenAI SSE error types for
+unrelated failures stay `server_error`; `neededSeqLen` / DeepSeek's needed length are overflow-safe; and
+the round-2/round-3 test fixtures with stale family clamps were corrected. Final verification on the fixed
+tree: **76 test classes + the 2 targeted `DynaMoETests` Gemma cases, 1,089 passed, 17 skipped, 0 failures —
+1,106 cases**; `xcodebuild build-for-testing` succeeded with the same warning set as above; `Tools/plan_lint.py`
+0 findings on both plans.
 
 
 ## 5. Verification commands

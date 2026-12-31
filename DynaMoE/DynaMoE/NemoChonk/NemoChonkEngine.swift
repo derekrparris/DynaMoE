@@ -93,7 +93,9 @@ nonisolated public enum NemoChonkContextBudget {
     ///     `affordable`; a budget drop (or a new vision charge) caps it at
     ///     `affordable` so the turn never allocates past its memory budget.
     ///
-    /// Never above `affordable`, and never below 1.
+    /// Never above `max(1, affordable)` (a non-positive `affordable` is treated
+    /// as 1, matching the memory plans, which always return at least 1), and
+    /// never below 1.
     public static func provisionedRows(
         promptTokens: Int,
         requestedReplyTokens: Int,
