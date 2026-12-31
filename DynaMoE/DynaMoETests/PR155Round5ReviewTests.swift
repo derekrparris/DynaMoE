@@ -602,7 +602,7 @@ final class PromptContinuationChainingRound5Tests: XCTestCase {
         let report = "[SUBAGENT_RESULT] id=\(reportId.uuidString) status=completed role=researcher\nEarlier report"
         let continuation = LocalContinuationSuffix(
             text: "CURRENT_STEP_SUFFIX",
-            kind: .directive(opensAssistantTurn: false)
+            kind: .directive
         )
         for family in families {
             let rebuilt = LocalPromptContinuation.appendingContinuation(

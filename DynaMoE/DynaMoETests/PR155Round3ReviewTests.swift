@@ -154,7 +154,7 @@ final class LocalPromptContinuationAllFamiliesParityTests: XCTestCase {
     /// (i.e. strips ONLY the trailing assistant prefix and appends the suffix
     /// verbatim, with no extra newline or assistant opener) for every family,
     /// thinking on/off, and every directive kind.
-    func testDirectiveSuffixesAppendVerbatimToSealedHistoryAcrossAllFamilies() {
+    func testDirectiveSuffixesAppendVerbatimToSealedHistoryAcrossAllFamilies() throws {
         let families: [(name: String, config: ModelConfig, supportsThinking: Bool)] = [
             ("ChatML", ModelConfig(), true),
             ("ChatML-nonThinking", ModelConfig(), false),
@@ -220,10 +220,7 @@ final class LocalPromptContinuationAllFamiliesParityTests: XCTestCase {
                 if family.config.isLingModel { cases.append(lingNative) }
 
                 for suffixText in cases {
-                    let suffix = LocalPromptContinuation.directiveSuffix(
-                        suffixText, modelConfig: family.config,
-                        thinkingEnabled: effectiveThinking, promptDialect: dialect
-                    )
+                    let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(suffixText))
                     let rebuilt = LocalPromptContinuation.appendingSuffix(
                         to: rebuiltBase, suffix: suffix, modelConfig: family.config,
                         modelSupportsThinking: family.supportsThinking,

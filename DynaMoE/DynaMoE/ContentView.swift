@@ -255,12 +255,15 @@ struct ContentView: View {
     /// The assistant placeholder each in-flight local pre-flight owns, so
     /// cancelling a pre-flight never clears a newer turn's bubble.
     @State private var localPreflightPlaceholderIds: [UUID: UUID] = [:]
-    /// Relay reports a local agent run has already delivered to the model in
-    /// its spliced continuation prompts, keyed by `TurnIdentity.agentTurnId`.
-    /// They never live in `ChatSession.messages`, so a later pre-flight rebuild
-    /// would otherwise drop them from the prompt without ever summarizing them;
-    /// the rebuild re-attaches them (unless the step's own suffix already
-    /// carries the same report). Pruned with `localPreflightCounts`.
+    /// Relay reports a local agent run has already delivered to the model,
+    /// keyed by `TurnIdentity.agentTurnId`. Mid-run and end-of-run reports only
+    /// ever lived in spliced continuation prompts, never in
+    /// `ChatSession.messages`, so a pre-flight rebuild must re-attach them or
+    /// they are lost. Start-of-turn reports ALSO live in a hidden
+    /// `isPromptOnly` user row that `renderLocalWeightsPrompt` renders; the
+    /// rebuild checks both the rendered prompt and the step's suffix before
+    /// re-attaching, so no report is duplicated. Pruned with
+    /// `localPreflightCounts` to live turns.
     @State private var localTurnRelayReports: [UUID: [String]] = [:]
     /// Sessions pinned against retention while a generation unwinds or a
     /// replacement is being sent. `stopAutoregressiveGeneration` flips
@@ -496,11 +499,14 @@ struct ContentView: View {
     }
 
     /// Drops pre-flight counts and delivered-relay entries for turn identities
-    /// that are no longer live in `TurnStore`. Bounded so a failed or stopped
-    /// pre-flight can never permanently reduce a later send's allowance, and
-    /// memory cannot grow without bound.
+    /// that have no live record or park in `TurnStore` (`liveSessionIds`, NOT
+    /// `identities` — `TurnStore.end` deliberately keeps `identities` for late
+    /// continuations, so pruning against `identities` kept ended runs' entries
+    /// alive indefinitely). Bounded by the number of live turns, so a failed
+    /// or stopped pre-flight can never permanently reduce a later send's
+    /// allowance and memory cannot grow without bound.
     private func pruneLocalTurnState() {
-        let liveTurnIds = Set(turns.identities.values.map(\.agentTurnId))
+        let liveTurnIds = Self.liveAgentTurnIds(in: turns)
         if !localPreflightCounts.isEmpty {
             localPreflightCounts = localPreflightCounts.filter { liveTurnIds.contains($0.key) }
         }
@@ -509,9 +515,18 @@ struct ContentView: View {
         }
     }
 
+    /// The `agentTurnId`s of turns that currently hold a record or park in
+    /// `store`. Pure over `TurnStore` so the pruning rule is directly testable.
+    static func liveAgentTurnIds(in store: TurnStore) -> Set<UUID> {
+        Set(store.liveSessionIds.compactMap { store.identity($0)?.agentTurnId })
+    }
+
     /// Remembers relay reports this local run has delivered so a later
-    /// pre-flight rebuild can put them back in the prompt (they are never
-    /// written to `ChatSession.messages`). Deduplicated by run id.
+    /// pre-flight rebuild can put back any that are not already in the
+    /// rendered history or suffix (mid-run reports are never written to
+    /// `ChatSession.messages`; start-of-turn reports also sit in an
+    /// `isPromptOnly` row and are filtered out at rebuild time).
+    /// Deduplicated by run id.
     private func recordLocalTurnRelayReports(_ reports: [String], for agentTurnId: UUID) {
         guard !reports.isEmpty else { return }
         var stored = localTurnRelayReports[agentTurnId] ?? []
@@ -1651,20 +1666,59 @@ struct ContentView: View {
 
     /// The local window for the turn running in `sessionId`: the loaded
     /// engine's provisioned context when that engine is the model this turn
-    /// runs on, else nil (never another checkpoint's window).
+    /// runs on, else nil (never another checkpoint's window, and never a
+    /// local window for a cloud or Apple Foundation Model turn).
     private func localToolOutputContextWindow(for sessionId: UUID?) -> Int? {
-        guard let sessionId,
-              let session = sessions.first(where: { $0.id == sessionId }) else {
-            return CompletionEngine.shared.provisionedContextLength
-        }
-        if let pinnedPath = session.selectedModelPath, !pinnedPath.isEmpty,
-           !Self.modelPathsMatch(pinnedPath, AppleFoundationModelService.modelPath),
-           let enginePath = CompletionEngine.shared.loadedModelPath,
-           !Self.modelPathsMatch(pinnedPath, enginePath) {
+        let session = sessionId.flatMap { id in sessions.first(where: { $0.id == id }) }
+        return Self.localToolOutputContextWindow(
+            for: session,
+            installedModelPath: installedModelPath,
+            installedIsCloud: isCloudModelActive,
+            loadedEngineModelPath: CompletionEngine.shared.loadedModelPath,
+            provisionedWindow: { includesVision in
+                CompletionEngine.shared.provisionedContextLength(includesVision: includesVision)
+            }
+        )
+    }
+
+    /// Pure rule behind `localToolOutputContextWindow(for:)`, using the same
+    /// backend guards as `visibleLocalContextWindow`: nil for an unresolved
+    /// cloud selection, a cloud conversation (pinned or defaulted to an
+    /// installed cloud backend), an Apple Foundation Model conversation
+    /// (pinned, or unpinned while AFM is installed), or a chat pinned to a
+    /// different local checkpoint than the loaded engine.
+    nonisolated static func localToolOutputContextWindow(
+        for session: ChatSession?,
+        installedModelPath: String?,
+        installedIsCloud: Bool,
+        loadedEngineModelPath: String?,
+        provisionedWindow: (Bool) -> Int?
+    ) -> Int? {
+        if let session {
+            if CloudModelAddress.selectionIsUnresolved(
+                modelId: session.selectedModelId, modelPath: session.selectedModelPath
+            ) { return nil }
+            if CloudModelAddress.conversationUsesCloudBackend(
+                modelId: session.selectedModelId,
+                modelPath: session.selectedModelPath,
+                installedIsCloud: installedIsCloud
+            ) { return nil }
+            if sessionUsesAppleFoundationModel(
+                session, installedModelPath: installedModelPath
+            ) { return nil }
+            if let pinnedPath = session.selectedModelPath, !pinnedPath.isEmpty,
+               !CloudModelAddress.isCloudPath(pinnedPath),
+               !Self.modelPathsMatch(pinnedPath, AppleFoundationModelService.modelPath),
+               let enginePath = loadedEngineModelPath,
+               !Self.modelPathsMatch(pinnedPath, enginePath) {
+                return nil
+            }
+        } else if installedIsCloud
+                    || installedModelPath == AppleFoundationModelService.modelPath {
             return nil
         }
-        let hasImages = Self.sessionHasImages(session)
-        return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
+        let hasImages = session.map(Self.sessionHasImages) ?? false
+        return provisionedWindow(hasImages)
     }
 
     /// Whether two model paths name the same checkpoint directory/file after
@@ -2206,11 +2260,20 @@ struct ContentView: View {
     /// Model. Like the weights path, a session without explicit model fields
     /// runs against whatever backend is currently active.
     private func sessionUsesAppleFoundationModel(_ session: ChatSession) -> Bool {
+        Self.sessionUsesAppleFoundationModel(
+            session, installedModelPath: installedModelPath
+        )
+    }
+
+    nonisolated static func sessionUsesAppleFoundationModel(
+        _ session: ChatSession,
+        installedModelPath: String?
+    ) -> Bool {
         if session.selectedModelId == AppleFoundationModelService.modelId { return true }
         if let path = session.selectedModelPath, !path.isEmpty {
             return path == AppleFoundationModelService.modelPath
         }
-        return isAppleFoundationModelActive
+        return installedModelPath == AppleFoundationModelService.modelPath
     }
 
     /// Installs the system on-device model as the active backend. Nothing loads
@@ -5164,6 +5227,87 @@ struct ContentView: View {
         }
     }
 
+    /// The message snapshot a local pre-flight summarizes and cuts: excludes
+    /// transient UI rows, the step's own assistant placeholder, and hidden
+    /// `isPromptOnly` relay rows (which `summarizeAndRewriteLocalHistory`
+    /// carries forward verbatim via `messagesAdded`).
+    nonisolated static func localPreflightSnapshot(
+        messages: [ChatMessage],
+        excludingMessageId: UUID?
+    ) -> [ChatMessage] {
+        messages.filter {
+            $0.isTransient != true && $0.isPromptOnly != true && $0.id != excludingMessageId
+        }
+    }
+
+    /// Composes the relaunched prompt after a local pre-flight compaction and
+    /// decides which of this step's `relayedReports` it actually delivers.
+    ///
+    /// Pure and shared with `handleLocalContextPreflight` so the exact rebuild
+    /// rule is executable in tests: reports recorded for the run are
+    /// re-attached ONLY when their `[SUBAGENT_RESULT] id=` marker is in neither
+    /// the rendered base prompt (which already carries start-of-turn
+    /// `isPromptOnly` relay rows) nor this step's continuation suffix, and
+    /// `deliverableReports` keeps only this step's reports whose marker
+    /// survived into the final prompt.
+    nonisolated static func rebuiltLocalPreflightPrompt(
+        renderedPrompt: String,
+        recordedReports: [String],
+        relayedReports: [String],
+        continuationSuffix: LocalContinuationSuffix?,
+        modelConfig: ModelConfig?,
+        modelSupportsThinking: Bool,
+        thinkingEnabled: Bool,
+        promptDialect: DeepSeekV41PromptDialect
+    ) -> (prompt: String, deliverableReports: [String]) {
+        let earlierReports = LocalPromptContinuation.reportsNotAlreadyPresent(
+            recordedReports,
+            inPrompt: renderedPrompt,
+            suffixText: continuationSuffix?.text ?? ""
+        )
+        let prompt = LocalPromptContinuation.appendingContinuation(
+            to: renderedPrompt,
+            earlierReports: earlierReports,
+            continuationSuffix: continuationSuffix,
+            modelConfig: modelConfig,
+            modelSupportsThinking: modelSupportsThinking,
+            thinkingEnabled: thinkingEnabled,
+            promptDialect: promptDialect
+        )
+        // Only reports whose marker actually survived into the relaunched
+        // prompt may be marked delivered; anything else stays pending.
+        let deliverable = LocalPromptContinuation.deliveredReports(relayedReports, in: prompt)
+        return (prompt, deliverable)
+    }
+
+    /// Applies a terminal runner failure to its assistant placeholder row.
+    ///
+    /// A `.promptTooLong` refusal writes `failure.message` (which carries the
+    /// actionable remedy text) into the message content so it persists in the
+    /// transcript after the 6-second status pill dismisses — matching a
+    /// launch-side refusal, and covering DeepSeek V4.1 whose prompt-length
+    /// refusal happens in its runner rather than `launchTurn`. Other failure
+    /// kinds keep their existing pill-only reporting. Always clears
+    /// `prefillStatus` and `isThinking` on the target row. Returns true when
+    /// the placeholder row was found and updated.
+    @discardableResult
+    nonisolated static func applyRunnerFailureToPlaceholder(
+        _ failure: TurnFailure,
+        messageId: UUID?,
+        in messages: inout [ChatMessage]
+    ) -> Bool {
+        guard let messageId,
+              let mIdx = messages.firstIndex(where: { $0.id == messageId }) else {
+            return false
+        }
+        if failure.kind == .promptTooLong {
+            messages[mIdx].content = failure.message
+        }
+        messages[mIdx].prefillStatus = nil
+        messages[mIdx].isThinking = false
+        return true
+    }
+
     /// Runs the local context pre-flight as a FIRST-CLASS turn state.
     ///
     /// The pass parks the turn in `TurnStore` (`parkForPreflight`) with a
@@ -5213,9 +5357,14 @@ struct ContentView: View {
         // Transient rows are UI progress, never conversation. Exclude the
         // step's own placeholder from the snapshot too: it is empty and has
         // nothing to summarize, and `kept` below carries the other rows.
-        let all = sessions[sessionIdx].messages.filter {
-            $0.isTransient != true && $0.id != messageId
-        }
+        // Prompt-only relay rows are excluded from the compaction cut as well
+        // (they are machinery for THIS turn, not user turns to summarize or
+        // count against `keepRecentMessages`); `messagesAdded` carries them
+        // forward verbatim so `renderLocalWeightsPrompt` still renders them.
+        let all = Self.localPreflightSnapshot(
+            messages: sessions[sessionIdx].messages,
+            excludingMessageId: messageId
+        )
         guard let plan = CloudCompactionBoundary.plan(
             messages: all,
             keepRecentMessages: 8
@@ -5395,33 +5544,26 @@ struct ContentView: View {
             )
             let rebuildConfig = self.modelConfig
             let rebuildDialect = CompletionEngine.shared.promptDialect
-            // Relay reports delivered on EARLIER steps of this run never live
-            // in `ChatSession.messages` (they are spliced into the live prompt
-            // as continuation-only text), so a rebuild would drop them without
-            // ever summarizing them. Re-attach those not already carried by
-            // this step's own suffix, in the family's own system/directive
-            // frame, then apply this step's continuation suffix on top.
-            let currentSuffixText = continuationSuffix?.text ?? ""
-            let earlierReports = LocalPromptContinuation.reportsNotInSuffix(
-                self.localTurnRelayReports[agentTurnId] ?? [],
-                suffixText: currentSuffixText
-            )
-            let rebuiltPrompt = LocalPromptContinuation.appendingContinuation(
-                to: rendered.prompt,
-                earlierReports: earlierReports,
+            // Mid-run / end-of-run relay reports delivered on earlier steps
+            // never live in `ChatSession.messages` (they were spliced into the
+            // live prompt as continuation-only text), so a rebuild would drop
+            // them without ever summarizing them. Start-of-turn reports DO live
+            // in a hidden `isPromptOnly` row that `renderLocalWeightsPrompt`
+            // already renders into `rendered.prompt`. Re-attach only reports
+            // present in NEITHER the rendered base prompt NOR this step's own
+            // suffix, then apply this step's continuation suffix on top.
+            let rebuild = Self.rebuiltLocalPreflightPrompt(
+                renderedPrompt: rendered.prompt,
+                recordedReports: self.localTurnRelayReports[agentTurnId] ?? [],
+                relayedReports: relayedReports,
                 continuationSuffix: continuationSuffix,
                 modelConfig: rebuildConfig,
                 modelSupportsThinking: modelSupportsThinking,
                 thinkingEnabled: thinkingEnabled,
                 promptDialect: rebuildDialect
             )
-
-            // Only reports whose text actually survived into the relaunched
-            // prompt may be marked delivered. Anything else stays pending and
-            // will be re-gathered on a later step.
-            let deliverableReports = LocalPromptContinuation.deliveredReports(
-                relayedReports, in: rebuiltPrompt
-            )
+            let rebuiltPrompt = rebuild.prompt
+            let deliverableReports = rebuild.deliverableReports
 
             self.showStatus(
                 "🗂 Compacted \(evictedCount) messages to fit this model's \(window.formatted())-position context — continuing.",
@@ -6736,26 +6878,66 @@ struct ContentView: View {
         modelSupportsThinking: Bool,
         thinkingEnabled: Bool,
         thinkingEffortLevel: ThinkingEffort?,
-        excludingMessageId: UUID? = nil,
+        excludingMessageId: UUID?,
         userSystemPrompt: String? = nil
     ) -> (prompt: String, images: [TurnImage]) {
-        let sessionIdx = sessionIndex
-        let currentSessionId = sessions[sessionIndex].id
+        let session = sessions[sessionIndex]
+        let sessionId = session.id
+        return Self.renderLocalWeightsPrompt(
+            session: session,
+            historyMessages: session.messages.filter { $0.id != excludingMessageId },
+            sessionMode: sessionMode,
+            sendRunsAgentLoop: sendRunsAgentLoop,
+            sessionModelName: sessionModelName,
+            modelSupportsThinking: modelSupportsThinking,
+            thinkingEnabled: thinkingEnabled,
+            thinkingEffortLevel: thinkingEffortLevel,
+            userSystemPrompt: userSystemPrompt ?? systemPrompt,
+            modelConfig: modelConfig,
+            summary: summary,
+            activeLoadedModelPath: activeLoadedModelPath,
+            defaultAgentToolsEnabled: defaultAgentToolsEnabled,
+            workingDirectory: resolvedWorkingDirectoryURL(for: sessionId),
+            toolSet: sendToolSet(
+                for: sessionId, mode: sessionMode, runsAgentLoop: sendRunsAgentLoop
+            ),
+            nemoChonkEffortLevel: nemoChonkEffortLevel(for: session),
+            promptDialect: CompletionEngine.shared.promptDialect
+        )
+    }
+
+    /// Pure body of `renderLocalWeightsPrompt`: renders `historyMessages` for
+    /// `session` with the caller's resolved turn settings. Static and
+    /// nonisolated so tests can drive the REAL renderer (including hidden
+    /// `isPromptOnly` relay rows) without a window or a loaded model.
+    nonisolated static func renderLocalWeightsPrompt(
+        session: ChatSession,
+        historyMessages: [ChatMessage],
+        sessionMode: AgentMode,
+        sendRunsAgentLoop: Bool,
+        sessionModelName: String?,
+        modelSupportsThinking: Bool,
+        thinkingEnabled: Bool,
+        thinkingEffortLevel: ThinkingEffort?,
+        userSystemPrompt: String,
+        modelConfig: ModelConfig?,
+        summary: ModelSummary?,
+        activeLoadedModelPath: String?,
+        defaultAgentToolsEnabled: Bool,
+        workingDirectory: URL?,
+        toolSet: AgentTurnToolSet?,
+        nemoChonkEffortLevel: NemoChonkEffort?,
+        promptDialect: DeepSeekV41PromptDialect
+    ) -> (prompt: String, images: [TurnImage]) {
+        let currentSessionId = session.id
         // The system prompt the turn was admitted with. A fresh send passes
         // the window's own value; a continuation re-rendered after a
         // compaction passes the turn's snapshot, so a profile change in
         // another chat cannot rewrite the system block mid-run.
-        let resolvedSystemPrompt = userSystemPrompt ?? systemPrompt
-        // The history this prompt renders: every message except the empty
-        // assistant placeholder the step is writing into. Excluded by ID rather
-        // than by position, because a compaction rewrite can put the
-        // placeholder after carried rows.
-        let historyMessages: [ChatMessage] = excludingMessageId == nil
-            ? Array(sessions[sessionIdx].messages.dropLast())
-            : sessions[sessionIdx].messages.filter { $0.id != excludingMessageId }
+        let resolvedSystemPrompt = userSystemPrompt
         // Build prompt formatted with chat template
         var promptString = ""
-        let conversationDate = sessions[sessionIdx].createdAt
+        let conversationDate = session.createdAt
         var effectiveSystem = ModelConfig.buildEffectiveSystemPrompt(
             userPrompt: resolvedSystemPrompt,
             config: modelConfig,
@@ -6768,7 +6950,7 @@ struct ContentView: View {
         // chat-template dialect at once: the templates below each wrap
         // `effectiveSystem` verbatim, so appending here is the single injection
         // point for weights sessions.
-        if let compactedContext = sessions[sessionIdx].compactionContextBlock {
+        if let compactedContext = session.compactionContextBlock {
             // The compaction digest is derived from conversation content; for
             // Mistral 5 Nano it crosses the same marker neutralization as any
             // other untrusted system text.
@@ -6778,7 +6960,7 @@ struct ContentView: View {
             effectiveSystem += "\n\n" + safeCompacted
         }
 
-        let agentToolsEnabled = (sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled)
+        let agentToolsEnabled = (session.isAgentToolsEnabled ?? defaultAgentToolsEnabled)
         if agentToolsEnabled {
             // Build the prompt against THIS turn's surface. On a continuation
             // the record already carries the set step 0 built, so a `tools_load`
@@ -6788,11 +6970,7 @@ struct ContentView: View {
             // `sendToolSet` hands back the set `turns.begin` is about to mint —
             // which is what carries plan mode's read core.
             AgentHarness.$activeTurnToolSet.withValue(
-                sendToolSet(
-                    for: currentSessionId,
-                    mode: sessionMode,
-                    runsAgentLoop: sendRunsAgentLoop
-                )
+toolSet
             ) {
                 effectiveSystem = AgentHarness.shared.buildSystemPrompt(
                     baseSystem: effectiveSystem,
@@ -6806,7 +6984,7 @@ struct ContentView: View {
                     mode: sessionMode,
                     // THIS conversation's directory: the prompt names it, so the
                     // model can resolve relative paths without guessing.
-                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                    workingDirectory: workingDirectory
                 )
             }
         }
@@ -6946,7 +7124,7 @@ struct ContentView: View {
             // model ONE user turn holding its whole history as prose: it reads
             // role markers that are not its own, and a tool result arrives as
             // text instead of the output pair it was trained on.
-            let dialect = CompletionEngine.shared.promptDialect
+            let dialect = promptDialect
             let markers = dialect.markers
             // Markers a stored turn may still carry from an older render. The
             // dialect's own role and sentence markers are stripped for the same
@@ -7342,11 +7520,7 @@ struct ContentView: View {
                     // The send's set, not the record's: on step 0 there is no
                     // record yet, and the default no longer carries plan mode's
                     // read core.
-                    toolSet: self.sendToolSet(
-                        for: currentSessionId,
-                        mode: sessionMode,
-                        runsAgentLoop: sendRunsAgentLoop
-                    )
+toolSet: toolSet
                 ).map { Inkling2ToolDeclaration($0) }
                 : []
             promptString = ChatPromptFormatter.formatConversation(
@@ -7427,11 +7601,7 @@ struct ContentView: View {
             let nemoChonkTools: [NemoChonkToolDeclaration] = agentToolsEnabled
                 ? AgentHarness.shared.availableToolDefinitions(
                     mode: sessionMode,
-                    toolSet: self.sendToolSet(
-                        for: currentSessionId,
-                        mode: sessionMode,
-                        runsAgentLoop: sendRunsAgentLoop
-                    )
+toolSet: toolSet
                 ).map { NemoChonkToolDeclaration($0) }
                 : []
             promptString = ChatPromptFormatter.formatConversation(
@@ -7442,7 +7612,7 @@ struct ContentView: View {
                 modelConfig: modelConfig,
                 thinkingEffort: thinkingEffortLevel,
                 nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortLevel: nemoChonkEffortLevel(for: sessions[sessionIdx])
+                nemoChonkEffortLevel: nemoChonkEffortLevel
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
@@ -11882,16 +12052,17 @@ struct ContentView: View {
                     switch failure.kind {
                     case .cancelled:
                         return
-                    case .prefillFailed, .promptTooLong:
+                    case .promptTooLong, .prefillFailed:
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
                             self.showStatus(failure.message, sessionId: turnSessionId)
-                            if let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
-                               let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
-                                self.sessions[sIdx].messages[mIdx].prefillStatus = nil
-                                self.sessions[sIdx].messages[mIdx].isThinking = false
+                            if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
+                                Self.applyRunnerFailureToPlaceholder(
+                                    failure,
+                                    messageId: messageId,
+                                    in: &self.sessions[sIdx].messages
+                                )
                             }
                         }
                     case .forwardPassFailed:
@@ -12195,11 +12366,8 @@ struct ContentView: View {
                         self.sessions[sIdx].messages.append(synthMsg)
                     }
                     self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
-                    let synthesisSuffix = LocalPromptContinuation.directiveSuffix(
-                        synthesisDirective,
-                        modelConfig: turnModelConfig,
-                        thinkingEnabled: thinkingEnabled,
-                        promptDialect: CompletionEngine.shared.promptDialect
+                    let synthesisSuffix = LocalContinuationSuffix.directive(
+                        synthesisDirective
                     )
                     self.startAutoregressiveGeneration(
                         customPrompt: synthesisPrompt,
@@ -13019,11 +13187,8 @@ struct ContentView: View {
                                     // prompt. Passing `synthesisToolSuffix` too
                                     // duplicated every tool result AND embedded
                                     // an assistant opener inside a directive.
-                                    preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
-                                        synthesisDirective,
-                                        modelConfig: turnModelConfig,
-                                        thinkingEnabled: thinkingEnabled,
-                                        promptDialect: CompletionEngine.shared.promptDialect
+                                    preflightContinuationSuffix: LocalContinuationSuffix.directive(
+                                        synthesisDirective
                                     )
                                 )
                             }
@@ -13107,11 +13272,8 @@ struct ContentView: View {
                                         agentStep: agentStep + 1,
                                         forceSynthesis: true,
                                         relayedReports: pendingRelay,
-                                        preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
-                                            relayDirective,
-                                            modelConfig: turnModelConfig,
-                                            thinkingEnabled: thinkingEnabled,
-                                            promptDialect: CompletionEngine.shared.promptDialect
+                                        preflightContinuationSuffix: LocalContinuationSuffix.directive(
+                                            relayDirective
                                         )
                                     )
                                 }
@@ -13233,11 +13395,8 @@ struct ContentView: View {
                             sessionId: turnSessionId,
                             messageId: nextAssistantMsgId,
                             agentStep: agentStep + 1,
-                            preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
-                                continuationTurn,
-                                modelConfig: turnModelConfig,
-                                thinkingEnabled: thinkingEnabled,
-                                promptDialect: CompletionEngine.shared.promptDialect
+                            preflightContinuationSuffix: LocalContinuationSuffix.directive(
+                                continuationTurn
                             )
                         )
                     }
@@ -13306,11 +13465,8 @@ struct ContentView: View {
                             sessionId: turnSessionId,
                             messageId: nextAssistantMsgId,
                             agentStep: agentStep + 1,
-                            preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
-                                continuationTurn,
-                                modelConfig: turnModelConfig,
-                                thinkingEnabled: thinkingEnabled,
-                                promptDialect: CompletionEngine.shared.promptDialect
+                            preflightContinuationSuffix: LocalContinuationSuffix.directive(
+                                continuationTurn
                             )
                         )
                     }

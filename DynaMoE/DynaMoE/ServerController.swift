@@ -1297,11 +1297,6 @@ final class ServerController: ObservableObject {
         config?.isDeepSeekV41Model == true
     }
 
-    @MainActor
-    static func minimumPromptSlackForLoadedModel() -> Int {
-        minimumPromptSlack(config: CompletionEngine.shared.promptModelConfig)
-    }
-
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
     /// canonical think tags instead of reporting it out-of-band as
     /// `reasoning_content`. Most OpenAI-compatible clients ignore that

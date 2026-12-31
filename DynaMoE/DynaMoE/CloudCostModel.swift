@@ -529,8 +529,10 @@ public nonisolated enum LocalContextPolicy {
         guard let window, window > 0 else { return wanted }
         let prompt = max(0, promptTokens)
         let slack = max(1, minimumPromptSlack)
+        // Overflow-safe form of `headroom >= slack` (`window - prompt` can
+        // underflow for extreme `promptTokens` values before the guard runs).
+        guard prompt <= window - slack else { return 1 }
         let headroom = window - prompt
-        guard headroom >= slack else { return 1 }
         if reservesLastPosition {
             return min(wanted, max(1, headroom - 1))
         }

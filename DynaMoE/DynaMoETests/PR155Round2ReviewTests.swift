@@ -265,15 +265,13 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
     /// `</system>` and no extra newline after `<|im_end|>` — matching live's
     /// `formattedPrompt + assistantTurnText + synthesisDirective` byte-for-byte
     /// on ChatML (thinking on and off), DeepSeek and Spark.
-    func testAfterSealedTurnDirectivesMatchLiveBytesAcrossFamilies() {
+    func testAfterSealedTurnDirectivesMatchLiveBytesAcrossFamilies() throws {
         let chatml = config("qwen3")
         let directive = ChatPromptFormatter.harnessInstructionSuffix(
             "Write your final answer.", modelConfig: chatml, in: .afterSealedTurn
         )
-        let suffix = LocalPromptContinuation.directiveSuffix(
-            directive, modelConfig: chatml, thinkingEnabled: true, promptDialect: dialect
-        )
-        XCTAssertEqual(suffix.kind, .directive(opensAssistantTurn: false))
+        let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(directive))
+        XCTAssertEqual(suffix.kind, .directive)
 
         for thinking in [true, false] {
             // Live: formattedPrompt (ends with assistant prefix) + assistantTurnText + directive.
@@ -305,9 +303,7 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
         let dsDirective = ChatPromptFormatter.harnessInstructionSuffix(
             "Write your final answer.", modelConfig: ds, in: .afterSealedTurn
         )
-        let dsSuffix = LocalPromptContinuation.directiveSuffix(
-            dsDirective, modelConfig: ds, thinkingEnabled: true, promptDialect: dialect
-        )
+        let dsSuffix = try XCTUnwrap(LocalContinuationSuffix.directive(dsDirective))
         let dsBase = "<｜begin▁of▁sentence｜><｜User｜>hi<｜end▁of▁sentence｜><｜Assistant｜><think>\n"
             + "r</think>a<｜end▁of▁sentence｜>" + dialect.assistantPrefix(thinkingEnabled: true)
         let dsRebuilt = append(dsBase, dsSuffix, config: ds, thinking: true)
@@ -320,7 +316,7 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
     /// `basePrompt` and recognizes `<|Bot|></think>` on tool-response suffixes
     /// and directives — never landing inside an unclosed `<|Bot|></think>` or
     /// emitting a duplicate `<|Bot|>` opener.
-    func testSparkThinkingOffPrefixStrippingAndSuffixDetection() {
+    func testSparkThinkingOffPrefixStrippingAndSuffixDetection() throws {
         let spark = config("spark2_5", arch: "Spark2ForCausalLM")
         let prefix = LocalPromptContinuation.assistantGenerationPrefix(
             modelConfig: spark, modelSupportsThinking: true, thinkingEnabled: false, promptDialect: dialect
@@ -328,12 +324,10 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
         let botBase = ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker
         XCTAssertEqual(prefix, botBase + "</think>")
 
-        // Directive with opensAssistantTurn: true (insideAssistantTurn-style ending in Bot prefix).
+        // Directive ending in a Bot prefix (insideAssistantTurn-style).
         let dirText = "<system>Re-emit</system>" + botBase + "</think>"
-        let dirSuffix = LocalPromptContinuation.directiveSuffix(
-            dirText, modelConfig: spark, thinkingEnabled: false, promptDialect: dialect
-        )
-        XCTAssertEqual(dirSuffix.kind, .directive(opensAssistantTurn: true))
+        let dirSuffix = try XCTUnwrap(LocalContinuationSuffix.directive(dirText))
+        XCTAssertEqual(dirSuffix.kind, .directive)
         let base = "<｜start▁of▁sentence｜><|User|>hi<｜end▁of▁sentence｜>" + prefix
         let rebuilt = append(base, dirSuffix, config: spark, supportsThinking: false, thinking: false)
         XCTAssertEqual(rebuilt.components(separatedBy: botBase).count - 1, 1, rebuilt)
@@ -395,15 +389,13 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
 
     /// (d) Ling truncated-call with `thinkingEnabled == false` produces ONE
     /// `<role>ASSISTANT</role>` opener and well-formed `<think></think>`.
-    func testLingThinkingOffTruncatedCallHasSingleAssistantOpener() {
+    func testLingThinkingOffTruncatedCallHasSingleAssistantOpener() throws {
         let ling = config("bailing_moe", arch: "BailingMoeForCausalLM")
         let formatted = AgentHarness.shared.formatLingTruncatedToolCallTurn(thinkingEnabled: false)
         XCTAssertFalse(formatted.contains("<think</think>"), "typo must be fixed: \(formatted)")
         XCTAssertTrue(formatted.hasSuffix("<role>ASSISTANT</role>\n<think></think>"))
         let continuationTurn = "\n" + formatted
-        let suffix = LocalPromptContinuation.directiveSuffix(
-            continuationTurn, modelConfig: ling, thinkingEnabled: false, promptDialect: dialect
-        )
+        let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(continuationTurn))
         let base = "<role>HUMAN</role>hi<|role_end|><role>ASSISTANT</role>\n<think></think>"
         let rebuilt = append(base, suffix, config: ling, thinking: false)
         XCTAssertEqual(rebuilt.components(separatedBy: "<role>ASSISTANT</role>").count - 1, 1, rebuilt)
@@ -412,16 +404,14 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
 
     /// ChatML `insideAssistantTurn` matches live byte-for-byte with ONE newline
     /// between `<|im_end|>` and `<|im_start|>system` (no double newline).
-    func testChatMLInsideAssistantTurnMatchesLiveByteForByte() {
+    func testChatMLInsideAssistantTurnMatchesLiveByteForByte() throws {
         let chatml = ModelConfig()
         for thinking in [true, false] {
             let directive = ChatPromptFormatter.harnessInstructionSuffix(
                 "Re-emit the call", modelConfig: chatml,
                 in: .insideAssistantTurn, thinkingEnabled: thinking
             )
-            let suffix = LocalPromptContinuation.directiveSuffix(
-                directive, modelConfig: chatml, thinkingEnabled: thinking, promptDialect: dialect
-            )
+            let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(directive))
             let prefix = LocalPromptContinuation.assistantGenerationPrefix(
                 modelConfig: chatml, modelSupportsThinking: true,
                 thinkingEnabled: thinking, promptDialect: dialect
@@ -459,9 +449,7 @@ final class LocalPromptContinuationFramingTests: XCTestCase {
             modelConfig: chatml, in: .afterSealedTurn
         )
         // The fixed call site passes ONLY `synthesisDirective` (never `synthesisToolSuffix + synthesisDirective`).
-        let suffix = LocalPromptContinuation.directiveSuffix(
-            synthesisDirective, modelConfig: chatml, thinkingEnabled: true, promptDialect: dialect
-        )
+        let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(synthesisDirective))
         let rebuilt = append(renderedBase, suffix, config: chatml, thinking: true)
         XCTAssertEqual(
             rebuilt.components(separatedBy: toolOutput).count - 1, 1,

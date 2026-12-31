@@ -4481,8 +4481,9 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             XCTAssertEqual(models.count, 1, "a loaded model must be advertised exactly once")
             let model = try XCTUnwrap(models.first)
             XCTAssertEqual(
-                model["id"] as? String, snapshot.lastPathComponent,
-                "the advertised id must be the loaded snapshot's own name"
+                model["id"] as? String,
+                ModelServingID.servedID(from: snapshot.path, fallback: snapshot.lastPathComponent),
+                "the advertised id must be the loaded checkpoint's served id (ModelServingID)"
             )
             XCTAssertEqual(model["object"] as? String, "model")
             XCTAssertEqual(model["owned_by"] as? String, "dynamoe")
@@ -4604,7 +4605,11 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let servedId = snapshot.lastPathComponent
+        // #92 serves `ModelServingID.servedID` (the repository short name), not
+        // the snapshot directory's commit hash; the hash remains a retrieve alias.
+        let servedId = ModelServingID.servedID(
+            from: snapshot.path, fallback: snapshot.lastPathComponent
+        )
         let repository = String(
             snapshot.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
                 .dropFirst("models--".count)

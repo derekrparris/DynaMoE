@@ -4,7 +4,7 @@
 //
 //  Rebuilds a local weights agent step's prompt after a context pre-flight
 //  compaction, preserving the continuation-only suffix/directive and relay
-//  reports that never lived in `ChatSession.messages`.
+//  reports that are not already carried by the rendered history.
 //
 
 import Foundation
@@ -19,6 +19,10 @@ import Foundation
 ///   * forced-synthesis directives;
 ///   * truncated-tool-call and uncalled-action-intent instructions.
 ///
+/// (Start-of-turn relay reports DO live in `ChatSession.messages` as hidden
+/// `isPromptOnly` user rows and are rendered by `renderLocalWeightsPrompt`;
+/// `reportsNotAlreadyPresent` keeps them from being attached a second time.)
+///
 /// Carrying exactly that remainder across a pre-flight lets the rebuilt prompt
 /// re-attach it after the compacted history without duplicating tool outputs.
 nonisolated struct LocalContinuationSuffix: Sendable, Equatable {
@@ -30,34 +34,24 @@ nonisolated struct LocalContinuationSuffix: Sendable, Equatable {
         /// it replaces the base prompt's trailing assistant prefix.
         case toolResponse
         /// A harness directive (`harnessInstructionSuffix` or Ling's native
-        /// continuation turn). `opensAssistantTurn` records whether `text`
-        /// already ends with an assistant generation opener.
-        case directive(opensAssistantTurn: Bool)
+        /// continuation turn). Appended verbatim after the sealed history:
+        /// every directive builder already writes its own turn frame and any
+        /// assistant opener it needs.
+        case directive
     }
 
     var text: String
     var kind: Kind
 
-    static let empty = LocalContinuationSuffix(text: "", kind: .directive(opensAssistantTurn: false))
+    /// A harness directive suffix, or nil when `text` is empty (an empty
+    /// directive must never become a non-empty turn on any family).
+    static func directive(_ text: String) -> LocalContinuationSuffix? {
+        guard !text.isEmpty else { return nil }
+        return LocalContinuationSuffix(text: text, kind: .directive)
+    }
 }
 
 nonisolated enum LocalPromptContinuation {
-    /// Builds the suffix for a harness directive, computing whether `text`
-    /// already ends with an assistant opener for this family.
-    static func directiveSuffix(
-        _ text: String,
-        modelConfig: ModelConfig?,
-        thinkingEnabled: Bool,
-        promptDialect: DeepSeekV41PromptDialect
-    ) -> LocalContinuationSuffix {
-        guard !text.isEmpty else { return .empty }
-        let opens = endsWithAssistantPrefix(
-            text, modelConfig: modelConfig,
-            thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-        )
-        return LocalContinuationSuffix(text: text, kind: .directive(opensAssistantTurn: opens))
-    }
-
     /// Appends `suffix` to a freshly rendered compacted `basePrompt` (which
     /// ends with the template's assistant generation prefix) and returns the
     /// combined prompt, framed the way the live continuation framed it on
@@ -140,18 +134,16 @@ nonisolated enum LocalPromptContinuation {
                 return basePrompt + suffix.text
             }
             // `strippingTrailingAssistantPrefix` leaves the history ending on
-            // its own turn closer (`<|im_end|>`, `<turn|>`, `<|role_end|>`,
+            // its own turn closer (`[im_end]`, `<turn|>`, `<|role_end|>`,
             // `<｜end▁of▁sentence｜>`) — the exact point live's
             // `formattedPrompt + assistantTurnText` ended on before appending
-            // the suffix. Both `opensAssistantTurn == true` (Ling's native
-            // `<role>SYSTEM</role>...<role>ASSISTANT</role>` turn, which carries
-            // its own assistant opener, or an explicit assistant opener) and
-            // `opensAssistantTurn == false` (`afterSealedTurn`, which asks for
-            // prose after a sealed turn with NO assistant prefix, and
-            // `insideAssistantTurn`, which writes its own
-            // `\n<|im_start|>system...\n<|im_end|>\n<|im_start|>assistant\n` frame)
-            // are appended verbatim — matching live byte-for-byte on every
-            // family, with no extra separator and no extra assistant prefix.
+            // the suffix. Every directive is appended verbatim: Ling's native
+            // role-SYSTEM turn carries its own assistant opener,
+            // `afterSealedTurn` asks for prose after a sealed turn with NO
+            // assistant prefix, and `insideAssistantTurn` writes its own
+            // system frame plus assistant opener — matching live byte-for-byte
+            // on every family, with no extra separator and no extra assistant
+            // prefix.
             let stripped = strippingTrailingAssistantPrefix(
                 from: basePrompt, modelConfig: modelConfig,
                 modelSupportsThinking: modelSupportsThinking,
@@ -180,16 +172,11 @@ nonisolated enum LocalPromptContinuation {
         promptDialect: DeepSeekV41PromptDialect
     ) -> String {
         var prompt = basePrompt
-        if !earlierReports.isEmpty {
-            let earlierDirective = ChatPromptFormatter.harnessInstructionSuffix(
-                "Earlier delegated-subagent report(s) delivered in this run:\n\n"
-                    + LocalSubagentRelay.boundedContext(earlierReports),
-                modelConfig: modelConfig,
-                in: .afterSealedTurn
-            )
+        let earlierDirective = earlierReportsDirective(earlierReports, modelConfig: modelConfig)
+        if !earlierDirective.isEmpty {
             prompt = appendingSuffix(
                 to: prompt,
-                suffix: .init(text: earlierDirective, kind: .directive(opensAssistantTurn: false)),
+                suffix: LocalContinuationSuffix(text: earlierDirective, kind: .directive),
                 modelConfig: modelConfig,
                 modelSupportsThinking: modelSupportsThinking,
                 thinkingEnabled: thinkingEnabled,
@@ -241,14 +228,42 @@ nonisolated enum LocalPromptContinuation {
         }
     }
 
-    /// The reports in `reports` whose marker is NOT already present in
-    /// `suffixText`. Used by a pre-flight rebuild to re-attach earlier steps'
-    /// relay reports without duplicating the ones this step's own suffix
-    /// already carries.
-    static func reportsNotInSuffix(_ reports: [String], suffixText: String) -> [String] {
+    /// The framed directive `appendingContinuation` uses for earlier steps'
+    /// relay reports (empty when `earlierReports` is empty).
+    static func earlierReportsDirective(
+        _ earlierReports: [String],
+        modelConfig: ModelConfig?
+    ) -> String {
+        guard !earlierReports.isEmpty else { return "" }
+        return ChatPromptFormatter.harnessInstructionSuffix(
+            "Earlier delegated-subagent report(s) delivered in this run:\n\n"
+                + LocalSubagentRelay.boundedContext(earlierReports),
+            modelConfig: modelConfig,
+            in: .afterSealedTurn
+        )
+    }
+
+    /// The reports in `reports` whose `[SUBAGENT_RESULT] id=<uuid>` marker is
+    /// in NEITHER `prompt` NOR `suffixText`.
+    ///
+    /// A pre-flight rebuild checks BOTH the freshly rendered base prompt and
+    /// this step's continuation suffix. Start-of-turn relay reports live in a
+    /// hidden `isPromptOnly` user row that `renderLocalWeightsPrompt` renders
+    /// into the base prompt (and that pre-flight compaction carries forward
+    /// verbatim outside the summary); mid-run reports live only in
+    /// continuation suffixes. Checking only the suffix re-attached a
+    /// start-of-turn report on top of the copy already in history — up to
+    /// 24,000 characters duplicated precisely when pre-flight is trying to
+    /// make the prompt fit.
+    static func reportsNotAlreadyPresent(
+        _ reports: [String],
+        inPrompt prompt: String,
+        suffixText: String = ""
+    ) -> [String] {
         reports.filter { report in
             guard let id = ContentView.relayedRunId(inOutput: report) else { return true }
-            return !suffixText.contains("[SUBAGENT_RESULT] id=\(id.uuidString)")
+            let marker = "[SUBAGENT_RESULT] id=\(id.uuidString)"
+            return !prompt.contains(marker) && !suffixText.contains(marker)
         }
     }
 

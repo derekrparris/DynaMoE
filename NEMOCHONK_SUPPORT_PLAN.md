@@ -3492,9 +3492,9 @@ before prefill, making the whole conversation unusable on this model. Four cause
   Gates: `NemoChonkEngineTests.testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt`,
   `NemoChonkEngineTests.testProvisionedRowsNeverReturnsCachedAboveAffordable`.
 - **The local path had no pre-flight compaction — and local refusal semantics differ from cloud.**
-  `LocalContextPolicy.shouldCompact` triggers when the prompt itself leaves fewer than
-  `minimumReplyFloor` (64, matching `KVCacheProvisioning.turnFit`'s `minimumPromptSlack`) positions
-  in the provisioned window. Unlike `CloudContextPolicy.shouldCompact`, `prompt + max_tokens > window`
+  `LocalContextPolicy.shouldCompact` triggers when the prompt itself leaves fewer than the
+  family's `minimumPromptSlack` (1 on NemoChonk / Inkling 2, 2 on DeepSeek V4.1, 64 on generic
+  `KVCacheProvisioning.turnFit`) positions in the provisioned window. Unlike `CloudContextPolicy.shouldCompact`, `prompt + max_tokens > window`
   never triggers it (local engines clamp `max_tokens` via `LocalContextPolicy.effectiveReplyTokens`,
   which `startAutoregressiveGeneration` also applies to the request), and `reservedTokens >= window`
   never disables it. The window comes from `CompletionEngine.provisionedContextLength(includesVision:)`,
@@ -3519,20 +3519,24 @@ before prefill, making the whole conversation unusable on this model. Four cause
   re-encodes (never splicing stale ids). `relayedReports` are marked delivered only for reports whose
   `[SUBAGENT_RESULT] id=…` marker is actually present in the launched prompt. The pre-flight allowance
   (`maximumPreflightsPerRun` = 3) is keyed by `agentTurnId` (`TurnIdentity`), not session UUID, and
-  pruned when no live identity references it, so a failed or stopped pre-flight never leaks into a
-  later send. A failed compaction surfaces its single failure outcome and does not relaunch into refusal.
+  pruned when no live turn record or park references it (`TurnStore.liveSessionIds`, not
+  `identities`, which `TurnStore.end` retains for late continuations), so a failed or stopped
+  pre-flight never leaks into a later send. A failed compaction surfaces its single failure outcome and does not relaunch into refusal.
   Gates: `LocalContextPolicyTests`, `LocalPreflightLifecycleTests` (in `LocalContextPreflightTests.swift`).
 - **The tool-output cap was not scaled to the window — and must use the serving model's window.**
   `AgentHarness.effectiveToolOutputTokenBudget(configured:contextWindow:)` clamps the setting to
-  `maximumToolOutputShareOfContext` (10%, 600-token floor) of `contextWindow`. Cloud chat tool calls
+  `maximumToolOutputShareOfContext` (10%, 64-token floor) of `contextWindow`. Cloud chat tool calls
   (`executeCloudToolCalls`) and cloud relay gathers pass the provider's `CloudContextPolicy.window`;
   subagent runs pass their own backend's window into `AgentRunContext.make(contextWindow:)` (cloud
   window for cloud runs, local window for local runs, `nil` for AFM/scripted); local weights turns pass
-  the local window only when the loaded engine is the checkpoint that session will run on.
+  the local window only when the loaded engine is the checkpoint that session will run on (and never
+  for an AFM or cloud conversation — `localToolOutputContextWindow` applies the same AFM/cloud guards
+  as `visibleLocalContextWindow`, which also governs start-of-turn relay truncation).
   `HeadlessAgentLoop.contextCharacterBudget(forContextWindow:reservedReplyTokens:)` uses the app's
   2.5 chars/token conversion (`AgentHarness.charBudget`), subtracts the backend's effective reply reserve
-  (cloud `replyBudgetResolution(...).effective` ≈ 20% of window; local `minimumReplyFloor` = 64 tokens, since
-  local engines clamp `max_tokens`) before sizing the history budget, and caps at `min(160_000, promptBudget)`
+  (cloud `replyBudgetResolution(...).effective` ≈ 20% of window; local `LocalContextPolicy.subagentReplyReserve`
+  = `min(max(requested, 512), max(512, window / 8))` tokens, at least 512 and at most an eighth of the window)
+  before sizing the history budget, and caps at `min(160_000, promptBudget)`
   with no floor above `promptBudget`. `hardTrimIfNeeded` scales per-message limits to the remaining budget so
   `overhead + history <= budget` even on 4k–16k windows.
   Gates: `ToolOutputCapTests`, `ProvisionedContextLengthTests`.
@@ -3544,8 +3548,12 @@ before prefill, making the whole conversation unusable on this model. Four cause
   loaded engine shows no percentage rather than the wrong model's). `CompletionLaunchError.localPromptTooLongRemedy`
   and `KVCacheProvisioning.capacityMessage` keep "shorten the prompt or attachments / lower max_tokens"
   first (for API clients and headless subagents) and only name `/compact` as available when Apple
-  Intelligence is ready. `/v1/models` `max_prompt_tokens` is `min(promptCap, contextLength, provisionedContextLength)`
-  so it never over-promises what this machine's KV budget affords.
+  Intelligence is ready. `/v1/models` `max_prompt_tokens` is the TEXT-only bound
+  `min(promptCap, contextLength - slack, provisionedContextLength - slack)` (the server cap itself is
+  inclusive and never reduced by slack), and the image-bearing bound is advertised separately as
+  `capabilities.vision_max_prompt_tokens` for any vision-capable model with a resolvable bound (even
+  when equal to `max_prompt_tokens`, as on DeepSeek V4.1 and Inkling 2), so vision pricing never
+  shrinks the text-only promise and the bound never over-promises what this machine's KV budget affords.
   Gates: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`,
   `LocalPreflightLifecycleTests`.
 
@@ -3699,8 +3707,9 @@ cases, 1,078 passed, 17 skipped (opt-in real-checkpoint/cloud gates), 0 failures
 the largest prompt that still generates one token); an empty relay list no longer builds a non-empty
 pre-flight suffix on ChatML / Ling / Spark; a cancelled pre-flight task's `defer` only clears its own
 placeholder id, sidebar activity entry and status while no newer turn owns the session; earlier steps'
-relay reports are re-attached on a pre-flight rebuild (they never live in `ChatSession.messages`) unless the
-current suffix already carries them; a step-0 pre-flight relaunch still counts as a fresh send for
+mid-run relay reports are re-attached on a pre-flight rebuild (they never live in `ChatSession.messages`)
+unless the current suffix already carries them (start-of-turn reports DO live in hidden `isPromptOnly`
+rows and are deduplicated against the rendered base prompt as well — see the sixth review pass below); a step-0 pre-flight relaunch still counts as a fresh send for
 background preemption and viewed-image seeding; Inkling 2 no longer reuses an over-budget cached forward;
 `/v1/models` advertises Inkling's own window and prices NemoChonk vision; OpenAI SSE error types for
 unrelated failures stay `server_error`; `neededSeqLen` / DeepSeek's needed length are overflow-safe; and
@@ -3708,6 +3717,95 @@ the round-2/round-3 test fixtures with stale family clamps were corrected. Final
 tree: **76 test classes + the 2 targeted `DynaMoETests` Gemma cases, 1,089 passed, 17 skipped, 0 failures —
 1,106 cases**; `xcodebuild build-for-testing` succeeded with the same warning set as above; `Tools/plan_lint.py`
 0 findings on both plans.
+
+
+### PR #155 fifth review pass (at `d814fcd` review, fixed in `8a6259a`)
+
+`DynaMoETests/PR155Round5ReviewTests.swift` (8 classes, 19 cases) pins the fifth round's fixes:
+
+- **Hard-trim pass 2 on a large task**: `HeadlessAgentLoop.hardTrimIfNeeded` removes only the remaining
+  excess (`max(0, taskText.count - excess)`), never folding a slightly-over-budget 39,000-character task
+  down to 400 characters; the 96-character per-message template-framing allowance is counted in
+  `compactContextIfNeeded` (`HeadlessHardTrimRound5Tests`).
+- **NemoChonk host-cache vs device build sizing and release**: `nemoChonkCachedContextLength` only lets a
+  cached host forward size a host build (never a device build), and `cachedNemoChonkForward` is cleared
+  before a device graph is constructed (`NemoChonkHostCacheRound5Tests`).
+- **DeepSeek V4.1 runner boundary `limit - 2`**: `DeepSeekV41TurnRunner.run` refuses `prompt > limit - 2`
+  (`limit - 1` and `limit` no longer finish as zero-token successes), matching `minimumPromptSlack` = 2 and
+  `effectiveReplyTokens` = `min(requested, limit - prompt - 1)` (`DeepSeekLimitBoundaryRound5Tests`).
+- **`/v1/models` text vs vision bounds and family-aware `context_length`**: one uncached MainActor snapshot
+  (`useCache: false`) feeds both routes; `max_prompt_tokens` is text-only and `capabilities.vision_max_prompt_tokens`
+  is separate; `advertisedModelContextLength` decodes `DeepSeekV41Config` and NemoChonk `params.json` directly
+  (`AdvertisedModelContextRound5Tests`).
+- **NemoChonk pre-flight vision placement validation**: `.carriedOnly` and `.mixed` pricing validate marker
+  tokens, span order/bounds and stray markers via `NemoChonkVisionBinder.place` / `placeMixed`
+  (`NemoChonkPreflightPricingRound5Tests`).
+- **Gemma chained pre-flight suffix framing**: `ChatPromptFormatter.harnessInstructionSuffix` emits Gemma's
+  `<|turn>system … <turn|>` frame (and reopens `<|turn>model` for `.insideAssistantTurn`), composed with the
+  step's suffix through `LocalPromptContinuation.appendingContinuation` (`PromptContinuationChainingRound5Tests`).
+- **Cloud descriptor window hygiene and local subagent reply reserve**: `AgentBackendDescriptor.cloudContextWindow`
+  / `cloudObservedOutputLimit` return nil rather than a global fallback when provider/model ids are missing
+  (`SubagentCloudDescriptorRound5Tests`); local subagents reserve `LocalContextPolicy.subagentReplyReserve`
+  (`LocalSubagentReserveRound5Tests`).
+
+### PR #155 sixth review pass (at `8a6259a` review)
+
+`DynaMoETests/PR155Round6ReviewTests.swift` (4 classes, 12 cases) pins the sixth round's fixes:
+
+- **Start-of-turn relay reports are no longer duplicated on a pre-flight rebuild.** Start-of-turn reports
+  are stored in a hidden `isPromptOnly` user row that `renderLocalWeightsPrompt` renders into the base prompt,
+  and were also recorded in `localTurnRelayReports`. `LocalPromptContinuation.reportsNotAlreadyPresent` now
+  checks BOTH the rendered base prompt and the step's continuation suffix before re-attaching recorded
+  reports. `ContentView.renderLocalWeightsPrompt` delegates to a pure `nonisolated static` body and
+  `ContentView.rebuiltLocalPreflightPrompt` is the single rebuild composition `handleLocalContextPreflight`
+  calls, so tests drive the real renderer and rebuild rule rather than a mock. `localPreflightSnapshot`
+  also excludes `isPromptOnly` rows from the compaction cut (they are carried forward verbatim by
+  `ChatSession.messagesAdded`) so they never shift `keepRecentMessages` or get folded into the summary
+  (`PreflightRelayDedupRound6Tests`).
+- **Live `/v1/models` DeepSeek test unblocked and pinned without the opt-in gate.** The pre-existing
+  `snapshot.lastPathComponent` id assertions in `DeepSeekV41PublishedTurnTests` (left stale by `#92`'s
+  `ModelServingID.servedID`) now expect `ModelServingID.servedID(from:fallback:)`, so the PR's live
+  `max_prompt_tokens` / `vision_max_prompt_tokens` assertions are reachable; `RunnerRefusalAndModelsRouteRound6Tests`
+  also verifies `OpenAIModelList.entry` + `ServerController.advertisedModelLimits` on every run without the
+  475 GiB checkpoint gate.
+- **Runner-side `promptTooLong` leaves a persistent transcript trace.** `ContentView.applyRunnerFailureToPlaceholder`
+  writes `failure.message` (with its remedy text) into the assistant placeholder's `content` for
+  `.promptTooLong` (DeepSeek V4.1's prompt-length refusal happens in `DeepSeekV41TurnRunner`, not `launchTurn`),
+  instead of only showing a 6-second auto-dismissing status pill; `.prefillFailed` keeps its prior behavior
+  (`RunnerRefusalAndModelsRouteRound6Tests`).
+- **`localToolOutputContextWindow` honors AFM and cloud guards.** `ContentView.localToolOutputContextWindow`
+  now applies the same guards as `visibleLocalContextWindow` (`selectionIsUnresolved`,
+  `conversationUsesCloudBackend`, `sessionUsesAppleFoundationModel`, and pinned-checkpoint vs loaded-engine
+  match), returning nil for AFM-pinned or AFM-defaulted conversations and cloud conversations so relay
+  reports are never truncated to an unrelated local checkpoint's 10% share (`ToolWindowAndTurnPruningRound6Tests`).
+- **Inkling 2 drops old cached forward/device halves before building replacements.** `launchTurn` uses
+  `inklingCachedForwardIsReusable` / `inklingCachedDeviceIsReusable` and clears `cachedInklingForward` and
+  `cachedInklingDevice` under `stateLock` before constructing a replacement `Inkling2CPUForward` (and before
+  pre-build checks that can throw), so old KV and device staging buffers do not coexist with the new graph
+  (`InklingCachedGraphReleaseRound6Tests`).
+- **Nits and dead code.** Removed `ServerController.minimumPromptSlackForLoadedModel()` (no callers),
+  `LocalContinuationSuffix.empty`, `LocalPromptContinuation.directiveSuffix` (replaced by
+  `LocalContinuationSuffix.directive(_:) -> LocalContinuationSuffix?`, which returns nil for empty text),
+  and the unread `opensAssistantTurn` payload on `.directive`. Made `effectiveReplyTokens` overflow-safe
+  (`prompt <= window - slack` guard before `window - prompt`), fixed `pruneLocalTurnState` to prune against
+  `TurnStore.liveSessionIds` (`ContentView.liveAgentTurnIds(in:)`) rather than `identities`, and removed the
+  unreachable `excludingMessageId == nil` `dropLast()` branch in `renderLocalWeightsPrompt`.
+
+**Verification (round 6).** `xcodebuild build-for-testing` (arm64, `-parallel-testing-enabled NO`,
+`-derivedDataPath /tmp/dd_pr155_rev6_clean`) → `** TEST BUILD SUCCEEDED **`, 0 errors, 1,623 `: warning:`
+lines (incremental build; no warnings in any new or modified helper, and no new warning category).
+`Tools/plan_lint.py`: **0 findings** on both plans. `test-without-building` with three-part
+`-only-testing:DynaMoETests/<Class>` identifiers (and three-part `Class/case` for the live cases),
+`-parallel-testing-enabled NO`, per-case lines and `Selected tests` summaries both checked:
+**84 test classes / 1,129 unique cases — 1,126 passed, 3 skipped (opt-in gates in
+`CloudAgentBackendLogicTests` and `NemoChonkEngineTests`), 0 failures**. That includes all 33 PR #155
+review test classes (93 cases, all passed) and 3 live `DeepSeekV41PublishedTurnTests` route cases run
+with `/tmp/dynamoe_dsv41_real_turn` against the real DeepSeek V4.1 checkpoint
+(`testTheServerAdvertisesWhatTheLoadedCheckpointCanDo`, `testTheModelsRouteAnswersEachClientInItsOwnShape`,
+`testThePublishedCheckpointAdvertisesAUsableModelId` — all 3 passed, with the marker file removed
+afterwards). `testTheServerAdvertisesWhatTheLoadedCheckpointCanDo` printed
+`"id":"DeepSeek-V4.1-Flash-1017"`, `"context_length":1048576`, `"max_prompt_tokens":262144`,
+`"vision_max_prompt_tokens":262144`.
 
 
 ## 5. Verification commands

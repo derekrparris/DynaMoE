@@ -77,12 +77,24 @@ final class LocalPreflightRelaySuffixTests: XCTestCase {
         // A rebuild re-attaches earlier reports but must not duplicate the
         // ones this step's own suffix already carries.
         XCTAssertEqual(
-            LocalPromptContinuation.reportsNotInSuffix([r1, r2], suffixText: prompt),
+            LocalPromptContinuation.reportsNotAlreadyPresent(
+                [r1, r2], inPrompt: "base", suffixText: prompt
+            ),
             [r2]
         )
         XCTAssertEqual(
-            LocalPromptContinuation.reportsNotInSuffix([r1, r2], suffixText: "nothing"),
+            LocalPromptContinuation.reportsNotAlreadyPresent(
+                [r1, r2], inPrompt: "base", suffixText: "nothing"
+            ),
             [r1, r2]
+        )
+        // A report already in the rendered base prompt (e.g. a start-of-turn
+        // `isPromptOnly` relay row) is NOT re-attached either.
+        XCTAssertEqual(
+            LocalPromptContinuation.reportsNotAlreadyPresent(
+                [r1, r2], inPrompt: prompt, suffixText: "nothing"
+            ),
+            [r2]
         )
     }
 }

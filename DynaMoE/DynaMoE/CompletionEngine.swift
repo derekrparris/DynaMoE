@@ -621,6 +621,56 @@ public final class CompletionEngine: @unchecked Sendable {
         cachedContextLength > 0 && cachedContextLength == plannedContextLength
     }
 
+    /// Whether a cached Inkling 2 host forward (and, separately, its paired
+    /// device half) can serve a turn planning `plannedContextLength` rows at
+    /// `storage` for `snapshotPath`.
+    ///
+    /// Pure so the release-before-build decision in `launchTurn` is testable
+    /// without allocating a multi-gigabyte graph: any mismatch means the
+    /// cached half MUST be released before the replacement is allocated.
+    nonisolated static func inklingCachedForwardIsReusable(
+        cachedPath: String?,
+        cachedContextLength: Int?,
+        cachedStorage: Inkling2KVStorage?,
+        snapshotPath: String,
+        plannedContextLength: Int,
+        storage: Inkling2KVStorage
+    ) -> Bool {
+        guard let cachedPath, let cachedContextLength, let cachedStorage else { return false }
+        return cachedPath == snapshotPath
+            && cachedStorage == storage
+            && inklingCachedGraphIsReusable(
+                cachedContextLength: cachedContextLength,
+                plannedContextLength: plannedContextLength
+            )
+    }
+
+    /// Whether a cached Inkling 2 device half may be reused beside a host
+    /// forward this turn is keeping (`hostForwardKept`). When the host
+    /// forward is being rebuilt, no device half is reusable — an executor
+    /// built beside the old host graph must never drive the new one.
+    nonisolated static func inklingCachedDeviceIsReusable(
+        hostForwardKept: Bool,
+        cachedPath: String?,
+        cachedContextLength: Int?,
+        cachedStorage: Inkling2KVStorage?,
+        snapshotPath: String,
+        plannedContextLength: Int,
+        storage: Inkling2KVStorage,
+        executorHostMatchesCachedForward: Bool
+    ) -> Bool {
+        guard hostForwardKept else { return false }
+        return executorHostMatchesCachedForward
+            && inklingCachedForwardIsReusable(
+                cachedPath: cachedPath,
+                cachedContextLength: cachedContextLength,
+                cachedStorage: cachedStorage,
+                snapshotPath: snapshotPath,
+                plannedContextLength: plannedContextLength,
+                storage: storage
+            )
+    }
+
     /// The device executor, when one was built for this checkpoint.
     ///
     /// The device graph is the one a turn should run: 0.13 s/token against the
@@ -1890,28 +1940,55 @@ public final class CompletionEngine: @unchecked Sendable {
             var forward: Inkling2CPUForward?
             var deviceHalf: (executor: Inkling2MetalForward, workspace: Inkling2DeviceWorkspace)?
             stateLock.lock()
+            // Reuse only a graph that matches THIS turn's checkpoint, context
+            // length and KV storage; otherwise drop the engine's references to
+            // the old forward and device half BEFORE allocating their
+            // replacements. Holding the old `Inkling2CPUForward` KV cache and
+            // `Inkling2DeviceWorkspace` staging buffers (many GiB at large
+            // contexts) alive across the new build would transiently exceed
+            // the memory budget the plan just computed — the same coexistence
+            // rule the NemoChonk branch enforces.
             if let cached = cachedInklingForward,
-               cached.path == snapshotDir.path,
-               Self.inklingCachedGraphIsReusable(
+               Self.inklingCachedForwardIsReusable(
+                   cachedPath: cached.path,
                    cachedContextLength: cached.contextLength,
-                   plannedContextLength: contextLength
-               ),
-               cached.storage == inklingStorage {
+                   cachedStorage: cached.storage,
+                   snapshotPath: snapshotDir.path,
+                   plannedContextLength: contextLength,
+                   storage: inklingStorage
+               ) {
                 forward = cached.forward
                 if let device = cachedInklingDevice,
-                   device.path == snapshotDir.path,
-                   Self.inklingCachedGraphIsReusable(
+                   Self.inklingCachedDeviceIsReusable(
+                       hostForwardKept: true,
+                       cachedPath: device.path,
                        cachedContextLength: device.contextLength,
-                       plannedContextLength: contextLength
-                   ),
-                   device.storage == inklingStorage,
-                   // The identity of the pair, not just its price: an executor
-                   // built beside a forward that has since been replaced would
-                   // run this turn's schedule against another graph's cache.
-                   device.executor.host === cached.forward {
+                       cachedStorage: device.storage,
+                       snapshotPath: snapshotDir.path,
+                       plannedContextLength: contextLength,
+                       storage: inklingStorage,
+                       // The identity of the pair, not just its price: an
+                       // executor built beside a forward that has since been
+                       // replaced would run this turn's schedule against
+                       // another graph's cache.
+                       executorHostMatchesCachedForward: device.executor.host === cached.forward
+                   ) {
                     deviceHalf = (device.executor, device.workspace)
                     inklingDeviceHalfStatus = "cached"
+                } else {
+                    // No device half is reusable beside this forward (either
+                    // none was cached or it belongs to a different graph):
+                    // release any stale cache entry now rather than after
+                    // allocating a new one.
+                    cachedInklingDevice = nil
                 }
+            } else {
+                // Drop BOTH halves before building the replacement host
+                // forward (and before any `throw` in the pre-build checks
+                // below): the old host KV and device staging buffers must not
+                // stay resident across the new allocation.
+                cachedInklingForward = nil
+                cachedInklingDevice = nil
             }
             stateLock.unlock()
             if forward == nil {

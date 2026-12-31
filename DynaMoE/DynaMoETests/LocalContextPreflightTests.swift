@@ -511,7 +511,7 @@ final class LocalPreflightLifecycleTests: XCTestCase {
 
     /// A forced-synthesis directive (`afterSealedTurn`) is re-attached after
     /// the rebuilt compacted history with no duplicate assistant prefix.
-    func testAppendingSynthesisDirectiveAfterCompactedHistory() {
+    func testAppendingSynthesisDirectiveAfterCompactedHistory() throws {
         var config = ModelConfig()
         config.modelType = "mistral_large5"
         config.architectures = ["MistralLarge5ForConditionalGeneration"]
@@ -520,9 +520,7 @@ final class LocalPreflightLifecycleTests: XCTestCase {
             "IMPORTANT: All tool use is now DISABLED. Write your final answer.",
             modelConfig: config, in: .afterSealedTurn
         )
-        let suffix = LocalPromptContinuation.directiveSuffix(
-            directive, modelConfig: config, thinkingEnabled: true, promptDialect: dialect
-        )
+        let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(directive))
         let base = "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][INST]hi[/INST]</s>[INST]next[/INST]"
         let rebuilt = LocalPromptContinuation.appendingSuffix(
             to: base, suffix: suffix, modelConfig: config,
@@ -559,16 +557,14 @@ final class LocalPreflightLifecycleTests: XCTestCase {
 
     /// ChatML `insideAssistantTurn` directive (truncated-call / action-intent):
     /// the rebuilt prompt ends with ONE `<|im_start|>assistant` opener, not two.
-    func testInsideAssistantDirectiveDoesNotDoubleAssistantPrefix() {
+    func testInsideAssistantDirectiveDoesNotDoubleAssistantPrefix() throws {
         let config = ModelConfig()
         let dialect = DeepSeekV41PromptDialect()
         let directive = ChatPromptFormatter.harnessInstructionSuffix(
             "Re-emit the call", modelConfig: config,
             in: .insideAssistantTurn, thinkingEnabled: true
         )
-        let suffix = LocalPromptContinuation.directiveSuffix(
-            directive, modelConfig: config, thinkingEnabled: true, promptDialect: dialect
-        )
+        let suffix = try XCTUnwrap(LocalContinuationSuffix.directive(directive))
         // Realistic rebuilt base: system + user + the previous SEALED assistant
         // turn (from `messages`) + the template's trailing assistant opener.
         let base = "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
