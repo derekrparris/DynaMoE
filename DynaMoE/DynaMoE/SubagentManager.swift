@@ -1149,6 +1149,17 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                 budget: plan.budget
             )
         }
+        // The context window the model serving this run will be provisioned
+        // for: a local run reads the engine's plan, a cloud run the provider's
+        // recorded window. The loop derives its in-loop compaction budget from
+        // it so a 32,768-position local model folds BEFORE the engine refuses
+        // the prompt rather than after.
+        let contextWindow: Int? = plan.backendDescriptor.kind == .cloud
+            ? CloudContextPolicy.window(
+                forModelId: plan.backendDescriptor.modelId ?? "",
+                providerId: plan.backendDescriptor.providerId ?? ""
+            )
+            : CompletionEngine.shared.provisionedContextLength
         let input = AgentLoopInput(
             role: plan.role,
             task: plan.taskDescription,
@@ -1159,6 +1170,7 @@ public final class SubagentInstance: Identifiable, ObservableObject {
             sessionId: id,
             thinking: plan.thinking,
             stopSequences: [],
+            contextWindow: contextWindow,
             // Steering the coordinator or operator queued while the run works
             // is drained before each step, so a message reported delivered
             // actually reaches the model.

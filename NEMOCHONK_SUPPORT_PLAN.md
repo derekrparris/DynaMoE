@@ -3461,6 +3461,56 @@ StageTiming + ToolTurn 39 executed, 0 failures; `DynaMoETests` 153 executed, 10 
 findings on both plans; `Tools/nemochonk_goldens.py --selftest` ok.
 
 
+### Issue #152: the hard-coded 32,768 ceiling, and the local path with no pre-flight
+
+An agent run on Mistral 5 Nano died mid-loop with
+`Mistral 5 Nano needs 43933 positions for this prompt but its cache was provisioned for 32768 positions`.
+The header read 27,900 tokens, the conversation had 20 messages, and the turn was refused
+before prefill, making the whole conversation unusable on this model. Four causes, each fixed:
+
+- **The ceiling was a hard-coded constant, not the model's window.**
+  `NemoChonkContextBudget.provisionedCeilingRows` was a CAP, so a 262,144-position policy maximum
+  (from the checkpoint's 1,048,576 declaration) was cut 8x to 32,768 even on a 128 GB machine whose
+  KV budget afforded far more. The constant is now `minimumProvisionedRows` (the FLOOR), and
+  `policyCeilingRows(for:)` is `max(policyMaxRows(config), minimumProvisionedRows)`.
+  `ModelConfig.nemoChonkBridge` publishes that policy ceiling (262,144 on the published checkpoint)
+  as the bridged config's `max_position_embeddings`. `NemoChonkContextBudget.provisionedRows`
+  decides what a turn actually ALLOCATES: the 32,768 floor, grown to hold the prompt plus its
+  reply, capped by `NemoChonkMemoryPlan.affordableContextLength`, and grown geometrically from a
+  cached graph's own length. A short prompt still pays 671 MB, not 5.37 GB.
+  Gate: `NemoChonkEngineTests.testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt`.
+- **The local path had no pre-flight compaction.** `LocalContextPolicy` is the local counterpart of
+  `CloudContextPolicy.shouldCompact` (same 0.8 fraction, same reply reserve, same "a reply as
+  large as the window can never fit" guard), and `startAutoregressiveGeneration` now runs it
+  against `CompletionEngine.provisionedContextLength` before building the request. When it
+  triggers, `handleLocalContextPreflight` folds the older history into the rolling summary with
+  the on-device Apple Foundation Model (the SAME `summarizeAndRewriteLocalHistory` core `/compact`
+  uses, keeping the newest messages verbatim via `CloudCompactionBoundary.plan`), re-renders the
+  prompt with the extracted `renderLocalWeightsPrompt`, and relaunches the step. Bounded by
+  `LocalContextPolicy.maximumPreflightsPerRun` (3) per run, cleared when the turn ends.
+  Gates: `LocalContextPolicyTests` (in `LocalContextPreflightTests.swift`).
+- **The tool-output cap was not scaled to the window.** A 16,000-token setting allowed 40,000
+  characters, and the 37,734-character `shell_run` result that pushed 26,982 to 43,933 tokens was
+  half the window. `AgentHarness.effectiveToolOutputTokenBudget(configured:contextWindow:)` clamps
+  the setting to `maximumToolOutputShareOfContext` (10%) of the loaded model's provisioned
+  context (with a 600-token floor), and every in-app tool dispatch, the subagent relay and the
+  run-scoped harness read it. Gate: `ToolOutputCapTests.testTheToolOutputBudgetIsScaledToTheContextWindow`.
+- **The header gave no warning, and the refusal was not actionable.** `ChatDetailView` now shows
+  `tokens · N% of window` for a weights conversation against `localContextWindow`
+  (`CompletionEngine.provisionedContextLength`), and the prompt-too-long refusals name the
+  controls that exist (`CompletionLaunchError.localPromptTooLongRemedy`: `/compact`, Max Tool
+  Output, a larger-context model). `HeadlessAgentLoop`'s in-loop compaction budget is derived
+  from the model's window (`contextCharacterBudget(forContextWindow:)`) instead of a flat
+  160,000 characters, and `AgentLoopInput` carries that window.
+
+**The tally.** `xcodebuild build-for-testing` succeeded; `NemoChonkEngineTests`,
+`NemoChonkMemoryPlanTests`, `NemoChonkPromptTests`, `NemoChonkFormatterTests`,
+`NemoChonkReplyTests`, `NemoChonkToolDialectTests` 180 executed, 1 skipped, 0 failures;
+`LocalContextPolicyTests`, `ToolOutputCapTests`, `NemoChonkEngineTests`,
+`NemoChonkMemoryPlanTests` 38 executed, 1 skipped, 0 failures; 8 cloud/context/KV classes 90
+executed, 0 failures; 8 subagent/server/compaction classes 217 executed, 0 failures.
+
+
 ## 5. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this

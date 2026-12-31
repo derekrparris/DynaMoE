@@ -520,6 +520,18 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
             return message
         }
     }
+
+    /// What a reader can actually DO about a prompt that will not fit, appended
+    /// to every local prompt-too-long refusal.
+    ///
+    /// "Shorten the prompt" is not an action on a twenty-message agent
+    /// transcript — the prompt is the conversation. The refusals now name the
+    /// controls that exist: `/compact` folds older history into the rolling
+    /// summary (with the on-device system model, or the provider model for a
+    /// cloud conversation), a smaller Max Tool Output keeps each tool result
+    /// from taking half the window, and switching models raises the ceiling.
+    nonisolated static let localPromptTooLongRemedy =
+        " Run /compact to fold older history, lower Max Tool Output in Settings ▸ Agent & Tools, or switch to a model with a larger context."
 }
 
 // MARK: - Turn Handle

@@ -1109,15 +1109,18 @@ public struct ModelConfig: Codable {
         bridged.vocabSize = config.vocabSize
         bridged.numExperts = config.moe.numExperts
         bridged.numExpertsPerTok = config.moe.numExpertsPerTok
-        // The PROVISIONED ceiling, not the checkpoint's 1,048,576 declaration:
-        // `policyMaxRows` clamps a declared 1M to its own 262,144 absolute
-        // maximum, and the family's plan would then provision 262,144 positions
-        // -- 5.37 GB of sparse K/V rows allocated eagerly, 8x the 671 MB the
-        // plan documents, for a 10-token prompt. The family's budget story is
-        // the 32,768-position cache, so that is what the bridged config
-        // advertises and what the Settings slider and the prompt-fit refusal
-        // read.
-        bridged.maxPositionEmbeddings = NemoChonkContextBudget.provisionedCeilingRows
+        // The PROVISIONED ceiling, which is the checkpoint's declared window
+        // through the policy's 262,144 absolute maximum and never below the
+        // family's 32,768 floor -- NOT the 1,048,576 declaration verbatim.
+        // `policyMaxRows` is the one clamp, so the Settings slider, the
+        // `/v1/models` `context_length` and the prompt-fit refusal read the
+        // same number, and the KV plan still decides what this machine
+        // affords inside it (`NemoChonkMemoryPlan.affordableContextLength`).
+        // A flat 32,768 here is what refused a 43,933-position prompt on a
+        // 128 GB machine that could hold the whole window.
+        bridged.maxPositionEmbeddings = NemoChonkContextBudget.policyCeilingRows(
+            forDeclaredMaxPositionEmbeddings: config.maxPositionEmbeddings
+        )
         bridged.rmsNormEps = config.normEps
         bridged.ropeTheta = config.ropeTheta
         bridged.tieWordEmbeddings = config.tiedEmbeddings

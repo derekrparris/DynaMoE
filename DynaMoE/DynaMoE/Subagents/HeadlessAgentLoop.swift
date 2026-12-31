@@ -39,6 +39,11 @@ nonisolated struct AgentLoopInput: Sendable {
     var sessionId: UUID
     var thinking: Bool
     var stopSequences: [String]
+    /// The context window the model serving this run will be provisioned for,
+    /// or nil when it is unknown. The in-loop compaction budget is derived
+    /// from it (`compactContextIfNeeded`), so a 32,768-position model does not
+    /// wait for a 160,000-character history that is twice its window.
+    var contextWindow: Int? = nil
     /// Steering queued for a run while it works (coordinator directives,
     /// operator notes from the inspector). Drained before each step so a
     /// message the run was told it received actually reaches the model; a nil
@@ -55,6 +60,7 @@ nonisolated struct AgentLoopInput: Sendable {
         sessionId: UUID,
         thinking: Bool = false,
         stopSequences: [String] = [],
+        contextWindow: Int? = nil,
         drainSteering: (@Sendable () async -> [(sender: String, content: String)])? = nil
     ) {
         self.role = role
@@ -66,6 +72,7 @@ nonisolated struct AgentLoopInput: Sendable {
         self.sessionId = sessionId
         self.thinking = thinking
         self.stopSequences = stopSequences
+        self.contextWindow = contextWindow
         self.drainSteering = drainSteering
     }
 }
@@ -204,7 +211,8 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             messages = Self.compactContextIfNeeded(
                 messages,
                 overheadCharacters: input.systemPrompt.count
-                    + Self.toolSchemaCharacterCount(toolDefinitions)
+                    + Self.toolSchemaCharacterCount(toolDefinitions),
+                contextWindow: input.contextWindow
             )
 
             let deltaTextId = UUID()
@@ -868,6 +876,30 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// The engine's own context refusal remains the final backstop; this
     /// budget exists so a healthy run never reaches it.
     static let contextCharacterBudget = 160_000
+    /// The share of a known context window the in-loop history may fill before
+    /// it folds, leaving room for the system block, the tool schemas and the
+    /// reply. The default 160,000-character budget is sized for a 128k-262k
+    /// model; a 32,768-position model gets a budget derived from its own window
+    /// so the loop folds BEFORE the engine refuses the prompt.
+    static let contextBudgetShareOfWindow = 0.6
+    /// The smallest history budget the loop will derive: below this, folding
+    /// would thrash on every step with nothing to gain.
+    static let minimumContextCharacterBudget = 24_000
+
+    /// The character budget for a run's history, given the model's context
+    /// window in tokens (nil when unknown).
+    ///
+    /// `characters = tokens * 4` is the app's conservative token estimate;
+    /// `contextBudgetShareOfWindow` of the window leaves the rest for the
+    /// system prompt, tool schemas and the reply. The result is capped by the
+    /// historical 160,000-character budget so a large-window model keeps the
+    /// behaviour every test and measurement was taken against.
+    static func contextCharacterBudget(forContextWindow window: Int?) -> Int {
+        guard let window, window > 0 else { return contextCharacterBudget }
+        let derived = Int(Double(window) * contextBudgetShareOfWindow) * 4
+        return max(minimumContextCharacterBudget, min(contextCharacterBudget, derived))
+    }
+
     private static let agedAssistantTextLimit = 2_000
     private static let agedToolResultLimit = 800
 
@@ -894,10 +926,12 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// step.
     static func compactContextIfNeeded(
         _ messages: [AgentBackendMessage],
-        overheadCharacters: Int = 0
+        overheadCharacters: Int = 0,
+        contextWindow: Int? = nil
     ) -> [AgentBackendMessage] {
+        let budget = contextCharacterBudget(forContextWindow: contextWindow)
         let rawTotal = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard rawTotal > contextCharacterBudget else { return messages }
+        guard rawTotal > budget else { return messages }
 
         let blockStarts = messages.indices.filter {
             if case .assistant = messages[$0] { return true } else { return false }
@@ -954,7 +988,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         }
 
         var total = overheadCharacters + folded.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard total > contextCharacterBudget else { return folded }
+        guard total > budget else { return folded }
 
         // Folding alone did not fit (many steps, or very large recent turns).
         // Drop whole aged blocks, oldest first, until it does. The ranges
@@ -968,7 +1002,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         // an assistant turn that somehow landed first is still not a block this
         // pass may delete.
         var searchFrom = 1
-        while total > contextCharacterBudget, searchFrom < recentWindowStart {
+        while total > budget, searchFrom < recentWindowStart {
             guard let blockStart = folded[searchFrom..<recentWindowStart].firstIndex(where: {
                 if case .assistant = $0 { return true } else { return false }
             }) else { break }
@@ -986,7 +1020,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             // Nothing could be dropped (a short history, or a window with no
             // aged block): the hard trim is the only bound left, and skipping
             // it would return a history over budget.
-            return hardTrimIfNeeded(folded, overheadCharacters: overheadCharacters)
+            return hardTrimIfNeeded(folded, overheadCharacters: overheadCharacters, budget: budget)
         }
         var result: [AgentBackendMessage] = []
         result.reserveCapacity(folded.count)
@@ -996,7 +1030,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             cursor = range.upperBound
         }
         result.append(contentsOf: folded[cursor...])
-        return hardTrimIfNeeded(result, overheadCharacters: overheadCharacters)
+        return hardTrimIfNeeded(result, overheadCharacters: overheadCharacters, budget: budget)
     }
 
     /// The last resort: a bound that is actually a bound.
@@ -1010,14 +1044,15 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// removed, only shortened.
     private static func hardTrimIfNeeded(
         _ messages: [AgentBackendMessage],
-        overheadCharacters: Int
+        overheadCharacters: Int,
+        budget: Int = contextCharacterBudget
     ) -> [AgentBackendMessage] {
         var total = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard total > contextCharacterBudget else { return messages }
+        guard total > budget else { return messages }
         var trimmed: [AgentBackendMessage] = []
         trimmed.reserveCapacity(messages.count)
         for (index, message) in messages.enumerated() {
-            guard total > contextCharacterBudget, index > 0 else {
+            guard total > budget, index > 0 else {
                 trimmed.append(message)
                 continue
             }
@@ -1060,10 +1095,10 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         // the initial task message (`index == 0`) itself exceeds the remaining
         // budget (e.g. a coordinator pasted a 200 KB file body into
         // `task_description`). Fold it to fit so the bound is never a no-op.
-        if total > contextCharacterBudget,
+        if total > budget,
            let first = trimmed.first,
            case .user(let taskText) = first {
-            let excess = total - contextCharacterBudget
+            let excess = total - budget
             let targetLimit = max(hardTrimTextLimit, taskText.count - excess)
             let shortTask = Self.folded(taskText, to: targetLimit)
             trimmed[0] = .user(shortTask)

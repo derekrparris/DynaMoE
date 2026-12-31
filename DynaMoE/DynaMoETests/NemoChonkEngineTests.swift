@@ -171,18 +171,61 @@ final class NemoChonkEngineTests: XCTestCase {
         XCTAssertGreaterThan(old, expected, "the two implementations must not agree")
     }
 
+    /// The provisioned context the engine reports for the published checkpoint
+    /// is what the prompt is refused against, and it is no longer a hard-coded
+    /// 32,768: the 32,768 constant is the FLOOR, the policy ceiling is 262,144,
+    /// and the machine's KV budget answers inside that.
+    ///
+    /// This is the issue #152 scenario: a 43,933-position prompt on a 128 GB
+    /// machine whose budget affords far more than 32,768 positions.
+    func testTheProvisionedContextIsNoLongerCappedAt32768() throws {
+        let snapshot = try publishedSnapshot()
+        let config = try bridgedConfig()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try engine.getSummary()
+        defer { withExtendedLifetime(engine) {} }
+        let memory = TurnMemorySettings(
+            executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp32
+        )
+        let provisioned = try XCTUnwrap(CompletionEngine.provisionedContextLength(
+            config: config, summary: summary, modelPath: snapshot.path, memory: memory
+        ))
+        // The policy ceiling is 262,144 and the plan's budget for this machine
+        // affords at least the 32,768 floor; on a machine with room it affords
+        // far more, which is what the old flat constant prevented.
+        XCTAssertGreaterThanOrEqual(provisioned, NemoChonkContextBudget.minimumProvisionedRows)
+        XCTAssertLessThanOrEqual(
+            provisioned, KVCacheProvisioning.absoluteMaxProvisionedRows
+        )
+        // The 32,768 floor is a FLOOR: a machine whose budget affords more
+        // provisions more, and the 43,933-position prompt of #152 is inside it.
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        if physicalGB >= 64 {
+            XCTAssertGreaterThan(
+                provisioned, 43_933,
+                "a \(Int(physicalGB)) GB machine must provision past the old 32,768 cap"
+            )
+            XCTAssertFalse(LocalContextPolicy.shouldCompact(
+                promptTokens: 26_982, window: provisioned, reservedTokens: 8_192
+            ), "the 26,982-token prompt the odometer showed must not be pre-compacted")
+        }
+    }
+
     func testRoutedExpertsAreNotChargedAsDense() {
         XCTAssertTrue(NemoChonkContextBudget.isRoutedExpert("layers.5.experts.0.w1.weight"))
         XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.shared_experts.w1.weight"))
         XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.attention.wq.weight"))
     }
 
-    /// The bridge publishes the 32,768-position provisioning ceiling as the
-    /// bridged config's `max_position_embeddings`, and the launch path clamps
-    /// whatever config it gets to that same number. Without the bridge's value
-    /// a declared 1,048,576 would be clamped by `policyMaxRows` to 262,144 and
-    /// the plan would allocate 5.37 GB of sparse K/V rows eagerly for a
-    /// 10-token prompt.
+    /// The bridge publishes the family's POLICY ceiling as the bridged config's
+    /// `max_position_embeddings`: the checkpoint's declared window through
+    /// `KVCacheProvisioning.policyMaxRows`'s 262,144 absolute maximum, never
+    /// below the 32,768 floor. The KV plan decides what the machine affords
+    /// inside it.
+    ///
+    /// A flat 32,768 used to be the ceiling, which refused a 43,933-position
+    /// prompt on a 128 GB machine whose budget held far more than that; the
+    /// constant is now a FLOOR only.
     func testTheBridgePublishesTheProvisionedCeiling() throws {
         let snapshot = try publishedSnapshot()
         let directory = FileManager.default.temporaryDirectory
@@ -192,31 +235,50 @@ final class NemoChonkEngineTests: XCTestCase {
         try Data(contentsOf: snapshot.appendingPathComponent("params.json"))
             .write(to: directory.appendingPathComponent("params.json"))
         let bridged = try XCTUnwrap(ModelConfig.nemoChonkBridge(directory))
+        // The checkpoint declares 1,048,576 positions; the policy maximum is
+        // 262,144 and that is what the bridged config advertises.
         XCTAssertEqual(
             bridged.maxPositionEmbeddings,
-            NemoChonkContextBudget.provisionedCeilingRows
+            KVCacheProvisioning.absoluteMaxProvisionedRows
         )
-        XCTAssertEqual(bridged.maxPositionEmbeddings, 32_768)
+        XCTAssertEqual(bridged.maxPositionEmbeddings, 262_144)
         XCTAssertEqual(
             bridged.declaredMaxPositionEmbeddings,
-            NemoChonkContextBudget.provisionedCeilingRows
+            KVCacheProvisioning.absoluteMaxProvisionedRows
         )
         XCTAssertEqual(
             KVCacheProvisioning.policyMaxRows(config: bridged),
-            NemoChonkContextBudget.provisionedCeilingRows
+            KVCacheProvisioning.absoluteMaxProvisionedRows
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: bridged),
+            KVCacheProvisioning.absoluteMaxProvisionedRows
         )
         // A config that did NOT come through the bridge and declares the
-        // checkpoint's 1M window is still clamped to the family's ceiling.
+        // checkpoint's 1M window gets the same policy ceiling.
         var declared = ModelConfig()
         declared.maxPositionEmbeddings = 1_048_576
         XCTAssertEqual(KVCacheProvisioning.policyMaxRows(config: declared), 262_144)
         XCTAssertEqual(
             NemoChonkContextBudget.policyCeilingRows(for: declared),
-            NemoChonkContextBudget.provisionedCeilingRows
+            KVCacheProvisioning.absoluteMaxProvisionedRows
         )
+        // The 32,768 floor still applies to a checkpoint declaring less, and to
+        // a config that declares nothing.
         XCTAssertEqual(
             NemoChonkContextBudget.policyCeilingRows(for: nil),
-            NemoChonkContextBudget.provisionedCeilingRows
+            NemoChonkContextBudget.minimumProvisionedRows
+        )
+        XCTAssertEqual(NemoChonkContextBudget.minimumProvisionedRows, 32_768)
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedCeilingRows,
+            NemoChonkContextBudget.minimumProvisionedRows
+        )
+        var small = ModelConfig()
+        small.maxPositionEmbeddings = 8_192
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: small),
+            NemoChonkContextBudget.minimumProvisionedRows
         )
     }
 
@@ -559,17 +621,72 @@ final class NemoChonkEngineTests: XCTestCase {
         ))
     }
 
-    /// The planned context length never undercharges a reused forward that was
-    /// provisioned at a larger size.
-    func testAPlannedContextNeverUnderchargesAReusedGraph() {
+    /// The provisioned rows a turn allocates: the 32,768 floor, grown to hold
+    /// the prompt plus its reply, capped by what the budget affords, and never
+    /// below a cached graph's own (already allocated) length.
+    func testProvisionedRowsFloorsAt32kAndGrowsWithThePrompt() {
+        // A short prompt on a machine whose budget affords the policy ceiling
+        // still provisions only the 32,768 floor (671 MB), not 262,144 (5.37 GB).
         XCTAssertEqual(
-            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: nil), 1_000
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 100, requestedReplyTokens: 1_024,
+                affordable: 262_144, cached: nil
+            ),
+            32_768
+        )
+        // A prompt past the floor grows the cache to hold it plus its reply.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 43_933, requestedReplyTokens: 8_192,
+                affordable: 262_144, cached: nil
+            ),
+            52_126
+        )
+        // The budget is still the authority.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 43_933, requestedReplyTokens: 8_192,
+                affordable: 40_000, cached: nil
+            ),
+            40_000
         )
         XCTAssertEqual(
-            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: 512), 1_000
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 100, requestedReplyTokens: 1_024,
+                affordable: 1_000, cached: nil
+            ),
+            1_000
+        )
+        // A cached graph larger than the need is kept (it is already allocated
+        // and the plan charges it); one smaller than the need grows geometrically.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 100, requestedReplyTokens: 1_024,
+                affordable: 262_144, cached: 32_768
+            ),
+            32_768
         )
         XCTAssertEqual(
-            CompletionEngine.nemoPlannedContextLength(affordable: 1_000, reused: 4_096), 4_096
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 40_000, requestedReplyTokens: 1_024,
+                affordable: 262_144, cached: 32_768
+            ),
+            65_536
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: 40_000, requestedReplyTokens: 1_024,
+                affordable: 50_000, cached: 32_768
+            ),
+            50_000
+        )
+        // A huge prompt does not trap on overflow.
+        XCTAssertEqual(
+            NemoChonkContextBudget.provisionedRows(
+                promptTokens: Int.max, requestedReplyTokens: Int.max,
+                affordable: 262_144, cached: nil
+            ),
+            262_144
         )
     }
 

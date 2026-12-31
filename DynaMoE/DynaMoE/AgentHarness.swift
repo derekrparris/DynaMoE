@@ -9110,6 +9110,35 @@ public final class AgentHarness {
         max(600, tokens * 5 / 2)
     }
 
+    /// The largest share of a model's context one tool result may take.
+    ///
+    /// The token budget is an operator SETTING (`dynamoe_max_tool_output_length`,
+    /// 1,000...16,000 tokens) with no idea what model is loaded: on a
+    /// 32,768-position provision a 16,000-token setting lets ONE tool result
+    /// take half the window, and the default 4,000 is an eighth of it. An
+    /// agent loop makes many calls, so a fixed cap is how a single `shell_run`
+    /// dump pushed a 26,982-token conversation past the wall in one step.
+    public static let maximumToolOutputShareOfContext = 0.10
+
+    /// The token budget one tool result actually gets: the operator's setting,
+    /// clamped to `maximumToolOutputShareOfContext` of the loaded model's
+    /// context window.
+    ///
+    /// `contextWindow` is the context the turn will be provisioned for
+    /// (`CompletionEngine.provisionedContextLength`); nil (nothing loaded, a
+    /// model whose window is unknown) leaves the setting untouched. A floor of
+    /// 600 tokens keeps a tiny window from reducing a tool result to nothing —
+    /// `charBudget` already floors its own answer at 600 characters.
+    public static func effectiveToolOutputTokenBudget(
+        configured: Int,
+        contextWindow: Int?
+    ) -> Int {
+        let setting = max(1, configured)
+        guard let contextWindow, contextWindow > 0 else { return setting }
+        let share = Int(Double(contextWindow) * maximumToolOutputShareOfContext)
+        return max(600, min(setting, share))
+    }
+
     private static let htmlScriptStyleRegex = try? NSRegularExpression(
         pattern: "<(?i:script|style|noscript|svg|template|head)(?=[\\s/>])[^>]*>.*?</(?i:script|style|noscript|svg|template|head)\\s*>|<!--.*?-->|<(?i:script|style|noscript|svg|template|head)(?=[\\s/>])[^>]*/>",
         options: [.dotMatchesLineSeparators]

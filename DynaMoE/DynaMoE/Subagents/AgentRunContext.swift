@@ -72,6 +72,17 @@ final class AgentRunContext {
         approvalHandler: (@Sendable (AgentApprovalRequest) async -> Bool)?
     ) throws -> AgentRunContext {
         let harness = AgentHarness.makeRunScoped()
+        // The operator's Max Tool Output setting, clamped to a share of the
+        // context the loaded model will be provisioned for (the same rule the
+        // chat's own tool loops apply), so a run's tool results cannot take
+        // half of a small model's window.
+        let configuredOutputTokens = UserDefaults.standard.object(
+            forKey: "dynamoe_max_tool_output_length"
+        ) as? Int ?? harness.maxToolOutputLength
+        harness.maxToolOutputLength = AgentHarness.effectiveToolOutputTokenBudget(
+            configured: configuredOutputTokens,
+            contextWindow: CompletionEngine.shared.provisionedContextLength
+        )
         try harness.configureRunScope(
             runId: runId,
             toolNames: toolNames,

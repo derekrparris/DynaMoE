@@ -232,6 +232,15 @@ struct ChatDetailView: View {
     /// support tools through the provider's native function calling, so the
     /// tool controls stay enabled.
     var isCloudModelActive: Bool = false
+    /// The context length a LOCAL weights turn will be provisioned for, or nil
+    /// when the loaded checkpoint is unknown.
+    ///
+    /// Resolved by the window from the same plan the launch path runs
+    /// (`CompletionEngine.provisionedContextLength`), so the header's percentage
+    /// is the percentage of the number a prompt is actually refused against.
+    /// Nil for a cloud conversation (whose window is the provider's, read by
+    /// `cloudContextWindow`) and for a weights model with no loaded checkpoint.
+    var localContextWindow: Int? = nil
     /// The system on-device model is the only backend still restricted to
     /// plain chat; cloud providers call tools through the API's function
     /// interface and share the local agent controls.
@@ -902,11 +911,16 @@ struct ChatDetailView: View {
         var window: Int?
     }
 
-    /// The context window recorded for this conversation's cloud model, or nil.
+    /// The context window this conversation's header draws its percentage
+    /// against, or nil.
     ///
-    /// Nil for a weights model (whose capacity is the KV budget's business, not
-    /// a provider's) and for any cloud model nobody recorded a window for — in
-    /// which case the header shows the plain token total instead of inventing a
+    /// A cloud model's is the window recorded for it (or published by its
+    /// catalog); a LOCAL weights model's is the context its next turn will be
+    /// provisioned for (`localContextWindow`, resolved by the window from the
+    /// engine's own plan), so the header shows `tokens · N% of window` against
+    /// the same number a prompt is refused at. Nil for the on-device system
+    /// model and for any cloud model nobody recorded a window for — in which
+    /// case the header shows the plain token total instead of inventing a
     /// ceiling.
     ///
     /// Resolved from the recorded window facts directly rather than through
@@ -924,7 +938,19 @@ struct ChatDetailView: View {
     /// the turn is no longer priced against (`#95` review).
     private func cloudContextWindow(for session: ChatSession?) -> Int? {
         guard let id = session?.selectedModelId,
-              let parsed = CloudModelAddress.parseModelId(id) else { return nil }
+              let parsed = CloudModelAddress.parseModelId(id) else {
+            // Not a cloud model: a weights conversation's ceiling is the context
+            // its own turn will be provisioned for, when the window knows one.
+            // Without this the header showed a bare token count with no
+            // percentage and no ceiling, so a reader had no way to know the
+            // wall was near until the turn was refused at it.
+            //
+            // The on-device system model is not a weights conversation and has
+            // no provisioned KV context, so it keeps the plain token total.
+            if isAppleFoundationModelActive { return nil }
+            if let session, sessionUsesAppleFoundationModel(session) { return nil }
+            return session == nil ? nil : localContextWindow
+        }
         let defaults = UserDefaults.standard
         let rawOverrides = defaults.string(forKey: CloudContextPolicy.defaultsKey(for: parsed.provider.id))
         let observedLimits = defaults.data(
@@ -951,6 +977,17 @@ struct ChatDetailView: View {
         memo.globalWindow = globalWindow
         memo.window = window
         return window
+    }
+
+    /// Whether a conversation's persisted selection is the on-device system
+    /// model. Same rule `ContentView.sessionUsesAppleFoundationModel` applies,
+    /// repeated here because the header only has the session.
+    private func sessionUsesAppleFoundationModel(_ session: ChatSession) -> Bool {
+        if session.selectedModelId == AppleFoundationModelService.modelId { return true }
+        if let path = session.selectedModelPath, !path.isEmpty {
+            return path == AppleFoundationModelService.modelPath
+        }
+        return false
     }
 
     private func modelIconName(for name: String?, isCloud: Bool = false) -> String {

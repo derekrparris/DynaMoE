@@ -392,6 +392,72 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     }
 }
 
+/// How much of a LOCAL checkpoint's provisioned context may be used before the
+/// next step compacts first.
+///
+/// The cloud path has had a pre-flight since #96: a prompt plus its reply
+/// reserve that would not fit the model's recorded window compacts older
+/// history before spending the request. The local weights path had NONE -- it
+/// built the prompt, encoded it and launched, and the engine refused one
+/// position past its provisioned cache. On a 32,768-position provision that was
+/// a wall a 20-message agent transcript hit with no way out: the refusal landed
+/// in the assistant bubble and every later send re-rendered the same prompt.
+///
+/// This is the local counterpart of `CloudContextPolicy.shouldCompact`, and it
+/// deliberately keeps the same threshold shape so a local conversation and a
+/// cloud one compact at the same share of their window:
+///
+///   * the reserve is the turn's reply budget, so the threshold is
+///     `window - reservedTokens` -- a prompt that fits the window but leaves no
+///     room to answer is not a prompt that fits;
+///   * a zero reserve (no reply budget asked for) keeps the 80% safety margin,
+///     because the estimate itself has error;
+///   * a reply budget as large as the whole window can never be made to fit by
+///     summarizing, so it answers false and the caller clamps the budget
+///     instead (`CloudContextPolicy.replyBudgetResolution` is the cloud form).
+///
+/// `window` is the length the engine will PROVISION for this turn, not the
+/// checkpoint's declared window: on a small machine the memory budget answers
+/// less, and a pre-flight comparing against the ceiling would compact too late.
+public nonisolated enum LocalContextPolicy {
+    /// Share of the provisioned context a prompt may reach with no reply
+    /// reserve. The same 0.8 `CloudContextPolicy.autoCompactFraction` uses.
+    public static let autoCompactFraction = CloudContextPolicy.autoCompactFraction
+
+    /// Below this a "context" is a units mistake, not a context size.
+    public static let minimumPlausibleContext = 1_024
+
+    /// How many pre-flight compactions one turn run may spend. The cloud path
+    /// caps its own rewrites at `CloudCompactionAttempts.maximumRewritesPerRun`
+    /// (3); a local run crossing the same window twice gets the same allowance.
+    public static let maximumPreflightsPerRun = CloudCompactionAttempts.maximumRewritesPerRun
+
+    /// The window a pre-flight should compare against, from what the engine
+    /// will provision for the loaded checkpoint. Nil when nothing is loaded or
+    /// the provision is implausibly small: guessing a window would compact a
+    /// healthy conversation.
+    public static func effectiveWindow(provisioned: Int?) -> Int? {
+        guard let provisioned, provisioned >= minimumPlausibleContext else { return nil }
+        return provisioned
+    }
+
+    /// Whether a prompt of `promptTokens` plus a reply reserve of
+    /// `reservedTokens` would crowd a window of `window`.
+    public static func shouldCompact(
+        promptTokens: Int,
+        window: Int?,
+        reservedTokens: Int
+    ) -> Bool {
+        guard let window, window >= minimumPlausibleContext else { return false }
+        let prompt = Double(max(0, promptTokens))
+        let reserve = Double(max(0, reservedTokens))
+        // Compaction cannot make room for a reply larger than the window.
+        guard reserve < Double(window) else { return false }
+        if reserve == 0 { return prompt >= Double(window) * autoCompactFraction }
+        return prompt + reserve > Double(window)
+    }
+}
+
 /// How much of a cloud model's context window may be used before the next send
 /// compacts first, and how large a summarizer chunk may be.
 ///

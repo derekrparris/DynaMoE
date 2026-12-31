@@ -912,7 +912,14 @@ nonisolated enum KVCacheProvisioning {
     /// written against it was unreachable and a checkpoint declaring no window
     /// was treated as if it had claimed 262k positions.
     static func policyMaxRows(config: ModelConfig?) -> Int {
-        guard let declared = config?.declaredMaxPositionEmbeddings else {
+        policyMaxRows(declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings)
+    }
+
+    /// The same ceiling from the DECLARED window alone, for a caller that has
+    /// not built a `ModelConfig` yet (the NemoChonk bridge reads `params.json`
+    /// and synthesizes one, and has to publish a window before it exists).
+    static func policyMaxRows(declaredMaxPositionEmbeddings declared: Int?) -> Int {
+        guard let declared, declared > 0 else {
             return maxProvisionedRows
         }
         return max(maxProvisionedRows, min(declared, absoluteMaxProvisionedRows))
@@ -1043,9 +1050,12 @@ nonisolated enum KVCacheProvisioning {
         } else {
             request = "Context does not fit: \(promptTokens) prompt tokens leave no generation room in \(provisioned) provisioned KV rows"
         }
+        // The remedy names controls that exist: `/compact` folds older history
+        // into the rolling summary, so "shorten the prompt" on a long agent
+        // transcript has an actual action beside it.
         let remedy = isAgentSession
-            ? " Lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, reduce loaded tools or max_tokens, or run a smaller model."
-            : " Shorten the prompt or reduce max_tokens, or run a smaller model."
+            ? " Lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, reduce loaded tools or max_tokens, run /compact to fold older history, or run a smaller model."
+            : " Shorten the prompt or reduce max_tokens, run /compact to fold older history, or run a smaller model."
         let budget = String(format: "%.2f", budgetGB)
         let physical = String(format: "%.0f", physicalGB)
         let footprint = String(format: "%.1f", modelFootprintGB)

@@ -19,37 +19,98 @@ import Foundation
 
 nonisolated public enum NemoChonkContextBudget {
 
-    /// The positions this family will PROVISION, whatever its `params.json`
-    /// declares.
+    /// The floor of this family's provisioned ceiling.
     ///
     /// The published checkpoint declares `max_position_embeddings` 1,048,576,
     /// and `KVCacheProvisioning.policyMaxRows` clamps that to its own 262,144
-    /// absolute maximum -- which is still 5.37 GB of sparse K/V rows (8 sparse
-    /// blocks x (2 x 256 + 128) x 262,144 x 4 B) allocated EAGERLY in both the
-    /// host `NemoChonkSparseState` and the device buffers, for a 10-token
-    /// prompt. The family's own budget story is the 32,768-position cache
-    /// (671 MB): `ModelConfig.nemoChonkBridge` publishes THIS number as the
-    /// bridged config's `max_position_embeddings`, so the policy ceiling, the
-    /// Settings slider and the prompt-fit refusal all agree on it.
+    /// absolute maximum. The ceiling is no longer a flat constant: what a turn
+    /// PROVISIONS is the checkpoint's declared window (through the policy's
+    /// 262,144 absolute maximum) clamped by what the machine's KV budget can
+    /// afford (`NemoChonkMemoryPlan.affordableContextLength`), and this number
+    /// is the floor it never drops below.
+    ///
+    /// It used to be a hard CAP, which is how a 43,933-position prompt was
+    /// refused on a 128 GB machine whose budget afforded a million: 8 sparse
+    /// blocks x (2 x 256 + 128) x 32,768 x 4 B is only 671 MB, and the plan
+    /// prices exactly those rows. The constant now only guarantees the
+    /// 32,768-position cache every earlier turn was provisioned at.
     ///
     /// The checkpoint's own declaration is still what `NemoChonkConfig` carries
-    /// and validates; this is the PROVISIONED ceiling, not the model's window.
-    public static let provisionedCeilingRows = 32_768
+    /// and validates; this is the PROVISIONING floor, not the model's window.
+    public static let minimumProvisionedRows = 32_768
+
+    /// The old name, kept for the callers that ask "what is the family's floor"
+    /// (`ModelConfig.nemoChonkBridge` used to publish it as the bridged
+    /// config's whole window). Equal to `minimumProvisionedRows`.
+    public static let provisionedCeilingRows = minimumProvisionedRows
 
     /// The ceiling the launch path provisions against: the policy's row ceiling
-    /// clamped to `provisionedCeilingRows`.
+    /// (the checkpoint's declared window, through `KVCacheProvisioning`'s
+    /// 262,144 absolute maximum), never below `minimumProvisionedRows`.
     ///
-    /// `KVCacheProvisioning.policyMaxRows` clamps a config's declared window to
-    /// its own 262,144 absolute maximum, so a config that did not come through
-    /// `ModelConfig.nemoChonkBridge` (a hand-built one in a test, or a future
-    /// change) could still ask for far more rows than this family's cache
-    /// story. The clamp lives here once so the launch path, the memory plan
+    /// This is a CEILING, not a provision: the plan's `affordableContextLength`
+    /// still answers what this machine's budget affords inside it, so a small
+    /// machine provisions what it can and a large one can reach the whole
+    /// window. The clamp lives here once so the launch path, the memory plan
     /// and the gate all read the same number.
     public static func policyCeilingRows(for config: ModelConfig?) -> Int {
-        min(
+        max(
             KVCacheProvisioning.policyMaxRows(config: config),
-            provisionedCeilingRows
+            minimumProvisionedRows
         )
+    }
+
+    /// The same ceiling from a checkpoint's DECLARED window alone: what the
+    /// bridge publishes before a `ModelConfig` exists. Never below
+    /// `minimumProvisionedRows`, never above the policy's 262,144 maximum.
+    public static func policyCeilingRows(forDeclaredMaxPositionEmbeddings declared: Int?) -> Int {
+        max(
+            KVCacheProvisioning.policyMaxRows(declaredMaxPositionEmbeddings: declared),
+            minimumProvisionedRows
+        )
+    }
+
+    /// The positions a turn PROVISIONS for a prompt, given what the machine's
+    /// KV budget affords and what a cached graph already holds.
+    ///
+    /// The affordable length is the ceiling (the policy ceiling clamped by the
+    /// budget); this is the length inside it that the turn actually allocates.
+    /// Three terms:
+    ///
+    ///   * the FLOOR is `minimumProvisionedRows` (32,768), capped by what the
+    ///     machine affords: a short prompt keeps the 32,768-position cache every
+    ///     earlier turn was provisioned at, so the 262,144-position policy
+    ///     ceiling costs nothing until it is used. 32,768 rows is 671 MB;
+    ///     provisioning the whole ceiling for a 10-token prompt is 5.37 GB.
+    ///   * the NEED is the prompt, the reply the turn asked for, and the one
+    ///     position the first sampled token's logits are drawn at. A prompt
+    ///     past the floor grows the cache to hold it instead of being refused.
+    ///   * the GROWTH is geometric from what a cached graph already holds
+    ///     (doubling), so a growing agent loop pays a handful of re-prefills
+    ///     rather than one per step — the same rule DeepSeek V4.1's
+    ///     `DeepSeekV41ContextProvisioning.contextLength` uses. A cached graph
+    ///     larger than the need is kept as-is (it is already allocated, and the
+    ///     plan charges what it holds).
+    ///
+    /// Never above `affordable`, and never below 1.
+    public static func provisionedRows(
+        promptTokens: Int,
+        requestedReplyTokens: Int,
+        affordable: Int,
+        cached: Int?
+    ) -> Int {
+        let ceiling = max(1, affordable)
+        let floor = min(ceiling, minimumProvisionedRows)
+        let (withReply, overflow1) = max(0, promptTokens).addingReportingOverflow(
+            max(0, requestedReplyTokens)
+        )
+        let (needed, overflow2) = withReply.addingReportingOverflow(1)
+        let need = (overflow1 || overflow2) ? Int.max : needed
+        let required = min(ceiling, max(floor, need))
+        guard let cached, cached > 0 else { return required }
+        guard cached < required else { return cached }
+        let doubled = cached > Int.max / 2 ? Int.max : cached * 2
+        return min(ceiling, max(required, doubled))
     }
 
     /// Bytes the HOST forward holds per position: K and V as Float (4 bytes)

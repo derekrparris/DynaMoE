@@ -244,6 +244,11 @@ struct ContentView: View {
         var task: Task<Void, Never>?
     }
     @State private var manualCompactions: [UUID: ManualCompaction] = [:]
+    /// How many local context pre-flights each conversation's current run has
+    /// already spent, bounded by `LocalContextPolicy.maximumPreflightsPerRun`
+    /// and cleared when the turn ends. A compaction that did not shrink the
+    /// prompt enough cannot re-trigger the pre-flight forever.
+    @State private var localPreflightCounts: [UUID: Int] = [:]
     /// Sessions pinned against retention while a generation unwinds or a
     /// replacement is being sent. `stopAutoregressiveGeneration` flips
     /// `isGeneratingText` false immediately, but the cancelled task can still
@@ -411,6 +416,7 @@ struct ContentView: View {
     private func endTurn(_ sessionId: UUID?) {
         guard let sessionId, let ended = turns.record(sessionId) else { return }
         turns.end(sessionId)
+        localPreflightCounts.removeValue(forKey: sessionId)
         activityRegistry.end(sessionId: sessionId)
         // A turn can move the checkout (a branch switch, a commit, a PR the
         // agent opened): re-derive the toolbar's git context and force the PR
@@ -1471,6 +1477,31 @@ struct ContentView: View {
     /// beside it. Per-conversation composer state is keyed by THIS id.
     private var visibleSessionId: UUID? {
         activeSessionBinding.wrappedValue?.id
+    }
+
+    /// The context length the loaded checkpoint's next local turn will be
+    /// provisioned for, for the visible conversation's header.
+    ///
+    /// Nil for a cloud or on-device conversation (their windows are not the
+    /// local KV plan's) and when nothing is loaded. The value is cached inside
+    /// the engine, so this is a dictionary-like read per body pass.
+    private var visibleLocalContextWindow: Int? {
+        guard let session = activeSessionBinding.wrappedValue else { return nil }
+        if cloudModelResolution(for: session) != nil { return nil }
+        if sessionUsesAppleFoundationModel(session) { return nil }
+        return CompletionEngine.shared.provisionedContextLength
+    }
+
+    /// The token budget one tool result actually gets: the Max Tool Output
+    /// setting, clamped to a share of the context this model will be
+    /// provisioned for. On a 32,768-position provision a 16,000-token setting
+    /// would let ONE result take half the window; the clamp keeps a single
+    /// dump from pushing an agent transcript past the wall.
+    private var effectiveToolOutputTokenBudget: Int {
+        AgentHarness.effectiveToolOutputTokenBudget(
+            configured: maxToolOutputLength,
+            contextWindow: CompletionEngine.shared.provisionedContextLength
+        )
     }
 
     private func applyProfile(_ profile: ModelProfileType, for modelIdentifier: String? = nil) {
@@ -3267,6 +3298,12 @@ struct ContentView: View {
                     isModelLoaded: isModelLoadedForComposer,
                     isAppleFoundationModelActive: isAppleFoundationModelActive,
                     isCloudModelActive: isCloudModelActive,
+                    // The context a local weights turn will be provisioned for:
+                    // the header draws `tokens · N% of window` against it, the
+                    // same number the launch path refuses against. Nil while no
+                    // checkpoint is loaded (or for a cloud conversation, whose
+                    // window is the provider's).
+                    localContextWindow: visibleLocalContextWindow,
                     onSendMessage: { sessionId, prompt, images in
                         handleSendMessage(prompt, preparedImages: images, sessionId: sessionId)
                     },
@@ -4051,7 +4088,7 @@ struct ContentView: View {
         guard let sessionId else { return [] }
         var seen = Set<UUID>()
         var entries: [(timestamp: Date, text: String)] = []
-        let budget = AgentHarness.charBudget(forTokenBudget: self.maxToolOutputLength)
+        let budget = AgentHarness.charBudget(forTokenBudget: self.effectiveToolOutputTokenBudget)
 
         func line(role: String, id: UUID, status: String, summary: String) -> String? {
             let clean = AgentHarness.truncateText(
@@ -4112,7 +4149,7 @@ struct ContentView: View {
         guard let sessionId else { return [] }
         var seen = Set<UUID>()
         var entries: [(timestamp: Date, text: String)] = []
-        let budget = AgentHarness.charBudget(forTokenBudget: self.maxToolOutputLength)
+        let budget = AgentHarness.charBudget(forTokenBudget: self.effectiveToolOutputTokenBudget)
 
         func line(role: String, id: UUID, status: String, summary: String) -> String? {
             let clean = AgentHarness.truncateText(
@@ -4669,194 +4706,431 @@ struct ContentView: View {
                 self.releaseRetentionProtection(sessionId)
                 self.clearStatus(ifIdentity: compactionStatusId)
             }
-            func postToProgress(_ text: String) {
-                guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
-                      let msgIdx = self.sessions[liveIdx].messages.firstIndex(where: { $0.id == progressId }) else { return }
-                // First visible characters retire the composing pill, exactly
-                // like a chat turn's transition from ingestion to streaming.
-                self.sessions[liveIdx].messages[msgIdx].prefillStatus = nil
-                self.sessions[liveIdx].messages[msgIdx].content = text
-            }
-            // Keeps the composing pill but retitles it: the intermediate
-            // passes of a long conversation stay visible as progress without
-            // streaming their intermediate digests into the bubble.
-            func updateProgressStatus(_ text: String) {
-                guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
-                      let msgIdx = self.sessions[liveIdx].messages.firstIndex(where: { $0.id == progressId }) else { return }
-                self.sessions[liveIdx].messages[msgIdx].prefillStatus = text
-            }
-            // Appends after the streamed summary instead of replacing it, so the
-            // finished general summary stays visible through the recap pass.
-            func postToProgressLatest(_ text: String) {
-                guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
-                      let msgIdx = self.sessions[liveIdx].messages.firstIndex(where: { $0.id == progressId }) else { return }
-                self.sessions[liveIdx].messages[msgIdx].content += text
-            }
-            do {
-                // Older chunks merge into the rolling summary one pass each.
-                // The previous recap rides along on the first pass only: it
-                // describes work older than this transcript, after the first
-                // pass it is already folded in, and the recap written at the
-                // end replaces it wholesale.
-                var mergedSummary = previousSummary
-                var mergedRecap = previousRecap
-                let olderChunks = transcriptChunks.dropLast()
-                for (offset, chunk) in olderChunks.enumerated() {
-                    updateProgressStatus(
-                        "🍎 Apple Foundation Model — folding older history into the summary (part \(offset + 1) of \(olderChunks.count))…"
-                    )
-                    let merged = try await AppleFoundationModelService.respondOnce(
-                        prompt: AppleFoundationModelService.compactionPrompt(
-                            previousSummary: mergedSummary,
-                            previousRecap: mergedRecap,
-                            evictedTranscript: chunk
-                        ),
-                        instructions: summaryInstructions,
-                        temperature: 0.0,
-                        maximumResponseTokens: AppleFoundationModelService.compactionSummaryResponseTokens
-                    )
-                    // A Stop during the pass must not be read as a finished
-                    // digest: the summarizer can return the text it had
-                    // produced before the cancellation, and folding that
-                    // fragment in would commit a summary whose omissions are
-                    // permanent once the rewrite below deletes the messages.
-                    try Task.checkCancellation()
-                    let mergedText = merged.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !mergedText.isEmpty else {
-                        throw AppleFoundationModelUnavailableError(reason: "An older-history digest came back empty.")
-                    }
-                    mergedSummary = mergedText
-                    mergedRecap = nil
-                }
-                let recentTranscript = transcriptChunks.last!
-                let summaryPrompt = AppleFoundationModelService.compactionPrompt(
-                    previousSummary: mergedSummary,
-                    previousRecap: mergedRecap,
-                    evictedTranscript: recentTranscript
-                )
-                let recapPrompt = "Conversation excerpt, oldest messages first — the most recent work last:\n\n\(recentTranscript)"
-                var lastUIWrite = 0.0
-                let newSummary = try await AppleFoundationModelService.streamChatTurn(
-                    prompt: summaryPrompt,
-                    instructions: summaryInstructions,
-                    temperature: 0.0,
-                    maximumResponseTokens: AppleFoundationModelService.compactionSummaryResponseTokens
-                ) { partial in
-                    let now = CFAbsoluteTimeGetCurrent()
-                    guard now - lastUIWrite >= 0.016 else { return }
-                    lastUIWrite = now
-                    postToProgress("🗂 Compacting \(evictedCount) messages — general summary so far:\n\n\(partial)")
-                }
-                // `streamChatTurn` RETURNS the partial text when the task is
-                // cancelled (it breaks out of the reveal loop rather than
-                // throwing), so without this check a Stop after the first
-                // token committed a truncated summary and deleted every
-                // message it failed to cover. Checked before the emptiness
-                // guard below, because a Stop before the first token would
-                // otherwise be reported as "the summary came back empty".
-                try Task.checkCancellation()
-                let newSummaryText = newSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !newSummaryText.isEmpty else {
-                    throw AppleFoundationModelUnavailableError(reason: "The summary came back empty.")
-                }
-                // Append rather than overwrite: the streamed summary stays
-                // visible while the recap pass runs.
-                postToProgressLatest("\n\n🗂 Summary written — capturing the detailed recap of the recent work…")
-                let newRecap = try await AppleFoundationModelService.respondOnce(
-                    prompt: recapPrompt,
-                    instructions: recapInstructions,
-                    temperature: 0.0,
-                    maximumResponseTokens: AppleFoundationModelService.compactionRecapResponseTokens
-                )
-                // Same rule as the pass above: a cancelled one-shot can still
-                // return what it had produced.
-                try Task.checkCancellation()
-                let newRecapText = newRecap.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !newRecapText.isEmpty else {
-                    throw AppleFoundationModelUnavailableError(reason: "The recap came back empty.")
-                }
-                // Cancellation is checked LAST as well, immediately before the
-                // rewrite: every await above suspended long enough for Stop to
-                // arrive, and the array below is the destructive step.
-                try Task.checkCancellation()
-                // Re-resolve by identity: the user may have switched chats while
-                // the on-device model worked, and a pruning retention pass may
-                // have removed this conversation in the meantime.
-                guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return }
-                // Rows appended while the summarizer ran (a `/plan` notice, a
-                // command report) are newer than anything the pass summarized
-                // and are not in the snapshot it rewrites from; carry them
-                // forward rather than deleting them. The progress bubble is
-                // excluded: the rewrite replaces it with the digest card.
-                let carried = ChatSession.messagesAdded(
-                    to: self.sessions[liveIdx].messages,
-                    since: evicted,
-                    excluding: [progressId]
-                )
-                self.sessions[liveIdx].rollingSummary = newSummaryText
-                self.sessions[liveIdx].recentWorkDigest = newRecapText
-                // The whole conversation (evicted messages and the progress
-                // bubble) is replaced in one write by the digest card and the
-                // outcome marker. The card keeps the summary readable at the
-                // top of the chat; both rows are system-role, so neither
-                // reaches a later prompt and the digests carry the context
-                // instead.
-                self.sessions[liveIdx].messages = ChatSession.compactedHistory(
-                    summary: newSummaryText,
-                    recap: newRecapText,
-                    evictedMessageCount: evictedCount
-                ) + carried
-                // The context the odometer was counting is gone: reset it to
-                // unmetered so the next send seeds a fresh total from the
-                // compacted prompt (the digest block in the system prompt plus
-                // the new message), which is the conversation's new context
-                // size. The card and marker on screen are system rows and are
-                // never part of that prompt.
-                self.sessions[liveIdx].cumulativeTokenCount = nil
-                // The token prefix changed: any pinned KV state for this
-                // conversation no longer matches, and reusing it would splice
-                // summaries into stale slots. One full re-prefill is the cost
-                // of compaction; it is paid here, deliberately.
-                PrefixCacheManager.shared.invalidate(sessionId: sessionId)
+            let didCompact = await self.summarizeAndRewriteLocalHistory(
+                sessionId: sessionId,
+                progressId: progressId,
+                snapshot: evicted,
+                evictedCount: evictedCount,
+                previousSummary: previousSummary,
+                previousRecap: previousRecap,
+                summaryInstructions: summaryInstructions,
+                recapInstructions: recapInstructions,
+                transcriptChunks: transcriptChunks
+            )
+            if didCompact {
                 self.showStatus(
                     "🗂 Compacted \(evictedCount) messages. The summary stays at the top of this chat.",
                     sessionId: sessionId
                 )
-            } catch is CancellationError {
-                // Stop is an outcome the user asked for, not a fault: nothing
-                // was rewritten, so say the conversation is untouched instead
-                // of reporting a compaction failure. Recorded as a real row
-                // because the progress bubble is transient and the status pill
-                // is gone after relaunch; a compaction that visibly stopped
-                // then left no trace at all.
-                let notice = "⏹ Compaction stopped — the conversation was left unchanged."
-                self.showStatus(notice, sessionId: sessionId)
-                if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
-                    self.sessions[liveIdx].messages.append(ChatMessage(role: .system, content: notice))
+            }
+        }
+
+        attachManualCompaction(compactionTask, sessionId: sessionId, runId: compactionRunId)
+        return true
+    }
+
+    /// Folds the conversation into its rolling summary + recap with the
+    /// on-device Apple Foundation Model and rewrites the session in place.
+    ///
+    /// This is the body `/compact` runs, extracted so the local context
+    /// pre-flight can run the SAME pass before a step that would not fit the
+    /// provisioned context. `progressId` is the transient bubble the summary
+    /// streams into (nil for a pass with no visible progress row); the rewrite
+    /// replaces it with the digest card. Returns whether the history was
+    /// rewritten.
+    ///
+    /// The pass is transactional: every await checks cancellation and the
+    /// session is only rewritten once both summaries exist, so a failed or
+    /// cancelled pass leaves the conversation exactly as it was.
+    @discardableResult
+    private func summarizeAndRewriteLocalHistory(
+        sessionId: UUID,
+        progressId: UUID?,
+        snapshot: [ChatMessage],
+        kept: [ChatMessage] = [],
+        evictedCount: Int,
+        previousSummary: String?,
+        previousRecap: String?,
+        summaryInstructions: String,
+        recapInstructions: String,
+        transcriptChunks: [String]
+    ) async -> Bool {
+        do {
+            // Older chunks merge into the rolling summary one pass each.
+            // The previous recap rides along on the first pass only: it
+            // describes work older than this transcript, after the first
+            // pass it is already folded in, and the recap written at the
+            // end replaces it wholesale.
+            var mergedSummary = previousSummary
+            var mergedRecap = previousRecap
+            let olderChunks = transcriptChunks.dropLast()
+            for (offset, chunk) in olderChunks.enumerated() {
+                self.updateLocalCompactionProgress(
+                    sessionId: sessionId, progressId: progressId,
+                    status: "🍎 Apple Foundation Model — folding older history into the summary (part \(offset + 1) of \(olderChunks.count))…"
+                )
+                let merged = try await AppleFoundationModelService.respondOnce(
+                    prompt: AppleFoundationModelService.compactionPrompt(
+                        previousSummary: mergedSummary,
+                        previousRecap: mergedRecap,
+                        evictedTranscript: chunk
+                    ),
+                    instructions: summaryInstructions,
+                    temperature: 0.0,
+                    maximumResponseTokens: AppleFoundationModelService.compactionSummaryResponseTokens
+                )
+                // A Stop during the pass must not be read as a finished
+                // digest: the summarizer can return the text it had
+                // produced before the cancellation, and folding that
+                // fragment in would commit a summary whose omissions are
+                // permanent once the rewrite below deletes the messages.
+                try Task.checkCancellation()
+                let mergedText = merged.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !mergedText.isEmpty else {
+                    throw AppleFoundationModelUnavailableError(reason: "An older-history digest came back empty.")
                 }
-            } catch {
-                // Scoped to the conversation it happened in: the pill says
-                // "the conversation", and an unscoped notice drew it over
-                // whichever chat was on screen.
-                let notice = "⚠️ Compaction failed: \(error.localizedDescription) — the conversation was left unchanged."
+                mergedSummary = mergedText
+                mergedRecap = nil
+            }
+            let recentTranscript = transcriptChunks.last!
+            let summaryPrompt = AppleFoundationModelService.compactionPrompt(
+                previousSummary: mergedSummary,
+                previousRecap: mergedRecap,
+                evictedTranscript: recentTranscript
+            )
+            let recapPrompt = "Conversation excerpt, oldest messages first — the most recent work last:\n\n\(recentTranscript)"
+            var lastUIWrite = 0.0
+            let newSummary = try await AppleFoundationModelService.streamChatTurn(
+                prompt: summaryPrompt,
+                instructions: summaryInstructions,
+                temperature: 0.0,
+                maximumResponseTokens: AppleFoundationModelService.compactionSummaryResponseTokens
+            ) { partial in
+                let now = CFAbsoluteTimeGetCurrent()
+                guard now - lastUIWrite >= 0.016 else { return }
+                lastUIWrite = now
+                self.updateLocalCompactionProgress(
+                    sessionId: sessionId, progressId: progressId,
+                    content: "🗂 Compacting \(evictedCount) messages — general summary so far:\n\n\(partial)"
+                )
+            }
+            // `streamChatTurn` RETURNS the partial text when the task is
+            // cancelled (it breaks out of the reveal loop rather than
+            // throwing), so without this check a Stop after the first
+            // token committed a truncated summary and deleted every
+            // message it failed to cover. Checked before the emptiness
+            // guard below, because a Stop before the first token would
+            // otherwise be reported as "the summary came back empty".
+            try Task.checkCancellation()
+            let newSummaryText = newSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newSummaryText.isEmpty else {
+                throw AppleFoundationModelUnavailableError(reason: "The summary came back empty.")
+            }
+            // Append rather than overwrite: the streamed summary stays
+            // visible while the recap pass runs.
+            self.updateLocalCompactionProgress(
+                    sessionId: sessionId, progressId: progressId,
+                    content: "\n\n🗂 Summary written — capturing the detailed recap of the recent work…",
+                    appending: true
+                )
+            let newRecap = try await AppleFoundationModelService.respondOnce(
+                prompt: recapPrompt,
+                instructions: recapInstructions,
+                temperature: 0.0,
+                maximumResponseTokens: AppleFoundationModelService.compactionRecapResponseTokens
+            )
+            // Same rule as the pass above: a cancelled one-shot can still
+            // return what it had produced.
+            try Task.checkCancellation()
+            let newRecapText = newRecap.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newRecapText.isEmpty else {
+                throw AppleFoundationModelUnavailableError(reason: "The recap came back empty.")
+            }
+            // Cancellation is checked LAST as well, immediately before the
+            // rewrite: every await above suspended long enough for Stop to
+            // arrive, and the array below is the destructive step.
+            try Task.checkCancellation()
+            // Re-resolve by identity: the user may have switched chats while
+            // the on-device model worked, and a pruning retention pass may
+            // have removed this conversation in the meantime.
+            guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return false }
+            // Rows appended while the summarizer ran (a `/plan` notice, a
+            // command report) are newer than anything the pass summarized
+            // and are not in the snapshot it rewrites from; carry them
+            // forward rather than deleting them. The progress bubble is
+            // excluded: the rewrite replaces it with the digest card.
+            let carried = ChatSession.messagesAdded(
+                to: self.sessions[liveIdx].messages,
+                since: snapshot,
+                excluding: progressId.map { [$0] } ?? []
+            )
+            // The kept tail is a snapshot too, and a row deleted while the
+            // passes ran must stay deleted (the cloud path's `stillPresent`
+            // rule): writing it back unconditionally resurrects it.
+            let survivingKept = ChatSession.stillPresent(kept, in: self.sessions[liveIdx].messages)
+            self.sessions[liveIdx].rollingSummary = newSummaryText
+            self.sessions[liveIdx].recentWorkDigest = newRecapText
+            // The summarized history (and the progress bubble) is replaced in
+            // one write by the digest card and the outcome marker, followed by
+            // the kept tail and any row appended since. The card keeps the
+            // summary readable at the top of the chat; both rows are
+            // system-role, so neither reaches a later prompt and the digests
+            // carry the context instead.
+            self.sessions[liveIdx].messages = ChatSession.compactedHistory(
+                summary: newSummaryText,
+                recap: newRecapText,
+                evictedMessageCount: evictedCount
+            ) + survivingKept + carried
+            // The context the odometer was counting is gone: reset it to
+            // unmetered so the next send seeds a fresh total from the
+            // compacted prompt (the digest block in the system prompt plus
+            // the new message), which is the conversation's new context
+            // size. The card and marker on screen are system rows and are
+            // never part of that prompt.
+            self.sessions[liveIdx].cumulativeTokenCount = nil
+            // The token prefix changed: any pinned KV state for this
+            // conversation no longer matches, and reusing it would splice
+            // summaries into stale slots. One full re-prefill is the cost
+            // of compaction; it is paid here, deliberately.
+            PrefixCacheManager.shared.invalidate(sessionId: sessionId)
+            return true
+        } catch is CancellationError {
+            // Stop is an outcome the user asked for, not a fault: nothing
+            // was rewritten, so say the conversation is untouched instead
+            // of reporting a compaction failure. Recorded as a real row
+            // because the progress bubble is transient and the status pill
+            // is gone after relaunch; a compaction that visibly stopped
+            // then left no trace at all.
+            let notice = "⏹ Compaction stopped — the conversation was left unchanged."
+            self.showStatus(notice, sessionId: sessionId)
+            if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                if let progressId {
+                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
+                }
+                self.sessions[liveIdx].messages.append(ChatMessage(role: .system, content: notice))
+            }
+            return false
+        } catch {
+            // Scoped to the conversation it happened in: the pill says
+            // "the conversation", and an unscoped notice drew it over
+            // whichever chat was on screen.
+            let notice = "⚠️ Compaction failed: \(error.localizedDescription) — the conversation was left unchanged."
+            self.showStatus(
+                "⚠️ Compaction failed: \(error.localizedDescription)",
+                sessionId: sessionId
+            )
+            // The progress bubble is transient and `normalizedForRestore`
+            // drops it, so a failure recorded only there disappeared the
+            // next time the chat opened — leaving a conversation that was
+            // never compacted with no trace of the attempt. The cloud path
+            // parks a persistent `.system` row and takes its bubble down;
+            // this one does the same, so the failure is stated once.
+            if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                if let progressId {
+                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
+                }
+                self.sessions[liveIdx].messages.append(
+                    ChatMessage(role: .system, content: notice)
+                )
+            }
+            return false
+        }
+    }
+
+    /// Writes the compaction progress bubble: status line, content, or an
+    /// append. A nil `progressId` (an automatic pass with no bubble) is a
+    /// no-op, so the same summarizer core serves both callers.
+    private func updateLocalCompactionProgress(
+        sessionId: UUID,
+        progressId: UUID?,
+        status: String? = nil,
+        content: String? = nil,
+        appending: Bool = false
+    ) {
+        guard let progressId,
+              let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
+              let msgIdx = self.sessions[liveIdx].messages.firstIndex(where: { $0.id == progressId })
+        else { return }
+        if let status { self.sessions[liveIdx].messages[msgIdx].prefillStatus = status }
+        if let content {
+            if appending {
+                self.sessions[liveIdx].messages[msgIdx].content += content
+            } else {
+                self.sessions[liveIdx].messages[msgIdx].prefillStatus = nil
+                self.sessions[liveIdx].messages[msgIdx].content = content
+            }
+        }
+    }
+
+    /// Runs the local context pre-flight: folds older history into the
+    /// conversation's rolling summary and re-launches the step from the
+    /// compacted transcript.
+    ///
+    /// Called by `startAutoregressiveGeneration` when the tokenized prompt plus
+    /// the turn's reply reserve would not fit the context the engine will
+    /// provision. That check used to not exist on the weights path, so a long
+    /// agent transcript ran into the engine's own refusal one position past the
+    /// provisioned cache, the refusal was written into the assistant bubble and
+    /// every later send re-rendered the same prompt and failed identically.
+    ///
+    /// The pass is the SAME on-device summarizer `/compact` uses
+    /// (`summarizeAndRewriteLocalHistory`), over the older history that
+    /// `CloudCompactionBoundary.plan` cuts away while the newest messages stay
+    /// verbatim (the same cut the cloud pre-flight takes). A successful rewrite
+    /// re-renders the prompt from the compacted history and re-enters
+    /// `startAutoregressiveGeneration` with it.
+    ///
+    /// Returns false when the pre-flight could not compact (the summarizer is
+    /// unavailable, the history is too short, a pass failed) so the caller falls
+    /// through to the ordinary launch and its own refusal.
+    @discardableResult
+    private func handleLocalContextPreflight(
+        sessionId: UUID,
+        promptTokens: Int,
+        window: Int,
+        messageId: UUID?,
+        agentStep: Int,
+        isInThinkingContinuation: Bool,
+        forceSynthesis: Bool,
+        relayedReports: [String],
+        slotCarry: TurnSlotClaim?,
+        turnMode: AgentMode,
+        runAgentTools: Bool,
+        sessionModelName: String?,
+        modelSupportsThinking: Bool,
+        thinkingEnabled: Bool,
+        thinkingEffortLevel: ThinkingEffort?,
+        turnSamplingSystemPrompt: String
+    ) -> Bool {
+        guard let sessionIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return false }
+        let availability = AppleFoundationModelService.checkAvailability()
+        guard case .ready = availability else {
+            DiagLog.info(
+                "local.preflight",
+                "prompt \(promptTokens) of \(window) positions: cannot auto-compact — Apple Foundation Model unavailable (\(availability.statusText))"
+            )
+            return false
+        }
+        // Transient rows are UI progress, never conversation. The placeholder
+        // this step is writing into is empty and has nothing to summarize; it
+        // stays in the kept tail so the rewrite leaves it in place.
+        let all = sessions[sessionIdx].messages.filter { $0.isTransient != true }
+        guard let plan = CloudCompactionBoundary.plan(
+            messages: all,
+            keepRecentMessages: 8
+        ) else { return false }
+        let evicted = plan.evicted
+        let kept = plan.kept
+        let evictedCount = ChatSession.compactableMessageCount(in: evicted)
+        guard evictedCount >= 2 else { return false }
+        let previousSummary = sessions[sessionIdx].rollingSummary
+        let previousRecap = sessions[sessionIdx].recentWorkDigest
+        let summaryInstructions = AppleFoundationModelService.compactionSummaryInstructions(focus: nil)
+        let recapInstructions = AppleFoundationModelService.compactionRecapInstructions(focus: nil)
+        let chunkBudget = AppleFoundationModelService.compactionChunkCharBudget(
+            previousSummary: previousSummary,
+            previousRecap: previousRecap,
+            instructions: summaryInstructions,
+            maximumResponseTokens: max(
+                AppleFoundationModelService.compactionSummaryResponseTokens,
+                AppleFoundationModelService.compactionRecapResponseTokens
+            )
+        )
+        guard chunkBudget > 0 else { return false }
+        let transcriptChunks = AppleFoundationModelService.buildCompactionTranscriptChunks(
+            from: evicted,
+            excludingMessageIds: [],
+            charBudget: chunkBudget
+        )
+        guard !transcriptChunks.isEmpty else { return false }
+
+        let progressId = UUID()
+        sessions[sessionIdx].messages.append(ChatMessage(
+            id: progressId,
+            role: .system,
+            content: "",
+            prefillStatus: "🍎 Apple Foundation Model — summarizing \(evictedCount) messages…",
+            isTransient: true
+        ))
+        let compactionRunId = beginManualCompaction(
+            sessionId: sessionId,
+            progressMessageId: progressId
+        )
+        retainRetentionProtection(sessionId)
+        let compactionStatusId = showStatus(
+            "🗂 Context is near this model's \(window.formatted())-position limit — compacting \(evictedCount) messages before continuing…",
+            kind: .progress,
+            sessionId: sessionId
+        )
+        // The slot this turn is carrying is given back for the pass and
+        // reclaimed by the relaunch: the summarizer runs on the on-device model
+        // (no engine), and holding the engine while it runs would make the app
+        // look busy with no turn running.
+        slotCarry?.release()
+        let compactionTask = Task { @MainActor in
+            defer {
+                self.finishManualCompaction(sessionId: sessionId, runId: compactionRunId)
+                self.releaseRetentionProtection(sessionId)
+                self.clearStatus(ifIdentity: compactionStatusId)
+            }
+            let didCompact = await self.summarizeAndRewriteLocalHistory(
+                sessionId: sessionId,
+                progressId: progressId,
+                snapshot: all,
+                kept: kept,
+                evictedCount: evictedCount,
+                previousSummary: previousSummary,
+                previousRecap: previousRecap,
+                summaryInstructions: summaryInstructions,
+                recapInstructions: recapInstructions,
+                transcriptChunks: transcriptChunks
+            )
+            guard let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+            // A Stop during the pass cancels this task; the history is left
+            // unchanged and the turn is over, so it must not relaunch.
+            guard !Task.isCancelled else { return }
+            if didCompact {
                 self.showStatus(
-                    "⚠️ Compaction failed: \(error.localizedDescription)",
+                    "🗂 Compacted \(evictedCount) messages to fit this model's \(window.formatted())-position context — continuing.",
                     sessionId: sessionId
                 )
-                // The progress bubble is transient and `normalizedForRestore`
-                // drops it, so a failure recorded only there disappeared the
-                // next time the chat opened — leaving a conversation that was
-                // never compacted with no trace of the attempt. The cloud path
-                // parks a persistent `.system` row and takes its bubble down;
-                // this one does the same, so the failure is stated once.
-                if let liveIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    self.sessions[liveIdx].messages.removeAll { $0.id == progressId }
-                    self.sessions[liveIdx].messages.append(
-                        ChatMessage(role: .system, content: notice)
-                    )
-                }
+            } else {
+                self.showStatus(
+                    "⚠️ Could not compact this conversation to fit \(window.formatted()) positions — run /compact, lower Max Tool Output, or switch models.",
+                    kind: .warning,
+                    sessionId: sessionId
+                )
             }
+            // The relaunch re-renders the prompt from the compacted history:
+            // the spliced ids the caller had describe a prompt that no longer
+            // exists (they include the evicted history and not the digest), so
+            // the prompt has to be built again from the transcript.
+            let rendered = self.renderLocalWeightsPrompt(
+                sessionIndex: liveIdx,
+                sessionMode: turnMode,
+                sendRunsAgentLoop: runAgentTools,
+                sessionModelName: sessionModelName,
+                modelSupportsThinking: modelSupportsThinking,
+                thinkingEnabled: thinkingEnabled,
+                thinkingEffortLevel: thinkingEffortLevel,
+                excludingMessageId: messageId,
+                userSystemPrompt: turnSamplingSystemPrompt
+            )
+            self.startAutoregressiveGeneration(
+                customPrompt: rendered.prompt,
+                promptTokens: nil,
+                images: rendered.images,
+                sessionId: sessionId,
+                messageId: messageId,
+                agentStep: agentStep,
+                isInThinkingContinuation: isInThinkingContinuation,
+                forceSynthesis: forceSynthesis,
+                relayedReports: relayedReports,
+                // A compaction that left the history unchanged must not be
+                // retried at once: the relaunch runs the ordinary launch path
+                // and reports the engine's own (now actionable) refusal.
+                skipContextPreflight: !didCompact
+            )
         }
         attachManualCompaction(compactionTask, sessionId: sessionId, runId: compactionRunId)
         return true
@@ -6067,11 +6341,74 @@ struct ContentView: View {
         // has nothing left to do.
         AgentHarness.shared.reloadWebSearchIfNeeded()
 
+        // The prompt (and the pictures it references) is rendered by the ONE
+        // local prompt renderer, which the local context pre-flight also calls
+        // after a compaction so the two can never disagree about a template.
+        let renderedLocalPrompt = renderLocalWeightsPrompt(
+            sessionIndex: sessionIdx,
+            sessionMode: sessionMode,
+            sendRunsAgentLoop: sendRunsAgentLoop,
+            sessionModelName: sessionModelName,
+            modelSupportsThinking: modelSupportsThinking,
+            thinkingEnabled: thinkingEnabled,
+            thinkingEffortLevel: thinkingEffortLevel,
+            excludingMessageId: assistantMsgId
+        )
+        let promptString = renderedLocalPrompt.prompt
+        let turnImages = renderedLocalPrompt.images
+        // Propagated, not swallowed: a launch refused here has already appended
+        // the turn's messages, so a caller that treats the send as accepted
+        // would be left in the new mode with nothing running. The plan handoff
+        // unwinds those messages and rolls its mode change back on `false`.
+        let launched = startAutoregressiveGeneration(
+            customPrompt: promptString,
+            images: turnImages,
+            sessionId: currentSessionId,
+            messageId: assistantMsgId,
+            relayedReports: pendingSubagentRelay
+        )
+        return unwindRelayIfRefused(launched)
+    }
+
+    /// Renders the local weights prompt for one conversation, exactly as a fresh
+    /// send does.
+    ///
+    /// ONE renderer for two callers: `handleSendMessage` builds the prompt it
+    /// launches with, and the local context pre-flight re-renders the SAME
+    /// prompt after a compaction to measure what the next step will cost. A
+    /// second renderer would be a second template, and the two would drift.
+    ///
+    /// Returns the prompt text and the pictures it references, in prompt order.
+    private func renderLocalWeightsPrompt(
+        sessionIndex: Int,
+        sessionMode: AgentMode,
+        sendRunsAgentLoop: Bool,
+        sessionModelName: String?,
+        modelSupportsThinking: Bool,
+        thinkingEnabled: Bool,
+        thinkingEffortLevel: ThinkingEffort?,
+        excludingMessageId: UUID? = nil,
+        userSystemPrompt: String? = nil
+    ) -> (prompt: String, images: [TurnImage]) {
+        let sessionIdx = sessionIndex
+        let currentSessionId = sessions[sessionIndex].id
+        // The system prompt the turn was admitted with. A fresh send passes
+        // the window's own value; a continuation re-rendered after a
+        // compaction passes the turn's snapshot, so a profile change in
+        // another chat cannot rewrite the system block mid-run.
+        let resolvedSystemPrompt = userSystemPrompt ?? systemPrompt
+        // The history this prompt renders: every message except the empty
+        // assistant placeholder the step is writing into. Excluded by ID rather
+        // than by position, because a compaction rewrite can put the
+        // placeholder after carried rows.
+        let historyMessages: [ChatMessage] = excludingMessageId == nil
+            ? Array(sessions[sessionIdx].messages.dropLast())
+            : sessions[sessionIdx].messages.filter { $0.id != excludingMessageId }
         // Build prompt formatted with chat template
         var promptString = ""
         let conversationDate = sessions[sessionIdx].createdAt
         var effectiveSystem = ModelConfig.buildEffectiveSystemPrompt(
-            userPrompt: systemPrompt,
+            userPrompt: resolvedSystemPrompt,
             config: modelConfig,
             summary: summary,
             modelName: sessionModelName,
@@ -6278,7 +6615,7 @@ struct ContentView: View {
                 return text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             var turns: [ChatPromptFormatter.ConversationTurn] = []
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = storedTurnText(msg.content, isAssistant: msg.role == .assistant)
                 let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
                 let hasReasoning = !(msg.thinkingContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -6365,7 +6702,7 @@ struct ContentView: View {
                 thinkingEffort: thinkingEffortLevel
             )
             promptString += "<｜start▁of▁sentence｜><|System|>\n" + sparkSystem + "<｜end▁of▁sentence｜>"
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = msg.content
                     .replacingOccurrences(of: "<｜end▁of▁sentence｜>", with: "")
                     .replacingOccurrences(of: "<｜start▁of▁sentence｜>", with: "")
@@ -6435,7 +6772,7 @@ struct ContentView: View {
             } else if !effectiveSystem.isEmpty {
                 promptString += "<|turn>system\n\(effectiveSystem)<turn|>\n"
             }
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = msg.content
                     .replacingOccurrences(of: "<bos>", with: "")
                     .replacingOccurrences(of: "<turn|>", with: "")
@@ -6517,7 +6854,7 @@ struct ContentView: View {
                 return text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             var turns: [ChatPromptFormatter.ConversationTurn] = []
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = storedTurnText(msg.content, isAssistant: msg.role == .assistant)
                 let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
                 let hasReasoning = !(msg.thinkingContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -6669,7 +7006,7 @@ struct ContentView: View {
             // cannot drift into two shapes.
             let markers = NemoChonkPromptMarkers.familyDefault
             var turns: [ChatPromptFormatter.ConversationTurn] = []
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = msg.content
                     .replacingOccurrences(of: "[im_start]", with: "")
                     .replacingOccurrences(of: "[im_end]", with: "")
@@ -6752,7 +7089,7 @@ struct ContentView: View {
             } else {
                 promptString += "<role>SYSTEM</role>detailed thinking \(thinkingOption)<|role_end|>"
             }
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = msg.content
                     .replacingOccurrences(of: "<|role_end|>", with: "")
                     .replacingOccurrences(of: "<role>", with: "")
@@ -6820,7 +7157,7 @@ struct ContentView: View {
             if !effectiveSystem.isEmpty {
                 promptString += "<|im_start|>system\n\(effectiveSystem)<|im_end|>\n"
             }
-            for msg in sessions[sessionIdx].messages.dropLast() {
+            for msg in historyMessages {
                 let cleanMsg = msg.content
                     .replacingOccurrences(of: "<|im_end|>", with: "")
                     .replacingOccurrences(of: "<|im_start|>", with: "")
@@ -6905,18 +7242,7 @@ struct ContentView: View {
                 promptString += "<|im_start|>assistant\n"
             }
         }
-        // Propagated, not swallowed: a launch refused here has already appended
-        // the turn's messages, so a caller that treats the send as accepted
-        // would be left in the new mode with nothing running. The plan handoff
-        // unwinds those messages and rolls its mode change back on `false`.
-        let launched = startAutoregressiveGeneration(
-            customPrompt: promptString,
-            images: turnImages,
-            sessionId: currentSessionId,
-            messageId: assistantMsgId,
-            relayedReports: pendingSubagentRelay
-        )
-        return unwindRelayIfRefused(launched)
+        return (promptString, turnImages)
     }
 
     // MARK: - Tokenizer Execution
@@ -9799,7 +10125,7 @@ struct ContentView: View {
                             await agent.executeTool(
                                 call: parsedCall,
                                 workingDirectory: baseWorkingDirectory,
-                                maxOutputLength: maxToolOutputLength,
+                                maxOutputLength: effectiveToolOutputTokenBudget,
                                 mode: mode,
                                 turnId: turnId,
                                 sessionId: sessionId,
@@ -9961,7 +10287,7 @@ struct ContentView: View {
     /// it, because a launch refused AFTER the messages were appended (lost slot,
     /// engine not ready) is otherwise reported to the caller as accepted work.
     @discardableResult
-    private func startAutoregressiveGeneration(customPrompt: String? = nil, promptTokens: [UInt32]? = nil, images: [TurnImage] = [], carriedImageSpans: [TurnImageSpan] = [], sessionId: UUID? = nil, messageId: UUID? = nil, agentStep: Int = 0, isInThinkingContinuation: Bool = false, forceSynthesis: Bool = false, preemptionRetry: Bool = false, slotCarry: TurnSlotClaim? = nil, relayedReports: [String] = []) -> Bool {
+    private func startAutoregressiveGeneration(customPrompt: String? = nil, promptTokens: [UInt32]? = nil, images: [TurnImage] = [], carriedImageSpans: [TurnImageSpan] = [], sessionId: UUID? = nil, messageId: UUID? = nil, agentStep: Int = 0, isInThinkingContinuation: Bool = false, forceSynthesis: Bool = false, preemptionRetry: Bool = false, slotCarry: TurnSlotClaim? = nil, relayedReports: [String] = [], skipContextPreflight: Bool = false) -> Bool {
         // The conversation this turn IS, resolved ONCE, before anything can
         // terminate it or write a record for it.
         //
@@ -10684,6 +11010,50 @@ struct ContentView: View {
             return false
         }
 
+        // The LOCAL pre-flight: the same check the cloud loop runs before every
+        // request, for the weights path that had none. A prompt plus its reply
+        // reserve that would not fit the provisioned context is compacted
+        // BEFORE the request is built, and the compacted conversation is
+        // re-rendered and launched instead. Without this the engine refused the
+        // prompt one position past its provisioned cache and the refusal landed
+        // in the assistant bubble with no way out: every later send re-rendered
+        // the same prompt and failed identically.
+        //
+        // Runs once per turn: `localContextPreflightDone` is keyed by the
+        // turn's identity and cleared when the turn ends, so a compaction that
+        // did not shrink enough cannot loop here forever.
+        if !skipContextPreflight,
+           let window = LocalContextPolicy.effectiveWindow(
+               provisioned: CompletionEngine.shared.provisionedContextLength
+           ),
+           LocalContextPolicy.shouldCompact(
+               promptTokens: promptTokenIds.count,
+               window: window,
+               reservedTokens: turnSampling.maxNewTokens
+           ),
+           (localPreflightCounts[turnSessionId] ?? 0) < LocalContextPolicy.maximumPreflightsPerRun {
+            if handleLocalContextPreflight(
+                sessionId: turnSessionId,
+                promptTokens: promptTokenIds.count,
+                window: window,
+                messageId: messageId,
+                agentStep: agentStep,
+                isInThinkingContinuation: isInThinkingContinuation,
+                forceSynthesis: forceSynthesis,
+                relayedReports: relayedReports,
+                slotCarry: turnSlotClaim,
+                turnMode: turnMode,
+                runAgentTools: runAgentTools,
+                sessionModelName: generationModelName,
+                modelSupportsThinking: modelSupportsThinking,
+                thinkingEnabled: thinkingEnabled,
+                thinkingEffortLevel: thinkingEffortLevel,
+                turnSamplingSystemPrompt: turnSampling.systemPrompt
+            ) {
+                localPreflightCounts[turnSessionId, default: 0] += 1
+                return true
+            }
+        }
 
         let request = CompletionTurnRequest(
             promptTokenIds: promptTokenIds,
@@ -11639,7 +12009,7 @@ struct ContentView: View {
                                 await AgentHarness.shared.executeTool(
                                     call: call,
                                     workingDirectory: baseWdURL,
-                                    maxOutputLength: self.maxToolOutputLength,
+                                    maxOutputLength: self.effectiveToolOutputTokenBudget,
                                     mode: turnMode,
                                     turnId: agentTurnId,
                                     sessionId: turnSessionId,
