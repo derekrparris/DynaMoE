@@ -1086,16 +1086,35 @@ public final class SubagentInstance: Identifiable, ObservableObject {
         // so the run's tool-output cap and its `AgentLoopInput` compaction
         // budget are priced against the SAME model's window.
         let contextWindow: Int?
+        // The reply reserve the history budget subtracts BEFORE sizing the
+        // history: cloud uses the backend's own `resolvedReplyBudget` (20% of
+        // window, capped by output limit — NOT the raw 32,768 sampling default,
+        // which reserved half a 32k window); local engines clamp `max_tokens`
+        // to prompt headroom, so a small floor (minimumReplyFloor) suffices.
+        let replyReserveTokens: Int?
         switch plan.backendDescriptor.kind {
         case .cloud:
             contextWindow = CloudContextPolicy.window(
                 forModelId: plan.backendDescriptor.modelId ?? "",
                 providerId: plan.backendDescriptor.providerId ?? ""
             )
+            if let cloudBackend = plan.backend as? CloudAgentBackend {
+                replyReserveTokens = cloudBackend.resolvedReplyBudget(
+                    for: plan.sampling.maxTokens
+                ).effective
+            } else {
+                replyReserveTokens = CloudContextPolicy.replyBudgetResolution(
+                    requested: plan.sampling.maxTokens,
+                    window: contextWindow,
+                    outputLimit: nil
+                ).effective
+            }
         case .local:
             contextWindow = CompletionEngine.shared.provisionedContextLength
+            replyReserveTokens = LocalContextPolicy.minimumReplyFloor
         case .appleFoundationModel, .scripted:
             contextWindow = nil
+            replyReserveTokens = nil
         }
         let context: AgentRunContext
         do {
@@ -1178,6 +1197,7 @@ public final class SubagentInstance: Identifiable, ObservableObject {
             thinking: plan.thinking,
             stopSequences: [],
             contextWindow: contextWindow,
+            replyReserveTokens: replyReserveTokens,
             // Steering the coordinator or operator queued while the run works
             // is drained before each step, so a message reported delivered
             // actually reaches the model.

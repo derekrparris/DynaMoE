@@ -1169,19 +1169,60 @@ final class ServerController: ObservableObject {
     /// server will accept right now. Advertising 262,144 on a machine whose
     /// KV budget only affords 60,000 rows invited clients to send prompts the
     /// engine's own preflight then refused with `400 context_length_exceeded`.
-    /// A disabled server cap (`Int.max`) still advertises nil ("no server cap"),
-    /// matching `OpenAIModelList`'s documented contract.
+    ///
+    /// The engine's refusal boundary is subtracted from the provisioned
+    /// budget: NemoChonk / Inkling 2 refuse `prompt >= contextLength` (max
+    /// accepted `provisioned - 1`), generic refuses `headroom < 64` (max
+    /// accepted `provisioned - 64`). When the server cap is disabled
+    /// (`promptCap == Int.max`, `dynamoe_server_max_prompt_tokens = 0`), the
+    /// budget bound is STILL advertised when `provisionedContextLength` is
+    /// known (the engine still refuses above it); it is nil only when neither
+    /// a server cap nor a budget bound exists.
     nonisolated static func advertisedMaxPromptTokens(
         promptCap: Int,
         contextLength: Int?,
-        provisionedContextLength: Int? = nil
+        provisionedContextLength: Int? = nil,
+        minimumPromptSlack: Int = 1
     ) -> Int? {
-        guard promptCap != Int.max else { return nil }
-        let bounds = [contextLength, provisionedContextLength]
-            .compactMap { $0 }
-            .filter { $0 > 0 }
-        guard let bound = bounds.min() else { return promptCap }
-        return min(promptCap, bound)
+        let slack = max(1, minimumPromptSlack)
+        var bounds: [Int] = []
+        if promptCap != Int.max, promptCap > 0 {
+            bounds.append(promptCap)
+        }
+        if let contextLength, contextLength > 0 {
+            bounds.append(max(1, contextLength - slack))
+        }
+        if let provisionedContextLength, provisionedContextLength > 0 {
+            bounds.append(max(1, provisionedContextLength - slack))
+        }
+        return bounds.min()
+    }
+
+    /// Minimum positions a prompt must leave in the provisioned cache on the
+    /// loaded family: 64 on generic (`KVCacheProvisioning.minimumPromptSlack`),
+    /// 1 on NemoChonk / Inkling 2 / DeepSeek V4.1 (which refuse `prompt >= limit`).
+    nonisolated static func minimumPromptSlack(config: ModelConfig?) -> Int {
+        guard let config else { return 1 }
+        let isNemo = ModelConfig.isNemoChonkIdentity(
+            modelType: config.modelType, architectures: config.architectures
+        )
+        let isInkling = ModelConfig.isInkling2Identity(
+            modelType: config.modelType, textModelType: config.textConfig?.modelType,
+            architectures: config.architectures
+        )
+        let raw = (config.modelType ?? "").lowercased()
+        let text = (config.textConfig?.modelType ?? "").lowercased()
+        let archs = (config.architectures ?? []).map { $0.lowercased() }
+        let isDeepSeek = raw.contains("deepseek_v41") || raw.contains("deepseek_v4.1")
+            || text.contains("deepseek_v41")
+            || archs.contains(where: { $0.contains("deepseekv41") })
+        if isNemo || isInkling || isDeepSeek { return 1 }
+        return KVCacheProvisioning.minimumPromptSlack
+    }
+
+    @MainActor
+    static func minimumPromptSlackForLoadedModel() -> Int {
+        minimumPromptSlack(config: CompletionEngine.shared.promptModelConfig)
     }
 
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
@@ -1354,7 +1395,8 @@ final class ServerController: ObservableObject {
                             contextLength: contextLength,
                             maxPromptTokens: ServerController.advertisedMaxPromptTokens(
                                 promptCap: promptCap, contextLength: contextLength,
-                                provisionedContextLength: provisionedContextLength
+                                provisionedContextLength: provisionedContextLength,
+                                minimumPromptSlack: await MainActor.run { ServerController.minimumPromptSlackForLoadedModel() }
                             ),
                             created: Int(now.timeIntervalSince1970)
                         )
@@ -1414,7 +1456,8 @@ final class ServerController: ObservableObject {
                         contextLength: contextLength,
                         maxPromptTokens: ServerController.advertisedMaxPromptTokens(
                             promptCap: promptCap, contextLength: contextLength,
-                            provisionedContextLength: provisionedContextLength
+                            provisionedContextLength: provisionedContextLength,
+                            minimumPromptSlack: await MainActor.run { ServerController.minimumPromptSlackForLoadedModel() }
                         ),
                         created: Int(now.timeIntervalSince1970)
                     ),
@@ -2747,8 +2790,7 @@ final class ServerController: ObservableObject {
                             // The throw unwinds before any success-path stamping, so the
                             // tokens generated before the failure must reach the row here.
                             Self.recordFailedTurnTokenCount(logBox: logBox, failure: failure)
-                            if failure.cancelled { throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn) }
-                            throw ServerAPIError.internalError(failure.message)
+                            throw Self.wireFailureError(failure)
                         case .finished(let result):
                             Self.recordCompletedTurn(plan: plan, result: result)
                             return result
@@ -2921,6 +2963,20 @@ final class ServerController: ObservableObject {
     /// the persisted error row's output-token count nil — mirroring the
     /// streaming paths' `recordStreamedPartialOutcome` minus the streamed
     /// text, which the non-streaming pipeline does not retain per row.
+    /// Maps a terminal `.failedTurn` event onto the wire-shaped error so a
+    /// runner-side prompt-length refusal surfaces as `400 context_length_exceeded`
+    /// (OpenAI) / `invalid_request_error` (Anthropic), never HTTP 500 or SSE
+    /// `server_error`. Pure and unit-testable.
+    nonisolated static func wireFailureError(_ failure: TurnFailure) -> ServerAPIError {
+        if failure.cancelled || failure.kind == .cancelled {
+            return ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn)
+        }
+        if failure.kind == .promptTooLong {
+            return ServerAPIError.contextLengthExceeded(failure.message)
+        }
+        return ServerAPIError.internalError(failure.message)
+    }
+
     nonisolated static func recordFailedTurnTokenCount(logBox: ServerRequestLogBox?, failure: TurnFailure) {
         logBox?.modify { row in
             row.outputTokens = failure.tokensGenerated
@@ -3216,11 +3272,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let apiError = Self.wireFailureError(failure)
+                    logErrorMessage = apiError.recordableMessage
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
-                        type: failure.cancelled ? "cancelled" : "server_error",
-                        code: nil
+                        message: apiError.message,
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3519,11 +3576,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let apiError = Self.wireFailureError(failure)
+                    logErrorMessage = apiError.recordableMessage
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
-                        type: failure.cancelled ? "cancelled" : "server_error",
-                        code: nil
+                        message: apiError.message,
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3854,10 +3912,11 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let apiError = Self.wireFailureError(failure)
+                    logErrorMessage = apiError.recordableMessage
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message)
+                    try await errorEvent(apiError.message, type: apiError.anthropicWireType)
                     finishedCleanly = true
                 case .engine(.finished(let result)):
                     // Same ordering contract as the OpenAI writer: the row's

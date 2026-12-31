@@ -507,8 +507,13 @@ public struct ModelConfig: Codable {
     /// provisions against a number the checkpoint never made. Kept separate so
     /// the two questions cannot be confused again.
     nonisolated public var declaredMaxPositionEmbeddings: Int? {
+        // `max_position_embeddings` ONLY: `model_max_length` is a TOKENIZER
+        // field (often 1,000,000+ or a chat-template default), and treating it
+        // as the checkpoint's declared position window made Settings say
+        // "This checkpoint declares X positions" and raised `policyMaxRows`
+        // above 32,768 for non-Inkling models that never declared X. Inkling 2
+        // reads `model_max_length` through its own `Inkling2Config.maxPositionEmbeddings`.
         let declared = textConfig?.maxPositionEmbeddings ?? maxPositionEmbeddings
-            ?? textConfig?.modelMaxLength ?? modelMaxLength
         guard let declared, declared > 0 else { return nil }
         return declared
     }

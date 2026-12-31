@@ -742,7 +742,7 @@ prompt's 16 positions, so the real-turn gate is opt-in and short.
    routes.
 5. `ChatPromptFormatter.assistantTurnCloseTag` / `assistantTurnTerminator`: the
    v15 closer is `[end-token]` (id 1) / `</s>` (id 2). Add the arm so the six
-   continuation paths that seal a turn do not seal it with `[im_end]`.
+   continuation paths that seal a turn do not seal it with `<|im_end|>`.
 6. History replay: a stored assistant turn's canonical call blocks become
    `NemoChonkToolCall`s and its content is re-rendered as
    `[THINK]...[/THINK]content[TOOL_CALLS]...`. `ChatPromptFormatter`'s v15 branch
@@ -3442,9 +3442,10 @@ Reviewed at HEAD `91efaa9` (working tree clean). No P1/P2 found. The low-severit
   NemoChonk the bridged config publishes 32,768 positions while the server default cap is
   262,144, so `/v1/models` advertised `context_length: 32768` beside `max_prompt_tokens: 262144`;
   a client trusting the latter got a `400 context_length_exceeded` from the engine preflight.
-  `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:provisionedContextLength:)` now advertises
-  `min(cap, contextLength, provisionedContextLength)` (nil for a disabled cap), so it never promises more
-  than this machine's KV budget affords, used by both the list and retrieve routes.
+  `ServerController.advertisedMaxPromptTokens(promptCap:contextLength:provisionedContextLength:minimumPromptSlack:)`
+  now advertises the smallest of `promptCap`, `contextLength` and `provisionedContextLength` less the family's
+  minimum prompt slack (`1` on Mistral 5 Nano / Inkling 2 / DeepSeek V4.1, `64` on generic), and still advertises
+  the budget bound when the server cap is disabled (`0`), so it never promises a prompt the engine refuses.
   Gate: `ServerHardeningLogicTests.testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext`.
 - **`ChatPromptFormatter.openAIToolCallEchoPrefix` and `anthropicToolCallEchoPrefix`** were
   MainActor-isolated static properties read from the new nonisolated `nemoChonkEchoedToolCalls`
@@ -3529,9 +3530,11 @@ before prefill, making the whole conversation unusable on this model. Four cause
   window for cloud runs, local window for local runs, `nil` for AFM/scripted); local weights turns pass
   the local window only when the loaded engine is the checkpoint that session will run on.
   `HeadlessAgentLoop.contextCharacterBudget(forContextWindow:reservedReplyTokens:)` uses the app's
-  2.5 chars/token conversion (`AgentHarness.charBudget`), subtracts a reply reserve before sizing the
-  history budget, caps at 160,000 characters, and floors at `min(24_000, promptBudget)` so it never
-  exceeds a small window's prompt share.
+  2.5 chars/token conversion (`AgentHarness.charBudget`), subtracts the backend's effective reply reserve
+  (cloud `replyBudgetResolution(...).effective` ≈ 20% of window; local `minimumReplyFloor` = 64 tokens, since
+  local engines clamp `max_tokens`) before sizing the history budget, and caps at `min(160_000, promptBudget)`
+  with no floor above `promptBudget`. `hardTrimIfNeeded` scales per-message limits to the remaining budget so
+  `overhead + history <= budget` even on 4k–16k windows.
   Gates: `ToolOutputCapTests`, `ProvisionedContextLengthTests`.
 - **The header gave no warning, and the refusal was not actionable.** `ChatDetailView` shows
   `tokens · N% of window` for a weights conversation against `localContextWindow`, resolving cloud vs
@@ -3563,6 +3566,64 @@ three-part `-only-testing:DynaMoETests/<Class>` identifiers, per-case lines veri
 `ConcurrentTurnIntegrationTests` (11), `AgentRunGuardStateTests` (12), `SubagentRelayWaitTests` (3),
 `DeepSeekV41ContextProvisioningTests` (7), `LocalAgentBackendLogicTests` (25) — 571 distinct cases
 executed (572 including the 1 opt-in skip), 0 failures.
+
+### PR #155 second review round (at `9f43f68`): image-expanded pre-flight, suffix framing, KV reuse and lifecycle
+
+- **Image-expanded pre-flight trigger and reply clamp (`LocalPromptImagePricing`).** Pre-flight previously
+  compared `promptTokenIds.count` (before `[IMG]` placeholders expand into spans) against a window that already
+  charged vision weights, so 31,000 text tokens plus one 1540×1540 image (3,080 positions) on a 32,768 window
+  skipped compaction and hit `promptTooLong`. `LocalPromptImagePricing.pricedPromptTokens` is now the ONE
+  pricer called by both `launchTurn` (NemoChonk, Inkling 2, DeepSeek V4.1) and `startAutoregressiveGeneration`'s
+  `shouldCompact` / `effectiveReplyTokens` (passing the same `imageSpans` the request will carry, so spliced
+  prompts are not double-counted and re-encoded prompts price as `.fresh`). NemoChonk's zero-image literal-`[IMG]`
+  refusal keeps its exact message and `.invalidRequest` classification.
+  Gates: `LocalPreflightImagePricingTests.testNemoChonkImageExpansionTriggersPreflightAtTheReviewBoundary`,
+  `LocalPreflightImagePricingTests.testInkling2ImageExpansionAndCarriedSpansPricing`,
+  `LocalPreflightImagePricingTests.testDeepSeekImageExpansionAndCarriedSpansPricing`.
+- **Loop-guard synthesis suffix and per-family `LocalPromptContinuation` framing.** The loop-guard synthesis
+  call site now passes only `synthesisDirective` (tool outputs are already on `msg.toolCalls[i].output` and
+  rendered once by `renderLocalWeightsPrompt`). `LocalPromptContinuation` now strips/appends family-scoped
+  prefixes: `afterSealedTurn` directives get no assistant prefix after `</system>` and no extra newline after
+  `<|im_end|>`; Spark thinking-off uses `<|Bot|></think>` (not `<think></think>`); Gemma `.toolResponse` re-opens
+  the existing `<|turn>model` block (dropping `<turn|>`) instead of opening a fresh model turn around bare
+  `<|tool_response>` blocks; Ling's `<think</think>` typo in `formatLingTruncatedToolCallTurn` is fixed; ChatML
+  `insideAssistantTurn` matches live byte-for-byte with one newline after `<|im_end|>`.
+  Gates: `LocalPromptContinuationFramingTests`, `LocalPreflightLifecycleTests.testInsideAssistantDirectiveDoesNotDoubleAssistantPrefix`.
+- **NemoChonk `cached > affordable` in `launchTurn` reuse.** `provisionedRows` returning `min(ceiling, cached)`
+  was not enough while `cachedNemoChonkDeviceIsUsable` and the host check only tested `cached >= contextLength`:
+  a 160,000-row cached graph was reused under a 60,000-row plan (and an 80k prompt refused at 60k). Both device
+  and host reuse now go through `nemoChonkCachedGraphIsReusable` (requiring `cached <= affordable` as well as
+  `>= contextLength`), dropping an oversized graph before building its replacement.
+  Gates: `NemoChonkCachedGraphReuseTests`.
+- **Stop during pre-flight and step-0 identity/mode.** `stopGeneration` now reads the record and identity BEFORE
+  `cancelLocalContextPreflights` (via pure `stopTeardownPlan`), so Stop during pre-flight still cancels the turn's
+  background subagents, approvals and questions (`stoppedLiveTurn == true`) without publishing an engine teardown
+  for a summarizer-only park (`usedEngine == false`). Pre-flight relaunches pass `preservingTurnIdentity: true`
+  (`isTurnContinuation`), keeping `agentTurnId` (so `localPreflightCounts` is not orphaned into a 4th compaction)
+  and `TurnIdentity.mode`; deferred preemption/slot-wait relaunches forward `skipContextPreflight`,
+  `preflightContinuationSuffix` and `preservingTurnIdentity`; `TurnStore.begin` builds a tool set for a
+  continuation arriving from a step-0 pre-flight park.
+  Gates: `PreflightLifecycleRound2Tests`.
+- **Refusal remedies, `/v1/models` boundary and runner classification.** Both `KVCacheProvisioning.capacityMessage`
+  call sites pass live Apple Intelligence availability; DeepSeek/NemoChonk/Inkling runner `promptTooLong` errors
+  map through `TurnFailure.fromRunnerError` to `TurnFailureKind.promptTooLong`, which `ServerController.wireFailureError`
+  renders as `400` + `context_length_exceeded` (OpenAI SSE `invalid_request_error` + code, Anthropic SSE
+  `invalid_request_error`, never HTTP 500 / `server_error`) and `LocalAgentBackend` throws as `AgentBackendError.refused`.
+  `provisionedContextLength(includesVision:useCache:)` lets pre-flight read uncached live `residentExpertBytesTotal`;
+  header/tool windows include `call.attachments` images and compare paths via `modelPathsMatch` (symlink/`/var` safe);
+  `ModelConfig.declaredMaxPositionEmbeddings` no longer treats tokenizer `model_max_length` as a checkpoint declaration.
+  Gates: `RefusalAndServerBoundaryRound2Tests`.
+
+**The tally (after the PR #155 second review pass).** `xcodebuild build-for-testing` (arm64,
+`-parallel-testing-enabled NO`) succeeded with **zero new warnings** against the pre-fix `9f43f68` baseline
+(1,653 vs 1,680 warning lines; 27 pre-existing actor-isolation warnings removed, none added).
+`Tools/plan_lint.py`: **0 findings** on both plans. XCTest (`-parallel-testing-enabled NO`, three-part
+`-only-testing:DynaMoETests/<Class>` identifiers in batches of four with per-class presence verified and
+single-class fallback, per-case `passed`/`skipped` lines counted): **65 test classes, 1,035 passed,
+15 skipped (opt-in real-checkpoint gates), 0 failures — 1,050 distinct cases** (including the 23 new cases in
+`LocalPreflightImagePricingTests` (4), `LocalPromptContinuationFramingTests` (7),
+`NemoChonkCachedGraphReuseTests` (3), `PreflightLifecycleRound2Tests` (2), `HeadlessLoopBudgetRound2Tests` (3)
+and `RefusalAndServerBoundaryRound2Tests` (4), plus the 2 targeted `DynaMoETests` Gemma tool-format cases).
 
 
 ## 5. Verification commands

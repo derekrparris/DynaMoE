@@ -483,6 +483,11 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                         )
                     }
                 }
+                if failure.kind == .promptTooLong {
+                    // Context-length refusal: the caller can shorten the prompt
+                    // or compact; it is NOT a transport fault to retry verbatim.
+                    throw AgentBackendError.refused(failure.message)
+                }
                 throw AgentBackendError.transport(failure.message)
             case .finished(let result):
                 // `TurnResult` carries main-actor-isolated value types, so its

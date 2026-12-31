@@ -892,6 +892,8 @@ nonisolated enum KVCacheProvisioning {
     /// anything up to this and no further, so `dynamoe_agent_session_floor`
     /// cannot become a way to provision past the sequence cap.
     static let maxProvisionedRows = 32768
+    /// Minimum KV rows a prompt must leave for generation on the generic path.
+    static let minimumPromptSlack = 64
 
     /// The absolute ceiling `policyMaxRows` will ever return. A checkpoint that
     /// advertises more positions than this still has to fit its KV cache in RAM,
@@ -1059,8 +1061,8 @@ nonisolated enum KVCacheProvisioning {
         // `/compact` is named conditionally, only when the on-device model
         // that local compaction requires is actually available.
         let compactAdvice = canCompactWithAppleFoundationModel
-            ? " In the DynaMoE app, /compact folds older history when Apple Intelligence is available"
-            : " In the DynaMoE app, folding older history requires Apple Intelligence (or a larger-context model)"
+            ? " In the DynaMoE app, /compact folds older history into a summary."
+            : " In the DynaMoE app, /compact needs Apple Intelligence, which is unavailable on this Mac."
         let remedy = isAgentSession
             ? " Shorten the prompt or attachments, lower max_tokens, lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, or run a smaller model.\(compactAdvice)."
             : " Shorten the prompt or attachments, lower max_tokens, or run a smaller model.\(compactAdvice)."
@@ -1162,7 +1164,7 @@ nonisolated enum KVCacheProvisioning {
         // The prompt itself needs its own row (its tokens live at 0..<prompt,
         // decode writes at promptTokens...). A small fixed slack keeps sampling
         // scratch, logits, and one-step generation margins out of the arithmetic.
-        let minimumPromptSlack = 64
+        let minimumPromptSlack = Self.minimumPromptSlack
         let headroom = provisioned - promptTokens
         if headroom < minimumPromptSlack {
             return TurnFit(

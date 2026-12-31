@@ -471,9 +471,12 @@ public nonisolated enum LocalContextPolicy {
 
     /// The reply budget a local turn should actually request given its prompt
     /// and the window it will be refused against: the requested budget clamped
-    /// to the positions left after the prompt (and never below 1 when the
-    /// prompt fits at all). This is what keeps `max_tokens` from being an
-    /// unbounded number in the request even though the engine also clamps it.
+    /// to the positions left after the prompt. When the prompt leaves fewer
+    /// than 1 position (it does not fit — pre-flight either already ran or is
+    /// unavailable and the engine will refuse with its own `promptTooLong`),
+    /// returns 1 so the request's `max_tokens` stays positive. This is what
+    /// keeps `max_tokens` from being an unbounded number in the request even
+    /// though the engine also clamps it.
     public static func effectiveReplyTokens(
         requested: Int,
         promptTokens: Int,

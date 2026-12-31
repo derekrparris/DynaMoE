@@ -7544,7 +7544,7 @@ public final class AgentHarness {
         var turn = "<role>SYSTEM</role>"
         turn += "Your previous tool call was cut off before it could be parsed. Re-emit the ENTIRE call now, complete and correctly formatted: the <tool_call> opener, the tool name, every needed parameter, then the </tool_call> closer. Do not echo the schema template itself."
         turn += "<|role_end|>\n<role>ASSISTANT</role>"
-        turn += thinkingEnabled ? "\n<think>" : "\n<think</think>"
+        turn += thinkingEnabled ? "\n<think>" : "\n<think></think>"
         return turn
     }
 

@@ -1555,12 +1555,17 @@ struct ContentView: View {
         // loaded engine's window is not this chat's window.
         if let pinnedPath = session.selectedModelPath, !pinnedPath.isEmpty,
            !CloudModelAddress.isCloudPath(pinnedPath),
-           pinnedPath != AppleFoundationModelService.modelPath,
+           !Self.modelPathsMatch(pinnedPath, AppleFoundationModelService.modelPath),
            let enginePath = CompletionEngine.shared.loadedModelPath,
-           pinnedPath != enginePath {
+           !Self.modelPathsMatch(pinnedPath, enginePath) {
             return nil
         }
-        let hasImages = session.messages.contains { !($0.attachments ?? []).isEmpty }
+        // Tool-result images (`view_image` attachments on `call.attachments`)
+        // also charge the vision tower's decoded weights on the next turn.
+        let hasImages = session.messages.contains { msg in
+            !(msg.attachments ?? []).isEmpty
+                || (msg.toolCalls ?? []).contains { !($0.attachments ?? []).isEmpty }
+        }
         return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
     }
 
@@ -1587,10 +1592,24 @@ struct ContentView: View {
         }
         if let pinnedPath = session.selectedModelPath, !pinnedPath.isEmpty,
            let enginePath = CompletionEngine.shared.loadedModelPath,
-           pinnedPath != enginePath {
+           !Self.modelPathsMatch(pinnedPath, enginePath) {
             return nil
         }
-        return CompletionEngine.shared.provisionedContextLength
+        let hasImages = session.messages.contains { msg in
+            !(msg.attachments ?? []).isEmpty
+                || (msg.toolCalls ?? []).contains { !($0.attachments ?? []).isEmpty }
+        }
+        return CompletionEngine.shared.provisionedContextLength(includesVision: hasImages)
+    }
+
+    /// Whether two model paths name the same checkpoint directory/file after
+    /// resolving symlinks and `/var` vs `/private/var` spellings.
+    nonisolated static func modelPathsMatch(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, !lhs.isEmpty, let rhs, !rhs.isEmpty else { return false }
+        if lhs == rhs { return true }
+        let a = URL(fileURLWithPath: lhs).resolvingSymlinksInPath().standardizedFileURL.path
+        let b = URL(fileURLWithPath: rhs).resolvingSymlinksInPath().standardizedFileURL.path
+        return a == b
     }
 
     private func applyProfile(_ profile: ModelProfileType, for modelIdentifier: String? = nil) {
@@ -5313,7 +5332,8 @@ struct ContentView: View {
                 // still does not fit, the engine's own actionable refusal is
                 // reported once.
                 skipContextPreflight: true,
-                preflightContinuationSuffix: continuationSuffix
+                preflightContinuationSuffix: continuationSuffix,
+                preservingTurnIdentity: true
             )
             if launched {
                 // `startAutoregressiveGeneration` either launched a real turn
@@ -7622,30 +7642,78 @@ struct ContentView: View {
         forgetTurn(sessionId)
     }
 
+    /// What a Stop must tear down for one conversation, derived from the
+    /// record and identity read BEFORE `cancelLocalContextPreflights` clears
+    /// them. Pure so the pre-flight Stop contract is unit-testable without a
+    /// live `ContentView`.
+    nonisolated struct StopTeardownPlan: Equatable {
+        var usedEngine: Bool
+        var stoppedLiveTurn: Bool
+        var engineTurnId: UInt64?
+        var agentTurnId: UUID?
+        var isPreflightPark: Bool
+    }
+
+    /// Whether `startAutoregressiveGeneration` treats a call as continuing an
+    /// existing turn (carrying `agentTurnId`, `mode`, `guardState`, `toolSet`
+    /// and `sampling`) rather than minting a fresh operator turn. A pre-flight
+    /// relaunch passes `preservingTurnIdentity: true` so a step-0 compaction
+    /// does not mint a new `agentTurnId` with `mode: nil`.
+    nonisolated static func isTurnContinuation(
+        agentStep: Int,
+        isInThinkingContinuation: Bool,
+        preservingTurnIdentity: Bool
+    ) -> Bool {
+        agentStep > 0 || isInThinkingContinuation || preservingTurnIdentity
+    }
+
+    nonisolated static func stopTeardownPlan(
+        record: TurnRecord?,
+        identity: TurnIdentity?
+    ) -> StopTeardownPlan {
+        let isPreflightPark = record?.preflightToken != nil
+        let engineTurnId = record?.engineTurnId
+        // A pre-flight park released its engine slot and runs only the AFM
+        // summarizer: it must NOT publish an engine teardown that blocks the
+        // next local send, even though its `kind` is `.localWeights` (so model
+        // swaps still cancel it).
+        let usedEngine = !isPreflightPark
+            && (engineTurnId != nil || record?.kind.isLocalWeights == true)
+        // A live turn (including one in pre-flight on step 1+ that already
+        // spawned subagents and approvals) has a record and a turn identity;
+        // Stop must cancel its approvals, questions and background subagents.
+        let stoppedLiveTurn = record?.task != nil || (record != nil && identity != nil)
+        return StopTeardownPlan(
+            usedEngine: usedEngine,
+            stoppedLiveTurn: stoppedLiveTurn,
+            engineTurnId: engineTurnId,
+            agentTurnId: identity?.agentTurnId,
+            isPreflightPark: isPreflightPark
+        )
+    }
+
     private func stopGeneration(
         sessionId stoppedSessionId: UUID?,
         cancellingQueuedRelaunches: () -> Void,
         statusText: String?
     ) {
-        // Cancel any local context pre-flight for this session FIRST: its
-        // compaction task is not a launched engine turn, and leaving it (or
-        // its `manualCompactions` entry) standing blocks the next send and
-        // lets a stopped turn relaunch itself.
-        cancelLocalContextPreflights(sessionId: stoppedSessionId)
-        // Read before the record is cleared: the engine turn to cancel, the
-        // task to wait on, and whether this turn had actually launched.
+        // Read the record BEFORE cancelling pre-flights: `cancelLocalContextPreflights`
+        // ends the turn record, and reading afterwards lost `identity` / `task`
+        // and skipped cancelling the turn's background subagents and approvals
+        // (`stoppedLiveTurn` came out false). Reading first also keeps the
+        // turn's `agentTurnId` available for `SubagentManager.cancelTurnRuns`.
         let record = turns.record(stoppedSessionId)
+        let stoppedTurnIdentity = turns.identity(stoppedSessionId)
+        let plan = Self.stopTeardownPlan(record: record, identity: stoppedTurnIdentity)
         let cancelledTask = record?.task
-        let engineTurnId = record?.engineTurnId
+        let engineTurnId = plan.engineTurnId
+        // Cancel any local context pre-flight for this session: its compaction
+        // task is not a launched engine turn, and leaving it (or its
+        // `manualCompactions` entry) standing blocks the next send and lets a
+        // stopped turn relaunch itself.
+        cancelLocalContextPreflights(sessionId: stoppedSessionId)
         let hadActiveGenerationTask = cancelledTask != nil
-        // Whether this turn was using the single-flight ENGINE. Only an engine
-        // turn needs a teardown: `generationTeardownTask` exists so a load or a
-        // replacement never touches KV buffers a cancelled task is still
-        // writing, and a cloud turn has no buffers, no engine turn and no
-        // mapping to wait for. Publishing one for a cloud Stop would hold the
-        // next LOCAL send shut for the duration of a provider request that
-        // never ends on the engine's schedule.
-        let usedEngine = record?.kind.isLocalWeights ?? false
+        let usedEngine = plan.usedEngine
         // Shield the generating session from retention *before* clearing its
         // record, since that flip can trigger a retention pass while the
         // cancelled task is still unwinding and appending to it. The session
@@ -7692,8 +7760,7 @@ struct ContentView: View {
         // including a local run holding the slot this continuation was waiting
         // for. The TURN is the scope, and a fresh queued send mints a new turn
         // id with no children, so it stays skipped.
-        let stoppedLiveTurn = hadActiveGenerationTask
-            || (record != nil && turns.identity(stoppedSessionId) != nil)
+        let stoppedLiveTurn = plan.stoppedLiveTurn
         // One write instead of the old `isGeneratingText = false` plus the two
         // separate identities: nothing in it can survive the turn it names.
         // It also ends the visible row's mark synchronously — the flag's
@@ -7746,7 +7813,7 @@ struct ContentView: View {
             // what this send spawned (its continuations carry the same id); the
             // session-wide cancel stays as the fallback for paths that never
             // minted one.
-            if let turnId = turns.identity(stoppedSessionId)?.agentTurnId {
+            if let turnId = stoppedTurnIdentity?.agentTurnId {
                 let runIds = SubagentManager.shared.liveRunIds(parentTurnId: turnId)
                 for runId in runIds {
                     ActionApprovalManager.shared.cancel(scope: .subagentRun(runId))
@@ -10517,7 +10584,7 @@ struct ContentView: View {
     /// it, because a launch refused AFTER the messages were appended (lost slot,
     /// engine not ready) is otherwise reported to the caller as accepted work.
     @discardableResult
-    private func startAutoregressiveGeneration(customPrompt: String? = nil, promptTokens: [UInt32]? = nil, images: [TurnImage] = [], carriedImageSpans: [TurnImageSpan] = [], sessionId: UUID? = nil, messageId: UUID? = nil, agentStep: Int = 0, isInThinkingContinuation: Bool = false, forceSynthesis: Bool = false, preemptionRetry: Bool = false, slotCarry: TurnSlotClaim? = nil, relayedReports: [String] = [], skipContextPreflight: Bool = false, preflightContinuationSuffix: LocalContinuationSuffix? = nil) -> Bool {
+    private func startAutoregressiveGeneration(customPrompt: String? = nil, promptTokens: [UInt32]? = nil, images: [TurnImage] = [], carriedImageSpans: [TurnImageSpan] = [], sessionId: UUID? = nil, messageId: UUID? = nil, agentStep: Int = 0, isInThinkingContinuation: Bool = false, forceSynthesis: Bool = false, preemptionRetry: Bool = false, slotCarry: TurnSlotClaim? = nil, relayedReports: [String] = [], skipContextPreflight: Bool = false, preflightContinuationSuffix: LocalContinuationSuffix? = nil, preservingTurnIdentity: Bool = false) -> Bool {
         // The conversation this turn IS, resolved ONCE, before anything can
         // terminate it or write a record for it.
         //
@@ -10611,11 +10678,19 @@ struct ContentView: View {
         // "Stopping" is the honest word: the preemption CANCELS the run (its
         // report and, for an isolated writer, its unapplied worktree are kept),
         // it does not pause it.
-        let isFreshOperatorSend = agentStep == 0 && !isInThinkingContinuation
+        let isFreshOperatorSend = agentStep == 0 && !isInThinkingContinuation && !preservingTurnIdentity
         // Computed here rather than beside `turnMode` below because the turn
         // identity just below needs it, and the two MUST agree: this is the
         // same predicate the mint block used when it sat with `turnMode`.
-        let isContinuation = agentStep > 0 || isInThinkingContinuation
+        // A pre-flight relaunch (`preservingTurnIdentity`) IS the same run even
+        // on step 0: it keeps `agentTurnId` (so `localPreflightCounts` is not
+        // orphaned into a fresh budget) and `TurnIdentity.mode` (so step 1
+        // keeps the turn's pinned mode rather than live `session.agentMode`).
+        let isContinuation = Self.isTurnContinuation(
+            agentStep: agentStep,
+            isInThinkingContinuation: isInThinkingContinuation,
+            preservingTurnIdentity: preservingTurnIdentity
+        )
         // The TURN identity subagent-run cancellation is scoped to: minted on a
         // fresh send, carried by every continuation of that send. A Stop then
         // reaches only the runs THIS operator turn spawned — a background run
@@ -10839,7 +10914,10 @@ struct ContentView: View {
                     // when the retry actually launches. Returning `true` here
                     // used to let the caller mark them even if the retry was
                     // refused, dropping them permanently.
-                    relayedReports: relayedReports
+                    relayedReports: relayedReports,
+                    skipContextPreflight: skipContextPreflight,
+                    preflightContinuationSuffix: preflightContinuationSuffix,
+                    preservingTurnIdentity: preservingTurnIdentity
                 )
             }
             deferredRelaunchTasks[relaunchKey] = relaunchTask
@@ -11091,7 +11169,10 @@ struct ContentView: View {
                         isInThinkingContinuation: isInThinkingContinuation,
                         forceSynthesis: forceSynthesis,
                         slotCarry: held,
-                        relayedReports: relayedReports
+                        relayedReports: relayedReports,
+                        skipContextPreflight: skipContextPreflight,
+                        preflightContinuationSuffix: preflightContinuationSuffix,
+                        preservingTurnIdentity: preservingTurnIdentity
                     )
                 } else {
                     // A CONTINUATION never preempts. The run holding the slot
@@ -11163,7 +11244,10 @@ struct ContentView: View {
                         forceSynthesis: forceSynthesis,
                         preemptionRetry: reclaimed != nil,
                         slotCarry: reclaimed,
-                        relayedReports: relayedReports
+                        relayedReports: relayedReports,
+                        skipContextPreflight: skipContextPreflight,
+                        preflightContinuationSuffix: preflightContinuationSuffix,
+                        preservingTurnIdentity: preservingTurnIdentity
                     )
                 }
             }
@@ -11251,23 +11335,49 @@ struct ContentView: View {
         // from `turns.continueIdentity`, shared by every step of one run and
         // replaced on every fresh send), never by session UUID alone: a failed
         // or stopped run's count cannot disable pre-flight for later sends.
-        let hasTurnImages = !images.isEmpty || !carriedImageSpans.isEmpty
+        // A prompt that was RE-ENCODED (`promptTokens == nil`) holds one bare
+        // placeholder per image again, so `request.imageSpans` below is empty
+        // and `launchTurn` expands every image; a spliced prompt keeps its
+        // carried spans. Price the prompt with the EXACT helper `launchTurn`
+        // prices with (`LocalPromptImagePricing`), so `shouldCompact` and
+        // `effectiveReplyTokens` see the expanded position count rather than
+        // `promptTokenIds.count` before expansion.
+        let effectiveCarriedSpans = (promptTokens?.isEmpty == false) ? carriedImageSpans : []
+        let hasTurnImages = !images.isEmpty || !effectiveCarriedSpans.isEmpty
+        let pricedPromptTokenCount: Int
+        if let modelConfig,
+           let priced = try? LocalPromptImagePricing.pricedPromptTokens(
+               modelConfig: modelConfig,
+               modelPath: CompletionEngine.shared.loadedModelPath,
+               promptTokenIds: promptTokenIds,
+               images: images,
+               carriedImageSpans: effectiveCarriedSpans
+           ) {
+            pricedPromptTokenCount = priced
+        } else {
+            // Pricing failed (e.g. placeholder/image mismatch `launchTurn`
+            // will refuse by name, or no images on a non-vision family).
+            pricedPromptTokenCount = promptTokenIds.count
+        }
+        // Uncached read (`useCache: false`): pre-flight runs once per send and
+        // must compare against the exact window `launchTurn` will provision
+        // with live `residentExpertBytesTotal`, not a 256 MiB-bucketed cache.
         let localWindow = LocalContextPolicy.effectiveWindow(
             provisioned: CompletionEngine.shared.provisionedContextLength(
-                includesVision: hasTurnImages
+                includesVision: hasTurnImages, useCache: false
             )
         )
         if !skipContextPreflight,
            let window = localWindow,
            LocalContextPolicy.shouldCompact(
-               promptTokens: promptTokenIds.count,
+               promptTokens: pricedPromptTokenCount,
                window: window,
                reservedTokens: turnSampling.maxNewTokens
            ),
            (localPreflightCounts[agentTurnId] ?? 0) < LocalContextPolicy.maximumPreflightsPerRun {
             if handleLocalContextPreflight(
                 sessionId: turnSessionId,
-                promptTokens: promptTokenIds.count,
+                promptTokens: pricedPromptTokenCount,
                 window: window,
                 messageId: messageId,
                 agentStep: agentStep,
@@ -11296,7 +11406,7 @@ struct ContentView: View {
         // unclamped.
         let effectiveMaxNewTokens = LocalContextPolicy.effectiveReplyTokens(
             requested: turnSampling.maxNewTokens,
-            promptTokens: promptTokenIds.count,
+            promptTokens: pricedPromptTokenCount,
             window: localWindow
         )
 
@@ -11333,7 +11443,7 @@ struct ContentView: View {
             // synthesis directive was appended) starts from one marker per image
             // again, so a span carried from the old layout would describe positions
             // the new prompt does not have.
-            imageSpans: (promptTokens?.isEmpty == false) ? carriedImageSpans : []
+            imageSpans: effectiveCarriedSpans
         )
 
         let launch: CompletionLaunch
@@ -11606,7 +11716,7 @@ struct ContentView: View {
                     switch failure.kind {
                     case .cancelled:
                         return
-                    case .prefillFailed:
+                    case .prefillFailed, .promptTooLong:
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
@@ -12735,8 +12845,15 @@ struct ContentView: View {
                                     messageId: synthesisMsgId,
                                     agentStep: agentStep + 1,
                                     forceSynthesis: true,
+                                    // Pass ONLY `synthesisDirective`: the step's
+                                    // tool outputs are already stored on
+                                    // `msg.toolCalls[i].output` and re-rendered
+                                    // into `renderLocalWeightsPrompt`'s base
+                                    // prompt. Passing `synthesisToolSuffix` too
+                                    // duplicated every tool result AND embedded
+                                    // an assistant opener inside a directive.
                                     preflightContinuationSuffix: LocalPromptContinuation.directiveSuffix(
-                                        synthesisToolSuffix + synthesisDirective,
+                                        synthesisDirective,
                                         modelConfig: modelConfig,
                                         thinkingEnabled: thinkingEnabled,
                                         promptDialect: CompletionEngine.shared.promptDialect

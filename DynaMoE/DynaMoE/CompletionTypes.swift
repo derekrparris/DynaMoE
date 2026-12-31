@@ -216,7 +216,7 @@ internal struct TurnImage: Sendable, Equatable {
     /// of re-running the vision tower for a picture that is already in context.
     var sha256: String = ""
 
-    var isWellFormed: Bool {
+    nonisolated var isWellFormed: Bool {
         width > 0 && height > 0 && rgb.count == width * height * 3
     }
 }
@@ -322,6 +322,11 @@ internal enum TurnFailureKind: String, Sendable {
     case forwardPassFailed
     case backfillFailed
     case cancelled
+    /// The prompt exceeded the provisioned KV cache inside the detached runner
+    /// (e.g. DeepSeek V4.1's `DeepSeekV41TurnError.promptTooLong`). Mapped to
+    /// `400 context_length_exceeded` (and `AgentBackendError.refused`) rather
+    /// than HTTP 500 / `server_error` / transport failure.
+    case promptTooLong
 }
 
 internal struct TurnFailure: Sendable {
@@ -333,7 +338,7 @@ internal struct TurnFailure: Sendable {
     /// live message owned by the consumer.
     var clearStreamingPlaceholders: Bool
 
-    init(
+    nonisolated init(
         kind: TurnFailureKind,
         message: String,
         cancelled: Bool,
@@ -345,6 +350,57 @@ internal struct TurnFailure: Sendable {
         self.cancelled = cancelled
         self.tokensGenerated = tokensGenerated
         self.clearStreamingPlaceholders = clearStreamingPlaceholders
+    }
+
+    /// Builds the terminal failure for a detached runner throw, classifying
+    /// every family's `promptTooLong` / `emptyPrompt` runner error as a
+    /// context-length refusal with the actionable remedy text (never a 500).
+    nonisolated static func fromRunnerError(
+        _ error: Error,
+        familyLabel: String,
+        fallbackPrefix: String,
+        isCancelled: Bool
+    ) -> TurnFailure {
+        if isCancelled {
+            return TurnFailure(
+                kind: .forwardPassFailed,
+                message: "⏹ Generation stopped by user.",
+                cancelled: true,
+                tokensGenerated: 0
+            )
+        }
+        let promptLength: (prompt: Int, limit: Int)? = {
+            if case let .promptTooLong(p, l)? = error as? DeepSeekV41TurnError { return (p, l) }
+            if case let .promptTooLong(p, l)? = error as? NemoChonkTurnError { return (p, l) }
+            if case let .promptTooLong(p, l)? = error as? Inkling2TurnError { return (p, l) }
+            return nil
+        }()
+        if let promptLength {
+            let message = "⚠️ \(familyLabel) needs \(promptLength.prompt) positions for this prompt "
+                + "but its cache was provisioned for \(promptLength.limit) positions."
+                + CompletionLaunchError.localPromptTooLongRemedy()
+            return TurnFailure(
+                kind: .promptTooLong, message: message, cancelled: false, tokensGenerated: 0
+            )
+        }
+        let isEmptyPrompt: Bool = {
+            if case .emptyPrompt? = error as? DeepSeekV41TurnError { return true }
+            if case .emptyPrompt? = error as? NemoChonkTurnError { return true }
+            if case .emptyPrompt? = error as? Inkling2TurnError { return true }
+            return false
+        }()
+        if isEmptyPrompt {
+            return TurnFailure(
+                kind: .prefillFailed,
+                message: "⚠️ Prompt tokenization produced 0 tokens.",
+                cancelled: false, tokensGenerated: 0
+            )
+        }
+        return TurnFailure(
+            kind: .forwardPassFailed,
+            message: "\(fallbackPrefix)\(error)",
+            cancelled: false, tokensGenerated: 0
+        )
     }
 }
 

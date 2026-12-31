@@ -4502,11 +4502,27 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
                 modelConfig.effectiveMaxPositionEmbeddings
             )
             let cap = ServerController.resolvedMaxPromptTokens
+            let (provisioned, slack, ceiling) = await MainActor.run {
+                (
+                    CompletionEngine.shared.provisionedContextLength,
+                    ServerController.minimumPromptSlack(config: modelConfig),
+                    modelConfig.effectiveMaxPositionEmbeddings
+                )
+            }
+            let expectedMaxPrompt = ServerController.advertisedMaxPromptTokens(
+                promptCap: cap,
+                contextLength: ceiling,
+                provisionedContextLength: provisioned,
+                minimumPromptSlack: slack
+            )
             XCTAssertEqual(
                 model["max_prompt_tokens"] as? Int,
-                cap == Int.max ? nil : cap,
-                "the server's own refusal threshold must be the one it enforces"
+                expectedMaxPrompt,
+                "max_prompt_tokens is the budget-aware bound this server accepts right now"
             )
+            if let advertised = model["max_prompt_tokens"] as? Int, cap != Int.max {
+                XCTAssertLessThanOrEqual(advertised, cap)
+            }
             // `vision: true` says a picture is accepted and nothing about what it
             // costs, which is what `#81` left a client unable to ask. Both ends are
             // checked against numbers measured OUTSIDE this mapping rather than

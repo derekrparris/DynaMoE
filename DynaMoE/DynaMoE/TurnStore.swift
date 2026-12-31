@@ -805,7 +805,8 @@ struct TurnStore {
             // default, which is what makes the set's lifetime the turn's rather
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
-                ? existing?.toolSet
+                ? (existing?.toolSet
+                    ?? Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode))
                 : Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode),
             // Carried across a continuation for the same reason the counters
             // are, and it is the whole point of the field: a continuation that

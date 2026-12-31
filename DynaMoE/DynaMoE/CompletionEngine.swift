@@ -307,7 +307,9 @@ public final class CompletionEngine: @unchecked Sendable {
 
     // Loaded-model state; `configure` is called by the model load/switch path.
     private var summary: ModelSummary?
-    private var modelConfig: ModelConfig?
+    /// Guarded by `stateLock` (written in `configure` under the lock), read by
+    /// the nonisolated `promptModelConfig` accessor and the launch path.
+    nonisolated(unsafe) private var modelConfig: ModelConfig?
     /// Guarded by `stateLock`: `configure` writes it under the lock and the
     /// nonisolated tokenize bridges read it under the lock, so the binding's
     /// nonisolated methods can run off the main actor.
@@ -524,10 +526,39 @@ public final class CompletionEngine: @unchecked Sendable {
         cachedPath: String?,
         cachedContextLength: Int,
         snapshotPath: String,
-        contextLength: Int
+        contextLength: Int,
+        affordableContextLength: Int? = nil
     ) -> Bool {
         guard !deviceDisabled, let cachedPath else { return false }
-        return cachedPath == snapshotPath && cachedContextLength >= contextLength
+        return cachedPath == snapshotPath && nemoChonkCachedGraphIsReusable(
+            cachedContextLength: cachedContextLength,
+            requiredContextLength: contextLength,
+            affordableContextLength: affordableContextLength
+        )
+    }
+
+    /// Whether a cached NemoChonk graph (device OR host) may be reused for a
+    /// turn that priced `contextLength` against `affordableContextLength`.
+    ///
+    /// Both bounds matter:
+    ///   * `cached >= contextLength` — the graph holds the rows this turn needs;
+    ///   * `cached <= affordable` — the graph does NOT exceed what THIS turn's
+    ///     memory budget affords. `provisionedRows` returns `min(ceiling, cached)`
+    ///     (= `affordable`) when `cached > affordable`, so checking only
+    ///     `cached >= contextLength` reused a 160,000-row graph while `plan`
+    ///     budgeted 60,000 rows (over-budget KV + arena, and `positionLimit`
+    ///     = 160k), or refused an 80k prompt at `contextLength` = 60k even though
+    ///     the oversized graph had to be dropped and rebuilt anyway.
+    nonisolated static func nemoChonkCachedGraphIsReusable(
+        cachedContextLength: Int,
+        requiredContextLength: Int,
+        affordableContextLength: Int?
+    ) -> Bool {
+        guard cachedContextLength >= requiredContextLength else { return false }
+        if let affordableContextLength, cachedContextLength > affordableContextLength {
+            return false
+        }
+        return true
     }
 
     /// The device executor, when one was built for this checkpoint.
@@ -1021,7 +1052,7 @@ public final class CompletionEngine: @unchecked Sendable {
 
     /// Config/summary snapshots under the state lock, for API callers doing
     /// their own system-prompt assembly and per-family templating.
-    public var promptModelConfig: ModelConfig? {
+    public nonisolated var promptModelConfig: ModelConfig? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return modelConfig
@@ -1085,6 +1116,13 @@ public final class CompletionEngine: @unchecked Sendable {
     /// (`includesVision: true` for a NemoChonk turn with attachments or carried
     /// image spans; ignored by families whose window does not depend on it).
     public func provisionedContextLength(includesVision: Bool) -> Int? {
+        provisionedContextLength(includesVision: includesVision, useCache: true)
+    }
+
+    /// `useCache: false` reads `residentExpertBytesTotal` live and skips the
+    /// 256 MiB bucket cache — used by the once-per-turn pre-flight so its window
+    /// matches `launchTurn`'s live `residentExpertBytesTotal` to the row.
+    public func provisionedContextLength(includesVision: Bool, useCache: Bool) -> Int? {
         stateLock.lock()
         let config = modelConfig
         let loadedSummary = summary
@@ -1115,7 +1153,7 @@ public final class CompletionEngine: @unchecked Sendable {
             inklingStorage: inklingStorageRaw,
             residentExpertBucket: residentExpertBucket
         )
-        if cachedKey == key { return cachedValue }
+        if useCache, cachedKey == key { return cachedValue }
         let resolved = Self.provisionedContextLength(
             config: config,
             summary: loadedSummary,
@@ -1126,10 +1164,12 @@ public final class CompletionEngine: @unchecked Sendable {
             nemoDeviceDisabled: nemoDeviceDisabled,
             residentExpertBytes: residentExpertBytes
         )
-        stateLock.lock()
-        cachedProvisionedContextKey = key
-        cachedProvisionedContextValue = resolved
-        stateLock.unlock()
+        if useCache {
+            stateLock.lock()
+            cachedProvisionedContextKey = key
+            cachedProvisionedContextValue = resolved
+            stateLock.unlock()
+        }
         return resolved
     }
 
@@ -1643,53 +1683,26 @@ public final class CompletionEngine: @unchecked Sendable {
             // refused now rather than after it. A continuation arrives already
             // expanded and carries its spans, so its length is its own.
             let carriedImageSpans = request.imageSpans
-            let imageGrids: [Inkling2ImageGrid] = request.images.map { image in
-                let cell = Inkling2VisionSpec.cellSize
-                return Inkling2ImageGrid(
-                    cellRows: max(1, (image.height + cell - 1) / cell),
-                    cellColumns: max(1, (image.width + cell - 1) / cell)
-                )
-            }
-            // `images` is always the FULL list in prompt order and `imageSpans`
-            // the already-expanded prefix, so a step that called `view_image`
-            // leaves new pictures as bare placeholders after that prefix.
-            let inklingNewImageCount = request.images.count - carriedImageSpans.count
             let inklingLayout = TurnImageLayout.resolve(
                 imageCount: request.images.count,
                 carriedSpanCount: carriedImageSpans.count
             )
+            // Priced by `LocalPromptImagePricing` — the SAME helper the chat's
+            // local context pre-flight calls before `shouldCompact` /
+            // `effectiveReplyTokens`, so the two cannot drift on image prompts.
             let pricedPromptTokens: Int
-            switch inklingLayout {
-            case .fresh:
-                let marker = UInt32(clamping: inklingConfig.imageTokenID)
-                let placeholders = request.promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
-                guard placeholders == request.images.count else {
-                    throw CompletionLaunchError.invalidRequest(
-                        "⚠️ Inkling 2's prompt has \(placeholders) image placeholder(s) but "
-                            + "\(request.images.count) image(s) were attached, so the pictures "
-                            + "have no place to go."
-                    )
-                }
-                pricedPromptTokens = request.promptTokenIds.count - placeholders
-                    + imageGrids.reduce(0) { $0 + $1.languagePositions }
-            case .carriedOnly:
-                pricedPromptTokens = request.promptTokenIds.count
-            case .mixed:
-                // The carried spans are already in the prompt; the new pictures
-                // grow it by (cells - 1) each, exactly as the first turn priced.
-                let marker = UInt32(clamping: inklingConfig.imageTokenID)
-                let lastCarriedEnd = carriedImageSpans.map(\.range.upperBound).max() ?? 0
-                let placeholdersAfter = request.promptTokenIds[lastCarriedEnd...]
-                    .reduce(0) { $0 + ($1 == marker ? 1 : 0) }
-                guard placeholdersAfter == inklingNewImageCount else {
-                    throw CompletionLaunchError.invalidRequest(
-                        "⚠️ Inkling 2's prompt has \(placeholdersAfter) image placeholder(s) after "
-                            + "its carried spans but \(inklingNewImageCount) new image(s) were attached."
-                    )
-                }
-                let newGrids = imageGrids.suffix(inklingNewImageCount)
-                pricedPromptTokens = request.promptTokenIds.count - inklingNewImageCount
-                    + newGrids.reduce(0) { $0 + $1.languagePositions }
+            do {
+                pricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
+                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelPath: snapshotDir.path,
+                    promptTokenIds: request.promptTokenIds,
+                    images: request.images,
+                    carriedImageSpans: carriedImageSpans
+                )
+            } catch let error as CompletionLaunchError {
+                throw error
+            } catch {
+                throw CompletionLaunchError.invalidRequest("⚠️ Inkling 2: \(error)")
             }
             // A prompt past the provisioned cache is a REQUEST-SHAPE problem, not
             // engine state: the caller can shorten the prompt or drop an
@@ -2613,11 +2626,11 @@ public final class CompletionEngine: @unchecked Sendable {
                     )))
                 } catch {
                     emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
-                    emit(.failedTurn(TurnFailure(
-                        kind: .forwardPassFailed,
-                        message: "❌ Inkling 2 turn failed: \(error)",
-                        cancelled: Task.isCancelled,
-                        tokensGenerated: 0
+                    emit(.failedTurn(TurnFailure.fromRunnerError(
+                        error,
+                        familyLabel: "Inkling 2",
+                            fallbackPrefix: "❌ Inkling 2 turn failed: ",
+                            isCancelled: Task.isCancelled
                     )))
                 }
             }
@@ -2748,115 +2761,34 @@ public final class CompletionEngine: @unchecked Sendable {
                     throw CompletionLaunchError.invalidRequest("⚠️ Mistral 5 Nano: \(error)")
                 }
             }
-            let nemoGrids: [NemoChonkVisionGrid]
             let nemoPricedPromptTokens: Int
-            if request.images.isEmpty && nemoCarriedSpans.isEmpty {
-                // No picture is attached, so the prompt must carry no image
-                // token either. `NemoChonkPrompt.escaped` leaves a literal
-                // `[IMG]` in user text alone (a user turn carries its
-                // attachments as those markers), so a message that spells one
-                // -- or an API client that sends one -- would otherwise run as
-                // an image token with no tower rows behind it. The count check
-                // used to live only in the non-empty branch, which is exactly
-                // the branch this request does not take.
-                //
-                // The id comes from the config when the checkpoint publishes a
-                // vision_encoder, and from the tokenizer's own `[IMG]` special
-                // otherwise: a text-only checkpoint still tokenizes the
-                // literal into that id, so skipping the check when `vision` is
-                // nil let it through.
-                let zeroImageMarker = Self.nemoZeroImageMarker(
-                    vision: nemoVisionSpec, tokenizer: tokenizer
+            do {
+                nemoPricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
+                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelPath: snapshotDir.path,
+                    promptTokenIds: request.promptTokenIds,
+                    images: request.images,
+                    carriedImageSpans: nemoCarriedSpans,
+                    nemoImageTokenID: Self.nemoZeroImageMarker(
+                        vision: nemoVisionSpec, tokenizer: tokenizer
+                    ).map { Int($0) }
                 )
-                if let marker = zeroImageMarker {
-                    let placeholders = request.promptTokenIds.reduce(0) {
-                        $0 + ($1 == marker ? 1 : 0)
-                    }
-                    guard placeholders == 0 else {
-                        throw CompletionLaunchError.invalidRequest(
-                            "⚠️ Mistral 5 Nano's prompt has \(placeholders) image placeholder(s) "
-                                + "but no image was attached."
-                        )
-                    }
-                }
-                nemoGrids = []
-                nemoPricedPromptTokens = request.promptTokenIds.count
-            } else {
-                guard let visionSpec = nemoConfig.vision else {
-                    throw CompletionLaunchError.invalidRequest(
-                        "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
-                            + "attached image cannot be seen."
+            } catch let error as CompletionLaunchError {
+                throw error
+            } catch {
+                throw CompletionLaunchError.invalidRequest("⚠️ Mistral 5 Nano: \(error)")
+            }
+            let nemoGrids: [NemoChonkVisionGrid]
+            if !request.images.isEmpty || !nemoCarriedSpans.isEmpty {
+                nemoGrids = try nemoVisionRequest {
+                    try nemoCarriedSpans.map { span in
+                        try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                    } + NemoChonkVisionBinder.grids(
+                        for: Array(request.images.dropFirst(nemoCarriedSpans.count))
                     )
                 }
-                switch nemoLayout {
-                case .fresh:
-                    nemoGrids = try nemoVisionRequest {
-                        try NemoChonkVisionBinder.grids(for: request.images)
-                    }
-                    let placeholders = request.promptTokenIds.reduce(0) {
-                        $0 + ($1 == UInt32(clamping: visionSpec.imageTokenID) ? 1 : 0)
-                    }
-                    guard placeholders == request.images.count else {
-                        throw CompletionLaunchError.invalidRequest(
-                            "⚠️ Mistral 5 Nano's prompt has \(placeholders) image placeholder(s) "
-                                + "but \(request.images.count) image(s) were attached."
-                        )
-                    }
-                    do {
-                        nemoPricedPromptTokens = try NemoChonkVisionBinder.pricedPromptTokens(
-                            promptTokenIds: request.promptTokenIds, grids: nemoGrids,
-                            imageTokenID: visionSpec.imageTokenID
-                        )
-                    } catch {
-                        throw CompletionLaunchError.invalidRequest(
-                            "⚠️ Mistral 5 Nano: \(error)"
-                        )
-                    }
-                case .carriedOnly:
-                    // A continuation: the prompt is already expanded, so its
-                    // length is its own. The grids are the carried spans' own,
-                    // recovered from the recorded range and the picture's
-                    // dimensions.
-                    nemoGrids = try nemoVisionRequest {
-                        try nemoCarriedSpans.map { span in
-                            try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
-                        }
-                    }
-                    nemoPricedPromptTokens = request.promptTokenIds.count
-                case .mixed:
-                    // Carried spans first, then the new pictures' grids; the
-                    // tail after the last carried span holds one bare `[IMG]`
-                    // per new picture.
-                    let carriedGrids = try nemoVisionRequest {
-                        try nemoCarriedSpans.map { span in
-                            try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
-                        }
-                    }
-                    let newCount = request.images.count - nemoCarriedSpans.count
-                    let newGrids = try nemoVisionRequest {
-                        try NemoChonkVisionBinder.grids(
-                            for: Array(request.images.dropFirst(nemoCarriedSpans.count))
-                        )
-                    }
-                    nemoGrids = carriedGrids + newGrids
-                    let lastCarriedEnd = nemoCarriedSpans.map(\.range.upperBound).max() ?? 0
-                    guard lastCarriedEnd <= request.promptTokenIds.count else {
-                        throw CompletionLaunchError.invalidRequest(
-                            "⚠️ Mistral 5 Nano's recorded image spans run past its prompt."
-                        )
-                    }
-                    let marker = UInt32(clamping: visionSpec.imageTokenID)
-                    let tail = request.promptTokenIds[lastCarriedEnd...]
-                    let placeholders = tail.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
-                    guard placeholders == newCount else {
-                        throw CompletionLaunchError.invalidRequest(
-                            "⚠️ Mistral 5 Nano's prompt has \(placeholders) new image placeholder(s) "
-                                + "after its carried spans but \(newCount) new image(s) were attached."
-                        )
-                    }
-                    let expandedTail = newGrids.reduce(0) { $0 + $1.promptTokens }
-                    nemoPricedPromptTokens = lastCarriedEnd + tail.count - newCount + expandedTail
-                }
+            } else {
+                nemoGrids = []
             }
             guard !request.promptTokenIds.isEmpty else {
                 throw CompletionLaunchError.engineNotReady(
@@ -2948,7 +2880,8 @@ public final class CompletionEngine: @unchecked Sendable {
                Self.cachedNemoChonkDeviceIsUsable(
                    deviceDisabled: nemoDeviceDisabled,
                    cachedPath: cached.path, cachedContextLength: cached.contextLength,
-                   snapshotPath: snapshotDir.path, contextLength: 1
+                   snapshotPath: snapshotDir.path, contextLength: 1,
+                   affordableContextLength: affordableContextLength
                ) {
                 cachedContextLength = cached.contextLength
             } else if let cached = cachedNemoChonkForward, cached.path == snapshotDir.path {
@@ -3036,7 +2969,8 @@ public final class CompletionEngine: @unchecked Sendable {
                    cachedPath: cached.path,
                    cachedContextLength: cached.contextLength,
                    snapshotPath: snapshotDir.path,
-                   contextLength: contextLength
+                   contextLength: contextLength,
+                   affordableContextLength: affordableContextLength
                ) {
                 deviceForward = cached.forward
                 nemoChonkDeviceHalfStatus = "cached"
@@ -3195,14 +3129,16 @@ public final class CompletionEngine: @unchecked Sendable {
                 // this call would keep a tiny prompt on a 131,072-row host
                 // cache instead of the 32,768 floor.
                 stateLock.lock()
+                let hostAffordable = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
                 let reusableHostContextLength = cachedNemoChonkForward.flatMap {
-                    $0.path == snapshotDir.path ? $0.contextLength : nil
+                    $0.path == snapshotDir.path && $0.contextLength <= hostAffordable
+                        ? $0.contextLength : nil
                 }
                 stateLock.unlock()
                 contextLength = NemoChonkContextBudget.provisionedRows(
                     promptTokens: nemoPricedPromptTokens,
                     requestedReplyTokens: request.sampling.maxTokens,
-                    affordable: ceilingPlan.affordableContextLength(budgetGB: budgetGB),
+                    affordable: hostAffordable,
                     cached: reusableHostContextLength
                 )
                 plan = contextLength == ceilingPlan.contextLength
@@ -3215,11 +3151,21 @@ public final class CompletionEngine: @unchecked Sendable {
                 replyBudget = try nemoPreflightReplyBudget(forContextLength: contextLength)
             }
 
+            let hostAffordableForReuse = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
             var forward: NemoChonkCPUForward?
             stateLock.lock()
             if let cached = cachedNemoChonkForward,
-               cached.path == snapshotDir.path, cached.contextLength >= contextLength {
+               cached.path == snapshotDir.path,
+               Self.nemoChonkCachedGraphIsReusable(
+                   cachedContextLength: cached.contextLength,
+                   requiredContextLength: contextLength,
+                   affordableContextLength: hostAffordableForReuse
+               ) {
                 forward = cached.forward
+            } else if cachedNemoChonkForward != nil {
+                // An oversized host graph is dropped BEFORE building its
+                // replacement so old and new KV do not coexist past budget.
+                cachedNemoChonkForward = nil
             }
             stateLock.unlock()
             if forward == nil && deviceForward == nil {
@@ -3737,11 +3683,11 @@ public final class CompletionEngine: @unchecked Sendable {
                     )))
                 } catch {
                     emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
-                    emit(.failedTurn(TurnFailure(
-                        kind: .forwardPassFailed,
-                        message: "❌ Mistral 5 Nano turn failed: \(error)",
-                        cancelled: Task.isCancelled,
-                        tokensGenerated: 0
+                    emit(.failedTurn(TurnFailure.fromRunnerError(
+                        error,
+                        familyLabel: "Mistral 5 Nano",
+                            fallbackPrefix: "❌ Mistral 5 Nano turn failed: ",
+                            isCancelled: Task.isCancelled
                     )))
                 }
             }
@@ -3830,26 +3776,18 @@ public final class CompletionEngine: @unchecked Sendable {
                 carriedSpanCount: carriedSpans.count
             )
             let pricedPromptTokens: Int
-            switch deepSeekLayout {
-            case .fresh:
-                pricedPromptTokens = try DeepSeekV41TurnImages.price(
-                    tokenIds: request.promptTokenIds,
-                    images: turnImages,
-                    spec: dsConfig.vision
-                ).promptTokens
-            case .carriedOnly:
-                pricedPromptTokens = try DeepSeekV41TurnImages.priceCarried(
-                    tokenIds: request.promptTokenIds,
-                    ranges: carriedSpans.map(\.range),
-                    spec: dsConfig.vision
+            do {
+                pricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(
+                    modelConfig: modelConfig ?? ModelConfig(),
+                    modelPath: snapshotDir.path,
+                    promptTokenIds: request.promptTokenIds,
+                    images: request.images,
+                    carriedImageSpans: carriedSpans
                 )
-            case .mixed:
-                pricedPromptTokens = try DeepSeekV41TurnImages.priceMixed(
-                    tokenIds: request.promptTokenIds,
-                    images: turnImages,
-                    carriedRanges: carriedSpans.map(\.range),
-                    spec: dsConfig.vision
-                ).promptTokens
+            } catch let error as CompletionLaunchError {
+                throw error
+            } catch {
+                throw CompletionLaunchError.invalidRequest("⚠️ DeepSeek V4.1: \(error)")
             }
             // The cache is provisioned for the prompt plus the turn's token budget, PLUS
             // the one position the last generated token is forwarded at, capped at what
@@ -4510,11 +4448,11 @@ public final class CompletionEngine: @unchecked Sendable {
                         )))
                     } catch {
                         emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
-                        emit(.failedTurn(TurnFailure(
-                            kind: .forwardPassFailed,
-                            message: "❌ DeepSeek V4.1 turn failed: \(error)",
-                            cancelled: Task.isCancelled,
-                            tokensGenerated: 0
+                        emit(.failedTurn(TurnFailure.fromRunnerError(
+                                error,
+                                familyLabel: "DeepSeek V4.1",
+                                fallbackPrefix: "❌ DeepSeek V4.1 turn failed: ",
+                                isCancelled: Task.isCancelled
                         )))
                     }
                 }
@@ -5630,7 +5568,8 @@ public final class CompletionEngine: @unchecked Sendable {
                     isAgentSession: isAgentSession,
                     sessionFloor: sessionFloor,
                     modelFootprintGB: streamedFootprintGB ?? summary.sizeGb,
-                    physicalGB: fitPhysicalGB
+                    physicalGB: fitPhysicalGB,
+                    canCompactWithAppleFoundationModel: AppleFoundationModelService.checkAvailability().isReady
                 )
             )
         case .maxTokensReduced(let provisioned):
@@ -5813,7 +5752,8 @@ public final class CompletionEngine: @unchecked Sendable {
                     isAgentSession: isAgentSession,
                     sessionFloor: sessionFloor,
                     modelFootprintGB: streamedFootprintGB ?? summary.sizeGb,
-                    physicalGB: physicalGB
+                    physicalGB: physicalGB,
+                    canCompactWithAppleFoundationModel: AppleFoundationModelService.checkAvailability().isReady
                 )
             )
         }

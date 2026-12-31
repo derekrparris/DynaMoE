@@ -943,8 +943,11 @@ struct OpenAIModelList: ResponseEncodable {
         /// fits" wants the weights' answer; the server's own refusal threshold
         /// travels separately as `max_prompt_tokens`.
         let contextLength: Int?
-        /// The prompt length this server refuses outright
-        /// (`dynamoe_server_max_prompt_tokens`). Nil when the server has no cap.
+        /// The largest prompt length this server will accept right now: the
+        /// smallest of the server's cap (`dynamoe_server_max_prompt_tokens`),
+        /// the checkpoint's position ceiling, and what this machine's KV budget
+        /// affords, less the family's minimum prompt slack. Nil only when none
+        /// of those bounds is known.
         let maxPromptTokens: Int?
         let capabilities: Capabilities?
 

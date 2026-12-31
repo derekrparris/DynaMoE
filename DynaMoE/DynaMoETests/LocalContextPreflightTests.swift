@@ -224,7 +224,7 @@ final class ToolOutputCapTests: XCTestCase {
             case .toolResult(_, _, let c, _): return acc + c.count
             }
         }
-        XCTAssertLessThanOrEqual(total, tinyBudget + 1_000)
+        XCTAssertLessThanOrEqual(total, tinyBudget)
     }
 }
 
@@ -382,14 +382,28 @@ final class ProvisionedContextLengthTests: XCTestCase {
         XCTAssertEqual(gemmaFP8.precision, .fp8)
     }
 
-    /// `model_max_length` in `config.json` is also honored by
-    /// `declaredMaxPositionEmbeddings` when `max_position_embeddings` is absent.
-    func testModelMaxLengthIsDecodedAsDeclaredWindow() throws {
+    /// `model_max_length` is a TOKENIZER field, not `max_position_embeddings`:
+    /// `ModelConfig.declaredMaxPositionEmbeddings` (and `policyMaxRows` /
+    /// Settings' `localCeilingBasis`) must NOT treat it as the checkpoint's
+    /// declared position window. Inkling 2's own `Inkling2Config` still honors
+    /// `model_max_length` for its memory plan.
+    func testModelMaxLengthIsNotTreatedAsCheckpointDeclaredWindow() throws {
         let dir = try writeTempConfig(
-            "{\"model_type\":\"inkling2_loop\",\"text_config\":{\"model_max_length\":1048576}}"
+            Inkling2ConfigTests.smallJSON.replacingOccurrences(
+                of: "\"model_max_length\": 4096", with: "\"model_max_length\": 1048576"
+            )
         )
         let config = try XCTUnwrap(ModelConfig.load(from: dir))
-        XCTAssertEqual(config.declaredMaxPositionEmbeddings, 1_048_576)
+        XCTAssertNil(config.declaredMaxPositionEmbeddings)
+        XCTAssertEqual(KVCacheProvisioning.policyMaxRows(config: config), 32_768)
+        XCTAssertEqual(
+            KVCacheProvisioning.localCeilingBasis(config: config),
+            KVCacheProvisioning.localCeilingBasis(declaredMaxPositionEmbeddings: nil)
+        )
+        let inkling = try Inkling2Config.decode(
+            contentsOf: dir.appendingPathComponent("config.json")
+        )
+        XCTAssertEqual(inkling.maxPositionEmbeddings, 1_048_576)
     }
 }
 
@@ -529,7 +543,7 @@ final class LocalPreflightLifecycleTests: XCTestCase {
         )
         let count = rebuilt.components(separatedBy: "<|im_start|>assistant").count - 1
         XCTAssertEqual(count, 2, "prior assistant turn + continuation opener, never a duplicate")
-        XCTAssertTrue(rebuilt.contains("prior answer<|im_end|>\n\n<|im_start|>system\nRe-emit the call"), rebuilt)
+        XCTAssertTrue(rebuilt.contains("prior answer<|im_end|>\n<|im_start|>system\nRe-emit the call"), rebuilt)
         XCTAssertTrue(rebuilt.hasSuffix("<think>\n"))
     }
 
@@ -567,18 +581,21 @@ final class LocalPreflightLifecycleTests: XCTestCase {
             ServerController.advertisedMaxPromptTokens(
                 promptCap: 262_144, contextLength: 262_144, provisionedContextLength: 60_000
             ),
-            60_000
+            59_999
         )
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(
                 promptCap: 262_144, contextLength: 262_144, provisionedContextLength: nil
             ),
-            262_144
+            262_143
         )
-        XCTAssertNil(
+        // Even with the server cap disabled, the engine's own budget bound is
+        // advertised so a client sending `max_prompt_tokens` is not refused.
+        XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(
                 promptCap: Int.max, contextLength: 262_144, provisionedContextLength: 60_000
-            )
+            ),
+            59_999
         )
     }
 }

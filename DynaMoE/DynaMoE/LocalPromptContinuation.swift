@@ -24,9 +24,10 @@ import Foundation
 nonisolated struct LocalContinuationSuffix: Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         /// A framed tool-response turn (`framedToolResponses`) carrying relay
-        /// reports. For Gemma it is placed inside a `<|turn>model` block; for
-        /// families whose tool turn ends with an assistant opener it replaces
-        /// the base prompt's trailing assistant prefix.
+        /// reports. On Gemma it is placed inside the still-open `<|turn>model`
+        /// block (never a fresh model turn holding bare `<|tool_response>`
+        /// blocks); on families whose tool turn ends with an assistant opener
+        /// it replaces the base prompt's trailing assistant prefix.
         case toolResponse
         /// A harness directive (`harnessInstructionSuffix` or Ling's native
         /// continuation turn). `opensAssistantTurn` records whether `text`
@@ -59,7 +60,8 @@ nonisolated enum LocalPromptContinuation {
 
     /// Appends `suffix` to a freshly rendered compacted `basePrompt` (which
     /// ends with the template's assistant generation prefix) and returns the
-    /// combined prompt.
+    /// combined prompt, framed the way the live continuation framed it on
+    /// `formattedPrompt + assistantTurnText`.
     ///
     /// The caller RE-ENCODES the returned string (never splices stale token
     /// ids), because compaction changed the prefix tokens.
@@ -75,34 +77,41 @@ nonisolated enum LocalPromptContinuation {
         switch suffix.kind {
         case .toolResponse:
             if isGemma(modelConfig) {
-                // Gemma keeps tool responses inside a `<|turn>model` block.
-                // Open a fresh model turn after the last sealed history turn
-                // rather than assuming the last kept row was an assistant.
-                let stripped = strippingTrailingAssistantPrefix(
+                // Gemma's template keeps tool responses inside the SAME
+                // `<|turn>model` block as the call that produced them (no
+                // `<turn|>` between them, and no fresh `<|turn>model` around
+                // bare `<|tool_response>` blocks). `renderLocalWeightsPrompt`
+                // sealed the last assistant turn with `<turn|>\n`; drop that
+                // seal (and the trailing assistant prefix) to re-open the
+                // model turn, then append the framed responses.
+                var openTurn = strippingTrailingAssistantPrefix(
                     from: basePrompt, modelConfig: modelConfig,
                     modelSupportsThinking: modelSupportsThinking,
                     thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
                 )
-                return stripped + "<|turn>model\n" + suffix.text
+                if openTurn.hasSuffix("<turn|>\n") {
+                    openTurn = String(openTurn.dropLast("<turn|>\n".count))
+                } else if openTurn.hasSuffix("<turn|>") {
+                    openTurn = String(openTurn.dropLast("<turn|>".count))
+                }
+                let lastTurnOpen = openTurn.range(of: "<|turn>", options: .backwards)
+                let endsInModelTurn = lastTurnOpen.map {
+                    openTurn[$0.lowerBound...].hasPrefix("<|turn>model\n")
+                } ?? false
+                // If the last turn was a model turn we just unsealed, append
+                // inside it; otherwise re-seal whatever turn stood last and
+                // open a fresh `<|turn>model` block.
+                var out = endsInModelTurn ? openTurn : openTurn + "<turn|>\n<|turn>model\n"
+                // `formatGemmaToolResponseTurn` already ends with
+                // `<|channel>thought\n` when thinking is on (and nothing when
+                // off) — append it verbatim so the suffix is neither doubled
+                // nor missing its channel opener.
+                out += suffix.text
+                return out
             }
-            if endsWithAssistantPrefix(
-                suffix.text, modelConfig: modelConfig,
-                thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-            ) {
-                return strippingTrailingAssistantPrefix(
-                    from: basePrompt, modelConfig: modelConfig,
-                    modelSupportsThinking: modelSupportsThinking,
-                    thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-                ) + suffix.text
-            }
-            // NemoChonk and Inkling 2 write no assistant prefix: generation
-            // begins right after the last message's end marker.
-            return basePrompt + suffix.text
-
-        case .directive(let opensAssistantTurn):
             if isInkling(modelConfig) || isNemo(modelConfig) {
-                // No assistant prefix in these templates: the directive is a
-                // complete message of its own and generation follows it.
+                // NemoChonk and Inkling 2 write no assistant prefix: generation
+                // begins right after the last result block.
                 return basePrompt + suffix.text
             }
             let stripped = strippingTrailingAssistantPrefix(
@@ -110,25 +119,56 @@ nonisolated enum LocalPromptContinuation {
                 modelSupportsThinking: modelSupportsThinking,
                 thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
             )
-            if opensAssistantTurn {
+            // Live writes `continuationSeparator` between the sealed call turn
+            // and the tool turn: `"\n"` on ChatML, Ling and Spark, `""` on
+            // DeepSeek (`framedToolResponses` in ContentView).
+            let separator = isDeepSeek(modelConfig) ? "" : "\n"
+            var out = stripped + separator + suffix.text
+            if !endsWithAssistantPrefix(
+                out, modelConfig: modelConfig,
+                thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
+            ) {
+                out += assistantGenerationPrefix(
+                    modelConfig: modelConfig,
+                    modelSupportsThinking: modelSupportsThinking,
+                    thinkingEnabled: thinkingEnabled,
+                    promptDialect: promptDialect
+                )
+            }
+            return out
+
+        case .directive(let opensAssistantTurn):
+            if isInkling(modelConfig) || isNemo(modelConfig) {
+                // No assistant prefix in these templates: the directive is a
+                // complete message of its own and generation follows it.
+                return basePrompt + suffix.text
+            }
+            if isGemma(modelConfig), !opensAssistantTurn {
+                // `afterSealedTurn` on Gemma: `harnessInstructionSuffix` writes
+                // `\n\n<system>...\n</system>` (ChatML-ish text, no `<|turn>`).
+                // Live appends it right after `<turn|>` with no `<|turn>model`
+                // opener (`opensAssistantTurn == false`), so match live.
+                let stripped = strippingTrailingAssistantPrefix(
+                    from: basePrompt, modelConfig: modelConfig,
+                    modelSupportsThinking: modelSupportsThinking,
+                    thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
+                )
                 return stripped + suffix.text
             }
-            // `afterSealedTurn` directive: `stripped` already ends with the
-            // previous turn's closer (`<|im_end|>`, `</s>`, `<turn|>`, ...), so
-            // append the directive and re-open the assistant turn. Keep the
-            // family's separator before `<system>` (`harnessInstructionSuffix`
-            // writes `\n\n<system>` for ChatML) so the frame matches the
-            // live continuation byte-for-byte.
-            // `suffix.text` from `harnessInstructionSuffix` already carries its
-            // own leading separator (`\n\n<system>` or `\n<|im_start|>system`),
-            // so append it verbatim after `stripped` (which ends with the
-            // previous turn's closer) and re-open the assistant turn.
-            return stripped + suffix.text + assistantGenerationPrefix(
-                modelConfig: modelConfig,
+            let stripped = strippingTrailingAssistantPrefix(
+                from: basePrompt, modelConfig: modelConfig,
                 modelSupportsThinking: modelSupportsThinking,
-                thinkingEnabled: thinkingEnabled,
-                promptDialect: promptDialect
+                thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
             )
+            // Both `opensAssistantTurn == true` (`insideAssistantTurn` or Ling's
+            // native `<role>SYSTEM</role>...<role>ASSISTANT</role>` turn, which
+            // already carries its own assistant opener) and
+            // `opensAssistantTurn == false` (`afterSealedTurn`, which asks for
+            // prose after a SEALED turn with NO assistant prefix) are appended
+            // verbatim to the sealed history, exactly as the live continuation
+            // appends them to `formattedPrompt + assistantTurnText`.
+            _ = opensAssistantTurn
+            return stripped + suffix.text
         }
     }
 
@@ -197,7 +237,6 @@ nonisolated enum LocalPromptContinuation {
             || archs.contains(where: { $0.contains("gemma4") })
     }
 
-
     static func assistantGenerationPrefix(
         modelConfig: ModelConfig?,
         modelSupportsThinking: Bool,
@@ -215,8 +254,10 @@ nonisolated enum LocalPromptContinuation {
                 + (thinkingEnabled ? "\n<think>" : "\n<think></think>")
         }
         if isSpark(modelConfig) {
+            // `renderLocalWeightsPrompt` and `formatSparkToolResponseTurn` both
+            // write `<|Bot|></think>` when thinking is off (NOT `<think></think>`).
             return ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker
-                + (thinkingEnabled ? "<think>" : "<think></think>")
+                + (thinkingEnabled ? "<think>" : "</think>")
         }
         if isGemma(modelConfig) {
             return "<|turn>model\n" + (thinkingEnabled
@@ -241,20 +282,73 @@ nonisolated enum LocalPromptContinuation {
         thinkingEnabled: Bool,
         promptDialect: DeepSeekV41PromptDialect
     ) -> String {
-        let candidates = [
-            assistantGenerationPrefix(
-                modelConfig: modelConfig, modelSupportsThinking: modelSupportsThinking,
-                thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-            ),
-            assistantGenerationPrefix(
-                modelConfig: modelConfig, modelSupportsThinking: modelSupportsThinking,
-                thinkingEnabled: !thinkingEnabled, promptDialect: promptDialect
-            ),
-            "<|im_start|>assistant\n",
-            "<|im_start|>assistant",
-        ].filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        let sparkBase = ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker
+        let lingBase = ChatPromptFormatter.lingRoleOpen + "ASSISTANT" + ChatPromptFormatter.lingRoleClose
+        // Family-SCOPED candidates: never offer ChatML `<|im_start|>assistant`
+        // stripping to a Ling/Spark/DeepSeek/Gemma prompt (and vice versa), and
+        // always put the longest reasoning suffixes ahead of bare openers.
+        var candidates: [String] = []
+        if isLing(modelConfig) {
+            candidates = [
+                lingBase + "\n<think></think>",
+                lingBase + "\n<think>",
+                lingBase,
+            ]
+        } else if isSpark(modelConfig) {
+            candidates = [
+                sparkBase + "<think></think>",
+                sparkBase + "<think>",
+                sparkBase + "</think>",
+                sparkBase,
+            ]
+        } else if isGemma(modelConfig) {
+            candidates = [
+                "<|turn>model\n" + ChatPromptFormatter.gemmaReasoningOpen + ChatPromptFormatter.gemmaReasoningClose,
+                "<|turn>model\n",
+            ]
+        } else if isDeepSeek(modelConfig) {
+            candidates = [
+                promptDialect.assistantPrefix(thinkingEnabled: true),
+                promptDialect.assistantPrefix(thinkingEnabled: false),
+                promptDialect.markers.assistant,
+            ]
+        } else {
+            candidates = [
+                assistantGenerationPrefix(
+                    modelConfig: modelConfig, modelSupportsThinking: modelSupportsThinking,
+                    thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
+                ),
+                assistantGenerationPrefix(
+                    modelConfig: modelConfig, modelSupportsThinking: modelSupportsThinking,
+                    thinkingEnabled: !thinkingEnabled, promptDialect: promptDialect
+                ),
+                "<|im_start|>assistant\n" + TurnTextSplitter.canonicalReasoningOpenTag + "\n\n"
+                    + TurnTextSplitter.canonicalReasoningCloseTag + "\n\n",
+                "<|im_start|>assistant\n" + TurnTextSplitter.canonicalReasoningOpenTag + "\n",
+                "<|im_start|>assistant\n",
+                "<|im_start|>assistant",
+            ]
+        }
+        candidates = candidates.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        // Match the LONGEST candidate FIRST, and never strip a bare
+        // `<|im_start|>assistant\n` when the prompt actually ends with a longer
+        // reasoning suffix (`<think>\n` or `<think>\n\n</think>\n\n`): sorting
+        // by `count` already orders longest-first, so the loop below must not
+        // fall through to a shorter candidate after a longer one matched.
         for candidate in candidates where prompt.hasSuffix(candidate) {
-            return String(prompt.dropLast(candidate.count))
+            var stripped = String(prompt.dropLast(candidate.count))
+            // `renderLocalWeightsPrompt` writes a newline after `<|im_end|>` and
+            // `<turn|>` that `closedAssistantTurnText` (live's `assistantTurnText`)
+            // does not write. Drop that ONE separator newline so appending the
+            // suffix reproduces live's bytes (`<|im_end|>\n<|im_start|>system`, not
+            // `<|im_end|>\n\n<|im_start|>system`).
+            if stripped.hasSuffix("\n") {
+                let withoutNewline = String(stripped.dropLast())
+                if withoutNewline.hasSuffix("<|im_end|>") || withoutNewline.hasSuffix("<turn|>") {
+                    stripped = withoutNewline
+                }
+            }
+            return stripped
         }
         return prompt
     }
@@ -268,38 +362,43 @@ nonisolated enum LocalPromptContinuation {
         if isInkling(modelConfig) || isNemo(modelConfig) {
             return false
         }
-        // Match against the exact suffix WITHOUT trimming interior newlines:
-        // trimming `text` while comparing against a prefix that ends in
-        // `<think>\n` (or `<think>`) is fine only if BOTH are trimmed the same
-        // way, so trim trailing newlines on both sides consistently and also
-        // check the raw suffix.
-        let rawSuffixes = [
-            assistantGenerationPrefix(
-                modelConfig: modelConfig, modelSupportsThinking: true,
-                thinkingEnabled: thinkingEnabled, promptDialect: promptDialect
-            ),
-            assistantGenerationPrefix(
-                modelConfig: modelConfig, modelSupportsThinking: true,
-                thinkingEnabled: !thinkingEnabled, promptDialect: promptDialect
-            ),
-            "<|im_start|>assistant\n" + TurnTextSplitter.canonicalReasoningOpenTag,
-            "<|im_start|>assistant\n",
-            "<|im_start|>assistant",
-            "<role>ASSISTANT</role>\n<think>",
-            "<role>ASSISTANT</role>\n<think></think>",
-            "<role>ASSISTANT</role>",
-            ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker + "<think>",
-            ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker,
-            "<|turn>model\n",
-            promptDialect.assistantPrefix(thinkingEnabled: true),
-            promptDialect.assistantPrefix(thinkingEnabled: false),
-        ].filter { !$0.isEmpty }
-        for suffix in rawSuffixes where text.hasSuffix(suffix) {
+        let sparkBase = ChatPromptFormatter.sparkStartOfSentence + ChatPromptFormatter.sparkBotMarker
+        let lingBase = ChatPromptFormatter.lingRoleOpen + "ASSISTANT" + ChatPromptFormatter.lingRoleClose
+        let rawSuffixes: [String]
+        if isLing(modelConfig) {
+            rawSuffixes = [
+                lingBase + "\n<think>", lingBase + "\n<think></think>", lingBase
+            ]
+        } else if isSpark(modelConfig) {
+            rawSuffixes = [
+                sparkBase + "<think>", sparkBase + "</think>",
+                sparkBase + "<think></think>", sparkBase
+            ]
+        } else if isGemma(modelConfig) {
+            rawSuffixes = [
+                "<|turn>model\n" + ChatPromptFormatter.gemmaReasoningOpen,
+                "<|turn>model\n"
+            ]
+        } else if isDeepSeek(modelConfig) {
+            rawSuffixes = [
+                promptDialect.assistantPrefix(thinkingEnabled: true),
+                promptDialect.assistantPrefix(thinkingEnabled: false),
+                promptDialect.markers.assistant,
+            ]
+        } else {
+            rawSuffixes = [
+                "<|im_start|>assistant\n" + TurnTextSplitter.canonicalReasoningOpenTag,
+                "<|im_start|>assistant\n",
+                "<|im_start|>assistant",
+            ]
+        }
+        let filtered = rawSuffixes.filter { !$0.isEmpty }
+        for suffix in filtered where text.hasSuffix(suffix) {
             return true
         }
         // Also tolerate trailing whitespace after an opener.
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for suffix in rawSuffixes {
+        for suffix in filtered {
             let st = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
             if !st.isEmpty, trimmed.hasSuffix(st) { return true }
         }

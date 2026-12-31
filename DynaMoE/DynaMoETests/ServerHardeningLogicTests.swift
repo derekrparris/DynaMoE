@@ -64,14 +64,13 @@ final class ServerHardeningLogicTests: XCTestCase {
     }
 
     /// `/v1/models` advertises the SMALLER of the server's cap and the
-    /// checkpoint's own position ceiling, because both refuse a prompt.
-    /// NemoChonk's bridged config publishes 32,768 positions while the server
-    /// default cap is 262,144, so advertising the cap alone invited requests
-    /// the engine's preflight then refused.
+    /// checkpoint's own position ceiling and the KV budget's provisioned
+    /// length, less the family's minimum prompt slack — because all three
+    /// refuse a prompt at or past that boundary.
     func testAdvertisedMaxPromptTokensNeverExceedsTheCheckpointsContext() {
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 32_768),
-            32_768
+            32_767
         )
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 1_048_576),
@@ -89,9 +88,14 @@ final class ServerHardeningLogicTests: XCTestCase {
             ServerController.advertisedMaxPromptTokens(promptCap: 262_144, contextLength: 0),
             262_144
         )
-        // A disabled cap stays nil (no cap), never a sentinel.
+        // A disabled server cap still advertises the checkpoint/budget bound
+        // (the engine still refuses above it), and nil only when nothing bounds it.
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: 32_768),
+            32_767
+        )
         XCTAssertNil(
-            ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: 32_768)
+            ServerController.advertisedMaxPromptTokens(promptCap: Int.max, contextLength: nil)
         )
         // A constrained machine's KV budget lowers `max_prompt_tokens` below
         // the policy ceiling so `/v1/models` never over-promises what the
@@ -100,13 +104,21 @@ final class ServerHardeningLogicTests: XCTestCase {
             ServerController.advertisedMaxPromptTokens(
                 promptCap: 262_144, contextLength: 262_144, provisionedContextLength: 60_000
             ),
-            60_000
+            59_999
         )
         XCTAssertEqual(
             ServerController.advertisedMaxPromptTokens(
                 promptCap: 262_144, contextLength: 262_144, provisionedContextLength: 300_000
             ),
-            262_144
+            262_143
+        )
+        // Generic slack of 64: max accepted prompt is provisioned - 64.
+        XCTAssertEqual(
+            ServerController.advertisedMaxPromptTokens(
+                promptCap: 262_144, contextLength: 262_144,
+                provisionedContextLength: 60_000, minimumPromptSlack: 64
+            ),
+            59_936
         )
     }
 
