@@ -336,7 +336,7 @@ nonisolated public enum CloudReasoningProbe {
         "input should be", "choose from", "use one of", "use", "expected:", "expected",
         "allowed:", "allowed", "supported:", "options are", "options:", "options",
         "one of", "only supports", "only support", "only allows", "only allow",
-        "accepts", "values are", "here are"
+        "only accepts", "only accept", "accepts", "values are", "here are"
     ]
 
     static func markerRegex(_ marker: String) -> NSRegularExpression? {
@@ -562,11 +562,13 @@ nonisolated public enum CloudReasoningProbe {
     /// `CloudReasoningPolicy.recordRefusal`. Recognises OpenAI `unsupported
     /// value` / `unsupported_value`, Pydantic/vLLM/Fireworks `Input should be`
     /// literal errors, `must be one of` / `must be <effort> or <effort>`,
-    /// `expected one of` / `expected:`, `only supports` / `only allows`,
-    /// `unexpected reasoning effort`, `not a valid value/choice/option`,
-    /// value-as-subject `'<value>' is not supported` / `is invalid`,
-    /// `does not support '<value>'`, and thinking-only / disabling-thinking
-    /// refusals naming `reasoning_effort` or `none`.
+    /// `expected one of` / `expected:`, `only supports` / `only allows` /
+    /// `only accepts`, `unexpected reasoning effort`, `not a valid
+    /// value/choice/option`, value-as-subject `'<value>' is not supported` /
+    /// `is invalid`, `does not support '<value>'`, and thinking-only /
+    /// disabling-thinking refusals naming `reasoning_effort` or `none`. A
+    /// body whose accepted-value list parses (`acceptedEfforts`) is a value
+    /// complaint by construction -- explicit field wording still wins first.
     public static func refusalIsAboutTheValue(_ body: String) -> Bool {
         let envelope = errorEnvelope(from: body)
         let message = messageText(from: body)
@@ -581,6 +583,11 @@ nonisolated public enum CloudReasoningProbe {
         if isExplicitFieldRefusal(message: message, code: envelope?.code, locations: locations) {
             return false
         }
+
+        // A body that names an accepted-value list is complaining about the
+        // value sent. `acceptedEfforts` never calls back into this function,
+        // so this is not recursive.
+        if acceptedEfforts(fromRefusalBody: body) != nil { return true }
 
         if message.contains("invalid value") || message.contains("unsupported value") {
             return true
@@ -613,10 +620,10 @@ nonisolated public enum CloudReasoningProbe {
 
         let effortWords = #"(?:none|minimal|low|medium|high|xhigh|max|adaptive|off|disabled)"#
         let valuePatterns = [
-            #"(?:must|should)\s+be\s+(?:one\s+of\s+)?['"`]?"# + effortWords + #"\b"#,
+            #"(?:must|should)\s+be\s+(?:one\s+of\s+(?:the\s+following\s+(?:values?\s*)?)?)?(?:either\s+|in\s+)?[:\[]?\s*['"`]?"# + effortWords + #"\b"#,
             #"expected\s*(?:one\s+of\s*:?|:)\s*['"`]?"# + effortWords + #"\b"#,
             #"expected\s+['"`]?"# + effortWords + #"\b"#,
-            #"only\s+(?:supports?|allows?)\s+['"`]?"# + effortWords + #"\b"#,
+            #"only\s+(?:supports?|allows?|accepts?)\s+['"`]?"# + effortWords + #"\b"#,
             #"only\s+['"`]"# + effortWords + #"['"`]\s+is\s+(?:supported|allowed)"#,
             #"['"`]?"# + effortWords + #"['"`]?\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)\b"#,
             #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid)\b"#

@@ -5770,7 +5770,28 @@ final class CloudTextCompletionTests: XCTestCase {
         let firstEffort = CloudReasoningPolicy.summarizerReasoningEffort(modelId: "m", provider: provider)
         XCTAssertEqual(firstEffort, "medium", "medium is preferred over minimal on ladders without low")
 
+        // The DEFAULT overload must put the resolved "medium" on the wire:
+        // preferring medium over minimal exists so Fireworks' global enum never
+        // sees a `minimal` this pass would otherwise have to retry.
+        CloudStubURLProtocol.responses = [(200, sse)]
+        CloudStubURLProtocol.requestBodies = []
+        let defaultCompletion = try await client.completeText(
+            model: "m",
+            systemPrompt: "summarize",
+            userPrompt: "chunk",
+            budget: CloudSummarizerBudget(window: 128_000),
+            sessionKey: nil
+        )
+        XCTAssertEqual(defaultCompletion.text, "digest")
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 1)
+        XCTAssertEqual(
+            try sentJSON(0)["reasoning_effort"] as? String,
+            "medium",
+            "the resolved ladder effort reaches the wire without a refusal round trip"
+        )
+
         // Also exercise an explicit minimal pass (e.g. operator override) refused by Fireworks.
+        CloudStubURLProtocol.requestBodies = []
         CloudStubURLProtocol.responses = [
             (400, Data(#"{"error":{"message":"Input should be 'low', 'medium', 'high', 'xhigh', 'max', 'none' or 'adaptive', field: 'reasoning_effort.literal['low','medium','high','xhigh','max','none','adaptive']', value: 'minimal'; Input should be a valid integer, field: 'reasoning_effort.int', value: 'minimal'","param":"reasoning_effort","code":"invalid_value"}}"#.utf8)),
             (200, sse)
@@ -6933,6 +6954,7 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
         var state = CloudSummarizerRunState(knownOutputLimit: nil)
         var budgets: [Int] = []
         var receipts: [CloudTurnReceipt] = []
+        var persisted: [Int] = []
         let result = try await CloudSummarizerAttemptRunner.run(
             initialBudget: CloudSummarizerBudget(window: 1_000_000),
             window: 1_000_000,
@@ -6940,7 +6962,7 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
             pricing: nil,
             state: &state,
             isConversationLive: { true },
-            persistOutputLimit: { _ in },
+            persistOutputLimit: { persisted.append($0) },
             complete: { budget, receipt in
                 budgets.append(budget.maxTokens)
                 receipts.append(receipt)
@@ -6962,7 +6984,32 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
         XCTAssertEqual(budgets, [65_536, 32_768, 16_384, 8_192])
         XCTAssertEqual(Set(receipts.map(ObjectIdentifier.init)).count, 4, "every attempt gets a fresh receipt")
         XCTAssertEqual(state.totals.promptTokens, 100, "unbilled 4xx refusals are never charged")
-        XCTAssertNil(state.knownOutputLimit, "no cap was named so nothing is persisted")
+        XCTAssertEqual(persisted, [], "no cap was named so nothing is persisted")
+        XCTAssertEqual(
+            state.knownOutputLimit,
+            8_192,
+            "the successful unnamed retry bounds later passes run-locally"
+        )
+
+        var laterBudgets: [Int] = []
+        _ = try await CloudSummarizerAttemptRunner.run(
+            initialBudget: CloudSummarizerBudget(
+                window: 1_000_000,
+                outputLimit: state.knownOutputLimit
+            ),
+            window: 1_000_000,
+            estimatedPromptTokens: 1_000,
+            pricing: nil,
+            state: &state,
+            isConversationLive: { true },
+            persistOutputLimit: { persisted.append($0) },
+            complete: { budget, _ in
+                laterBudgets.append(budget.maxTokens)
+                return self.completion(text: "second", prompt: 100, output: 20)
+            }
+        )
+        XCTAssertEqual(laterBudgets, [8_192], "a later pass starts at the learned unnamed cap")
+        XCTAssertEqual(persisted, [], "the unnamed cap was never persisted")
     }
 
     func testPersistentUnnamedRefusalStopsAfterBoundedRetriesAndSettlesBilledAttempts() async throws {
@@ -6994,6 +7041,7 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
             XCTAssertEqual(code, 400)
         }
         XCTAssertEqual(budgets, [65_536, 32_768, 16_384, 8_192], "exactly 3 retries, never an infinite loop")
+        XCTAssertNil(state.knownOutputLimit, "a failed pass learns nothing to carry to later passes")
         // All 4 attempts were unexpectedly billed: 4 * 1,000 estimated prompt tokens.
         XCTAssertEqual(state.totals.promptTokens, 4_000)
         XCTAssertTrue(state.totals.wasEstimated)

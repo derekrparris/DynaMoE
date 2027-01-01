@@ -2363,6 +2363,9 @@ public nonisolated struct CloudSummarizerRunState: Equatable, Sendable {
 /// - an unexpectedly billed refused attempt IS settled before retrying;
 /// - a provider-named cap is persisted and tightens `state.knownOutputLimit`
 ///   so later passes in the same compaction are bounded by it;
+/// - an unnamed cap that succeeds tightens the run-local
+///   `state.knownOutputLimit` (without persisting it) so later passes skip
+///   the same refusal ladder;
 /// - cancellation and conversation liveness are checked before the first send
 ///   and again after the refused round trip before retrying.
 public nonisolated enum CloudSummarizerAttemptRunner {
@@ -2422,6 +2425,9 @@ public nonisolated enum CloudSummarizerAttemptRunner {
         }
 
         var currentBudget = initialBudget
+        // Set after an unnamed refusal so a SUCCESSFUL retry can remember the
+        // cap run-locally without persisting a number the provider never named.
+        var pendingUnnamedLimit: Int?
         // Up to 3 lower-budget retries (4 attempts total): enough for an
         // unnamed 65,536 budget to halve 65,536 → 32,768 → 16,384 → 8,192 on
         // gateways capped at 8k, without looping on a persistent refusal.
@@ -2430,6 +2436,9 @@ public nonisolated enum CloudSummarizerAttemptRunner {
             let passReceipt = CloudTurnReceipt()
             do {
                 let completion = try await complete(currentBudget, passReceipt)
+                if let pending = pendingUnnamedLimit {
+                    state.knownOutputLimit = min(state.knownOutputLimit ?? pending, pending)
+                }
                 chargeCompletion(completion)
                 return completion
             } catch {
@@ -2459,6 +2468,9 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                     if let published = recovery.publishedLimit {
                         persistOutputLimit(published)
                         state.knownOutputLimit = min(state.knownOutputLimit ?? published, published)
+                        pendingUnnamedLimit = nil
+                    } else {
+                        pendingUnnamedLimit = recovery.maxTokens
                     }
                     currentBudget = currentBudget.withMaxTokens(recovery.maxTokens)
                     try Task.checkCancellation()

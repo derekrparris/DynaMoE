@@ -542,7 +542,15 @@ final class CloudReasoningLogicTests: XCTestCase {
             ("high", "reasoning_effort does not support 'high' (use low or medium)"),
             ("high", "reasoning_effort expected one of: low, medium"),
             ("high", "reasoning_effort only supports low and medium"),
+            ("high", "reasoning_effort only accepts low, medium, high"),
             ("high", "reasoning_effort 'high' is not a valid value"),
+            ("high", "reasoning_effort must be one of: low, medium, high"),
+            ("high", "reasoning_effort must be one of the following values: low, medium, high"),
+            ("high", "reasoning_effort must be either low, medium, or high"),
+            ("high", "reasoning_effort must be one of [low, medium, high]"),
+            ("high", "reasoning_effort should be one of: none, minimal, low, medium, high"),
+            ("high", "reasoning_effort: only 'low' and 'medium' are supported"),
+            ("high", "Unsupported reasoning effort: high. Supported values are: xhigh, medium, low."),
             ("high", #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#)
         ]
         for (sent, body) in valueBodies {
@@ -1578,6 +1586,29 @@ final class CloudReasoningTransportTests: XCTestCase {
         return events
     }
 
+    private func collectSamplingTurn(
+        _ service: OpenAICloudChatService,
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        presencePenalty: Double? = nil
+    ) async -> [CloudTurnEvent] {
+        var events: [CloudTurnEvent] = []
+        for await event in service.streamTurn(
+            model: "m",
+            messages: [CloudChatMessage(role: "user", content: "hi")],
+            params: CloudChatGenerationParams(
+                temperature: temperature,
+                topP: topP,
+                presencePenalty: presencePenalty
+            ),
+            tools: nil,
+            receipt: nil
+        ) {
+            events.append(event)
+        }
+        return events
+    }
+
     private func sentBody(_ index: Int) throws -> [String: Any] {
         let data = try XCTUnwrap(
             index < CloudStubURLProtocol.requestBodies.count
@@ -1969,10 +2000,30 @@ final class CloudReasoningTransportTests: XCTestCase {
         )
         XCTAssertNil(
             OpenAICloudChatService.temperatureRetryValue(for: "temperature must be 1.5 or less"),
-            "1.5 must never match as 1"
+            "a bound is not a fixed requirement"
+        )
+        XCTAssertEqual(
+            OpenAICloudChatService.temperatureRetryValue(for: "temperature is fixed at 1.5"),
+            1.5,
+            "a named fixed temperature other than 1 is honoured"
+        )
+        XCTAssertEqual(
+            OpenAICloudChatService.temperatureRetryValue(for: "temperature must be 0.7 for this model"),
+            0.7
         )
         XCTAssertNil(
-            OpenAICloudChatService.temperatureRetryValue(for: "temperature is fixed at 1.5")
+            OpenAICloudChatService.temperatureRetryValue(
+                for: "temperature must be 0.7 for this model",
+                sentValue: 0.7
+            ),
+            "never retry with the value that was just rejected"
+        )
+        XCTAssertNil(
+            OpenAICloudChatService.temperatureRetryValue(
+                for: "temperature must be 1 for this model",
+                sentValue: 1
+            ),
+            "a fixed value equal to the sent one omits the field instead"
         )
         XCTAssertNil(
             OpenAICloudChatService.temperatureRetryValue(for: "temperature must be 1.2 or higher")
@@ -1980,6 +2031,18 @@ final class CloudReasoningTransportTests: XCTestCase {
         XCTAssertNil(
             OpenAICloudChatService.temperatureRetryValue(for: "invalid value for temperature: top_p must be 1"),
             "a fixed value for top_p is not a fixed value for temperature"
+        )
+        XCTAssertEqual(
+            OpenAICloudChatService.samplingRetryValue(for: "invalid top_p: only 0.95 is allowed", field: "top_p"),
+            0.95
+        )
+        XCTAssertNil(
+            OpenAICloudChatService.samplingRetryValue(
+                for: "invalid top_p: only 0.95 is allowed",
+                field: "top_p",
+                excluding: 0.95
+            ),
+            "a fixed value equal to the sent one omits the field instead"
         )
     }
 
@@ -2082,6 +2145,49 @@ final class CloudReasoningTransportTests: XCTestCase {
         await runRefusalScenario(
             sentEffort: "none",
             refusalBody: "reasoning_effort 'none' is not supported. Use 'low' for the least reasoning.",
+            expectedRetryEffort: "low"
+        )
+    }
+
+    func testListPhrasingsAreValueRefusalsAndRetryWithListedRungWithoutLatching() async {
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort must be one of: low, medium, high",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort must be one of the following values: low, medium, high",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort must be either low, medium, or high",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort must be one of [low, medium, high]",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort only accepts low, medium, high",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort should be one of: none, minimal, low, medium, high",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort: only 'low' and 'medium' are supported",
+            expectedRetryEffort: "low"
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "Unsupported reasoning effort: high. Supported values are: xhigh, medium, low.",
             expectedRetryEffort: "low"
         )
     }
@@ -2228,6 +2334,104 @@ final class CloudReasoningTransportTests: XCTestCase {
         XCTAssertEqual(sentField("top_p", 1) as? Double, nil)
         XCTAssertEqual(sentField("temperature", 1) as? Double, 0.7)
         XCTAssertEqual(sentField("presence_penalty", 1) as? Double, 0.2)
+    }
+
+    func testSamplingPrefixComplaintsRetryAndNeverResendRejectedValue() async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        let cases: [(name: String, body: String, field: String)] = [
+            ("invalid top_p with echo", #"{"error":{"message":"Invalid top_p: 0.9 is not supported","param":"top_p","code":"unsupported_value"}}"#, "top_p"),
+            ("presence_penalty with echo", #"{"error":{"message":"presence_penalty: 0.5 is not supported","param":"presence_penalty","code":"unsupported_value"}}"#, "presence_penalty"),
+            ("invalid value for temperature", #"{"error":{"message":"Invalid value for temperature: 0.6.","param":"temperature","code":"invalid_value"}}"#, "temperature"),
+            ("unsupported value for temperature", #"{"error":{"message":"Unsupported value: '0.6' for temperature.","param":"temperature","code":"unsupported_value"}}"#, "temperature"),
+            ("invalid temperature", #"{"error":{"message":"Invalid temperature: 0.6","param":"temperature","code":"invalid_value"}}"#, "temperature"),
+            ("invalid top_p bare", #"{"error":{"message":"Invalid top_p: 0.9","param":"top_p","code":"invalid_value"}}"#, "top_p"),
+            ("unsupported value for top_p", #"{"error":{"message":"Unsupported value: '0.9' for top_p.","param":"top_p","code":"unsupported_value"}}"#, "top_p")
+        ]
+        for item in cases {
+            CloudStubURLProtocol.requestBodies = []
+            CloudStubURLProtocol.responses = [(400, Data(item.body.utf8)), (200, ok)]
+            let host = "sampling-prefix-\(UUID().uuidString).test"
+            let providerId = "sampling-prefix-\(UUID().uuidString)"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+            defer {
+                memory.reset()
+                CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+            }
+            let events = await collectSamplingTurn(
+                service,
+                temperature: 0.6,
+                topP: 0.9,
+                presencePenalty: 0.5
+            )
+            guard case .finished? = events.last else {
+                XCTFail("\(item.name): expected retry to finish, got \(String(describing: events.last))")
+                continue
+            }
+            XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, item.name)
+            switch item.field {
+            case "temperature":
+                XCTAssertEqual(sentField("temperature", 0) as? Double, 0.6, item.name)
+                XCTAssertNil(sentField("temperature", 1), "\(item.name): retry omits the rejected value")
+                XCTAssertEqual(sentField("top_p", 1) as? Double, 0.9, item.name)
+                XCTAssertEqual(sentField("presence_penalty", 1) as? Double, 0.5, item.name)
+            case "top_p":
+                XCTAssertEqual(sentField("top_p", 0) as? Double, 0.9, item.name)
+                XCTAssertNil(sentField("top_p", 1), "\(item.name): retry omits the rejected value")
+                XCTAssertEqual(sentField("temperature", 1) as? Double, 0.6, item.name)
+            default:
+                XCTAssertEqual(sentField("presence_penalty", 0) as? Double, 0.5, item.name)
+                XCTAssertNil(sentField("presence_penalty", 1), "\(item.name): retry omits the rejected value")
+            }
+            XCTAssertTrue(
+                memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+                item.name
+            )
+            XCTAssertFalse(
+                CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+                item.name
+            )
+        }
+    }
+
+    func testNamedNonOneFixedTemperatureIsHonouredAndSentValueIsNotRepeated() async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        let fixedAt07 = #"{"error":{"message":"temperature must be 0.7 for this model","param":"temperature","code":"invalid_value"}}"#
+        let bounded = #"{"error":{"message":"temperature must be 1.5 or less","param":"temperature","code":"invalid_value"}}"#
+
+        // Sent 0.6, body names a fixed 0.7 -> retry carries 0.7.
+        // Sent 0.7, same body -> never resend the rejected value, omit temperature.
+        // A bound (1.5 or less) is not a fixed value -> omit temperature.
+        let cases: [(name: String, body: String, sent: Double, expectedRetry: Double?)] = [
+            ("fixed 0.7 from 0.6", fixedAt07, 0.6, 0.7),
+            ("fixed 0.7 from 0.7 omits", fixedAt07, 0.7, nil),
+            ("bounded 1.5 or less omits", bounded, 0.6, nil)
+        ]
+        for item in cases {
+            CloudStubURLProtocol.requestBodies = []
+            CloudStubURLProtocol.responses = [(400, Data(item.body.utf8)), (200, ok)]
+            let host = "sampling-fixed-\(UUID().uuidString).test"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, reasoningMemory: memory)
+            let events = await collectSamplingTurn(
+                service,
+                temperature: item.sent,
+                topP: 0.9,
+                presencePenalty: 0.5
+            )
+            guard case .finished? = events.last else {
+                XCTFail("\(item.name): expected retry to finish, got \(String(describing: events.last))")
+                continue
+            }
+            XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, item.name)
+            XCTAssertEqual(sentField("temperature", 0) as? Double, item.sent, item.name)
+            XCTAssertEqual(sentField("temperature", 1) as? Double, item.expectedRetry, item.name)
+            XCTAssertEqual(sentField("top_p", 1) as? Double, 0.9, item.name)
+            XCTAssertEqual(sentField("presence_penalty", 1) as? Double, 0.5, item.name)
+            memory.reset()
+        }
     }
 
     func testRetryLoopHandlesMoreThanEightCombinedRefusalsWithoutHardcodedCap() async throws {

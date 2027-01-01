@@ -729,9 +729,9 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             }
                             // A `temperature` value refusal (SubQ Savant fixes it
                             // at 1 and answers 400 `unsupported_value` for profile
-                            // defaults like 0.6) is recovered by sending 1 when the
-                            // body says it is fixed at 1, or omitting the field
-                            // otherwise. Never latched.
+                            // defaults like 0.6) is recovered by sending the fixed
+                            // value the body names when it is not the rejected one,
+                            // or omitting the field otherwise. Never latched.
                             let sentTemperature = omitTemperature
                                 ? nil
                                 : (temperatureOverride ?? params.temperature)
@@ -742,7 +742,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                    sentTemperature: sentTemperature
                                ) {
                                 retriedTemperature = true
-                                let nextTemperature = Self.temperatureRetryValue(for: body)
+                                let nextTemperature = Self.temperatureRetryValue(
+                                    for: body,
+                                    sentValue: sentTemperature
+                                )
                                 omitTemperature = nextTemperature == nil
                                 temperatureOverride = nextTemperature
                                 temperatureRejectionStatus = http.statusCode
@@ -764,7 +767,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                    sentValue: sentTopP
                                ) {
                                 retriedTopP = true
-                                let nextTopP = Self.samplingRetryValue(for: body, field: "top_p")
+                                let nextTopP = Self.samplingRetryValue(
+                                    for: body,
+                                    field: "top_p",
+                                    excluding: sentTopP
+                                )
                                 omitTopP = nextTopP == nil
                                 topPOverride = nextTopP
                                 topPRejectionStatus = http.statusCode
@@ -781,7 +788,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                    sentValue: sentPresencePenalty
                                ) {
                                 retriedPresencePenalty = true
-                                let nextPenalty = Self.samplingRetryValue(for: body, field: "presence_penalty")
+                                let nextPenalty = Self.samplingRetryValue(
+                                    for: body,
+                                    field: "presence_penalty",
+                                    excluding: sentPresencePenalty
+                                )
                                 omitPresencePenalty = nextPenalty == nil
                                 presencePenaltyOverride = nextPenalty
                                 presencePenaltyRejectionStatus = http.statusCode
@@ -1291,11 +1302,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         "max_tokens", "max_completion_tokens", "reasoning_effort", "reasoning effort"
     ]
 
-    /// Slices of the error message starting at each mention of `field` and
-    /// ending at the next sampling-field mention or sentence/segment boundary
-    /// (`.` not between digits, `;`, newline). Scoping to these slices keeps
-    /// `top_p must be 1` inside a temperature error from being read as
-    /// `temperature = 1`.
+    /// Clauses of the error message mentioning `field`: each slice starts at
+    /// the sentence boundary before the field (so a complaint placed BEFORE
+    /// the field, like `Invalid value for temperature: 0.6`, is included)
+    /// unless another sampling field was mentioned earlier in the same
+    /// sentence (its clause owns that prefix instead), and ends at the next
+    /// sampling-field mention or sentence/segment boundary (`.` not between
+    /// digits, `;`, newline). Scoping to these slices keeps `top_p must be 1`
+    /// inside a temperature error from being read as `temperature = 1`.
     nonisolated static func samplingFieldSlices(in body: String, field: String) -> [String] {
         let message = CloudReasoningProbe.messageText(from: body)
         let lower = message.lowercased()
@@ -1304,6 +1318,28 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         var search = lower.startIndex
         while search < lower.endIndex,
               let found = lower.range(of: fieldLower, range: search..<lower.endIndex) {
+            // Walk back to the start of this sentence/clause.
+            var sentenceStart = found.lowerBound
+            var scan = found.lowerBound
+            while scan > lower.startIndex {
+                let prev = lower.index(before: scan)
+                let ch = lower[prev]
+                if ch == ";" || ch == "\n" { break }
+                if ch == "." {
+                    let next = lower.index(after: prev)
+                    let prevDigit = prev > lower.startIndex && lower[lower.index(before: prev)].isNumber
+                    let nextDigit = next < lower.endIndex && lower[next].isNumber
+                    if !(prevDigit && nextDigit) { break }
+                }
+                scan = prev
+            }
+            sentenceStart = scan
+            let prefix = String(lower[sentenceStart..<found.lowerBound])
+            let prefixNamesOtherField = samplingFieldNames.contains { other in
+                other != fieldLower && prefix.contains(other)
+            }
+            let start = prefixNamesOtherField ? found.lowerBound : sentenceStart
+
             var end = lower.endIndex
             // Stop at the next mention of a DIFFERENT sampling field.
             for other in samplingFieldNames where other != fieldLower {
@@ -1331,7 +1367,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 }
                 index = lower.index(after: index)
             }
-            slices.append(String(lower[found.lowerBound..<end]))
+            slices.append(String(lower[start..<end]))
             search = found.upperBound
         }
         return slices
@@ -1371,7 +1407,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
     /// `fixed at 1`, `must be 0`, `top_p=0.95`), or nil when no fixed value is
     /// stated (caller then omits the field on its one retry).
-    nonisolated static func samplingRetryValue(for body: String, field: String) -> Double? {
+    ///
+    /// A bound (`must be 1.5 or less`, `at most 10`) is not a fixed value and
+    /// yields nil. `excluding` drops the value the rejected request actually
+    /// sent: an error echoing it (`Invalid top_p: 0.9`) must not be read as
+    /// the value to retry with -- the caller omits the field instead.
+    nonisolated static func samplingRetryValue(
+        for body: String,
+        field: String,
+        excluding sentValue: Double? = nil
+    ) -> Double? {
         let slices = samplingFieldSlices(in: body, field: field)
         let number = #"(\d+(?:\.\d+)?)(?![\d.])"#
         let patterns = [
@@ -1386,25 +1431,44 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
             for pattern in patterns {
                 guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-                if let match = regex.firstMatch(in: slice, range: nsRange),
-                   match.numberOfRanges > 1,
-                   let range = Range(match.range(at: 1), in: slice),
-                   let value = Double(slice[range]) {
-                    return value
-                }
+                guard let match = regex.firstMatch(in: slice, range: nsRange),
+                      match.numberOfRanges > 1,
+                      let range = Range(match.range(at: 1), in: slice),
+                      let value = Double(slice[range]),
+                      !isBoundValue(after: match.range, in: slice)
+                else { continue }
+                if let sentValue, abs(value - sentValue) < 1e-9 { continue }
+                return value
             }
         }
         return nil
     }
 
-    /// The `temperature` to send on that one retry: `1` when the refusal says
-    /// temperature is fixed at 1 (or must equal 1), otherwise nil to omit the
-    /// field and let the provider use its own default. `1.5` / `1.2` never
-    /// match as `1`, and `top_p must be 1` in a temperature error is ignored.
-    nonisolated static func temperatureRetryValue(for body: String) -> Double? {
-        guard let value = samplingRetryValue(for: body, field: "temperature"),
-              value == 1 else { return nil }
-        return 1
+    /// Whether the number matched by `range` is followed by a comparison
+    /// (`or less`, `or higher`, `at most`, `max`, ...) instead of standing
+    /// alone as a fixed requirement.
+    private nonisolated static func isBoundValue(after range: NSRange, in slice: String) -> Bool {
+        guard let matched = Range(range, in: slice) else { return false }
+        let tail = slice[matched.upperBound...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let bounds = [
+            "or less", "or more", "or higher", "or lower", "or greater",
+            "or equal", "at most", "at least", "maximum", "minimum", "max", "min"
+        ]
+        return bounds.contains { tail.hasPrefix($0) }
+    }
+
+    /// The `temperature` to send on that one retry: any fixed value the
+    /// refusal names (`fixed at 1`, `must be 0.7 for this model`), excluding
+    /// the value already sent. A bound (`must be 1.5 or less`, `between 0 and
+    /// 2`) yields nil so the caller omits the field and lets the provider use
+    /// its own default. `top_p must be 1` in a temperature error is ignored.
+    nonisolated static func temperatureRetryValue(
+        for body: String,
+        sentValue: Double? = nil
+    ) -> Double? {
+        samplingRetryValue(for: body, field: "temperature", excluding: sentValue)
     }
 
     /// Whether a body that was already retried WITHOUT `reasoning_effort` is
