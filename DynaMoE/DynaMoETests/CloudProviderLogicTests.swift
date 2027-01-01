@@ -4194,7 +4194,25 @@ final class CloudContextPolicyTests: XCTestCase {
             ("max_tokens must be in valid range [1, 16384]", 16_384),
             ("max_tokens too large: 65536 > 32768", 32_768),
             ("maximum context length is 128000 tokens", nil),
-            ("max_tokens is too large: 200000. This model's maximum context length is 128000 tokens.", nil)
+            ("max_tokens is too large: 200000. This model's maximum context length is 128000 tokens.", nil),
+            // Round 7: context-window / context-length ranges and limits are
+            // never output caps, even when `max_tokens` is named nearby.
+            ("max_tokens exceeds the context window. Context length must be between 1 and 32768 tokens.", nil),
+            ("max_tokens too large for prompt; valid context range [1, 32768]", nil),
+            ("max_tokens too large; context window maximum: 8192", nil),
+            ("max_tokens exceeds the limit of 8192 (context window)", nil),
+            ("max_tokens must be less than context length; context length must be between 1 and 16384", nil),
+            ("max_tokens too large: 65536 exceeds maximum context length of 32768", nil),
+            ("max_tokens: 65536 > context window 32768", nil),
+            ("max_tokens exceeds context window of 32768 tokens", nil),
+            ("max_tokens must be <= context length 32768", nil),
+            ("context_length_exceeded: max_tokens 65536 + prompt 70000 > context window 128000", nil),
+            // A real output cap in its own clause is still read even when the
+            // body also mentions the context window.
+            ("max_tokens must be at most 8192. This model's maximum context length is 128000 tokens.", 8192),
+            ("max_tokens must be at most 8192 (context window is 32768)", 8192),
+            ("max_tokens is limited to 16384", 16384),
+            ("max_tokens is capped at 16384", 16384)
         ]
         for (body, expected) in cases {
             XCTAssertEqual(CloudContextPolicy.publishedOutputLimit(in: body), expected, body)
@@ -4210,6 +4228,66 @@ final class CloudContextPolicyTests: XCTestCase {
             XCTAssertEqual(recovery?.maxTokens, 32_768, body)
             XCTAssertEqual(recovery?.publishedLimit, 32_768, body)
         }
+    }
+
+    func testContextWindowBoundsNeverTriggerBudgetRetryOrPersistOutputCaps() async throws {
+        let contextBodies = [
+            "max_tokens exceeds the context window. Context length must be between 1 and 32768 tokens.",
+            "max_tokens too large for prompt; valid context range [1, 32768]",
+            "max_tokens too large; context window maximum: 8192",
+            "max_tokens exceeds the limit of 8192 (context window)",
+            "max_tokens must be less than context length; context length must be between 1 and 16384"
+        ]
+        for body in contextBodies {
+            XCTAssertFalse(CloudTurnFailure.indicatesOutputBudgetRejection(body), body)
+            XCTAssertNil(CloudContextPolicy.publishedOutputLimit(in: body), body)
+            XCTAssertNil(
+                CloudContextPolicy.summaryBudgetRecovery(
+                    afterRejectionOf: 65_536,
+                    window: 8_192,
+                    outputLimit: nil,
+                    body: body
+                ),
+                "context-window bound must not trigger summarizer budget retry: \(body)"
+            )
+            let current = CloudContextPolicy.replyBudgetResolution(requested: 32_768, window: 1_000_000)
+            XCTAssertNil(
+                CloudContextPolicy.replyBudgetRecovery(afterRejectionOf: current, body: body),
+                "context-window bound must not trigger reply budget retry: \(body)"
+            )
+        }
+
+        // End-to-end through CloudSummarizerAttemptRunner: a context-window
+        // error never persists an observed output limit and never retries at
+        // the context-window size.
+        var state = CloudSummarizerRunState(knownOutputLimit: nil)
+        var attempts: [Int] = []
+        var persisted: [Int] = []
+        do {
+            _ = try await CloudSummarizerAttemptRunner.run(
+                initialBudget: CloudSummarizerBudget(window: 8_192),
+                window: 8_192,
+                estimatedPromptTokens: 1_000,
+                pricing: nil,
+                state: &state,
+                isConversationLive: { true },
+                persistOutputLimit: { persisted.append($0) },
+                complete: { budget, receipt in
+                    attempts.append(budget.maxTokens)
+                    receipt.record(spent: false)
+                    throw CloudTurnFailure.httpStatus(
+                        code: 400,
+                        summary: "max_tokens too large; context window maximum: 8192"
+                    )
+                }
+            )
+            XCTFail("expected context-window error to throw without budget retry")
+        } catch {
+            // Expected: not an output-budget refusal.
+        }
+        XCTAssertEqual(attempts.count, 1, "context-window refusal must not burn budget retries: \(attempts)")
+        XCTAssertEqual(persisted, [], "context-window size must never be persisted as maxOutput")
+        XCTAssertNil(state.knownOutputLimit)
     }
 
     func testWindowOverridesTolerateThousandsSeparatorsAndPruneCleanly() {

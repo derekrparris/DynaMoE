@@ -175,12 +175,17 @@ nonisolated public enum CloudReasoningProbe {
     /// envelopes that name the field only in `error.param` or Pydantic's
     /// `detail[].loc` count too.
     public static func namesReasoningEffortField(_ body: String) -> Bool {
-        let lower = body.lowercased()
-        if fieldRange(in: lower) != nil { return true }
-        guard let envelope = errorEnvelope(from: body) else { return false }
-        return envelope.locations.contains { location in
-            fieldRange(in: location.lowercased()) != nil
+        if let envelope = reasoningEnvelope(from: body) {
+            if envelope.detailExcludesField { return false }
+            if envelope.locations.contains(where: { fieldRange(in: $0.lowercased()) != nil }) {
+                return true
+            }
+            if envelope.scopedToDetailItems { return true }
+            // JSON envelope without `detail[]`: read `message` (not raw JSON
+            // keys or sibling `param` strings that were already extracted).
+            return fieldRange(in: envelope.message.lowercased()) != nil
         }
+        return fieldRange(in: body.lowercased()) != nil
     }
 
     /// Every spelling of the field name. None is a substring of another, so the
@@ -214,8 +219,18 @@ nonisolated public enum CloudReasoningProbe {
         var code: String?
         var locations: [String]
         var inputs: [String]
+        /// True when `detail[]` items were present and none named
+        /// `reasoning_effort` (all named other fields).
+        var detailExcludesField: Bool = false
+        /// True when `detail[]` items named `reasoning_effort` and were used
+        /// without merging top-level envelope fields.
+        var scopedToDetailItems: Bool = false
     }
 
+    /// Generic envelope parse (all `detail[]` items merged, `code` = first
+    /// code/type). Used by callers that read a specific field's clause out of
+    /// `message` (such as sampling recovery) and by
+    /// `reasoningEnvelope(from:)` as the non-`detail` fallback.
     static func errorEnvelope(from body: String) -> ErrorEnvelope? {
         guard let data = body.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -257,11 +272,115 @@ nonisolated public enum CloudReasoningProbe {
         )
     }
 
-    /// The text refusal parsers read: JSON message strings when the body is a
-    /// JSON envelope, otherwise the body itself.
+    /// Known request-field names that can appear in `detail[].loc` or `param`.
+    private static let otherKnownFieldNames = [
+        "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "top_k", "presence_penalty", "frequency_penalty", "prompt_cache_key",
+        "stream", "stream_options", "messages", "model", "tools", "tool_choice",
+        "response_format", "stop", "n", "user", "seed", "logprobs", "logit_bias",
+        "parallel_tool_calls", "enable_thinking", "thinking"
+    ]
+
+    private static func locationNamesOtherField(_ loc: String) -> Bool {
+        let l = loc.lowercased()
+        guard !l.isEmpty, fieldRange(in: l) == nil else { return false }
+        let parts = l.split(separator: ".").map(String.init)
+        let fieldPart = parts.first(where: {
+            $0 != "body" && $0 != "query" && $0 != "header" && $0 != "path"
+        }) ?? l
+        return otherKnownFieldNames.contains {
+            fieldPart == $0 || fieldPart.hasPrefix($0 + ".") || fieldPart.hasPrefix($0 + "[")
+        }
+    }
+
+    /// Envelope scoped to `reasoning_effort`: when Pydantic `detail[]` items
+    /// name `reasoning_effort` in `loc`, ONLY those items contribute `msg`,
+    /// `type`, `loc`, and `input` (top-level `message`/`code` are not merged
+    /// in). When `detail[]` items name only other fields, returns an envelope
+    /// with `detailExcludesField = true` so reasoning parsers ignore sibling
+    /// errors entirely. Items with no field-identifying `loc` are kept only
+    /// when no item names `reasoning_effort` and they do not name another known
+    /// field.
+    static func reasoningEnvelope(from body: String) -> ErrorEnvelope? {
+        guard let data = body.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        if let detail = object["detail"] as? [[String: Any]], !detail.isEmpty {
+            func locString(_ item: [String: Any]) -> String? {
+                if let loc = item["loc"] as? [Any] {
+                    return loc.map { String(describing: $0) }.joined(separator: ".")
+                }
+                return item["loc"] as? String
+            }
+            let namingField = detail.filter { item in
+                guard let loc = locString(item) else { return false }
+                return fieldRange(in: loc.lowercased()) != nil
+            }
+            let selected: [[String: Any]]
+            if !namingField.isEmpty {
+                selected = namingField
+            } else {
+                selected = detail.filter { item in
+                    guard let loc = locString(item) else { return true }
+                    return !locationNamesOtherField(loc)
+                }
+            }
+            if selected.isEmpty {
+                return ErrorEnvelope(
+                    message: "",
+                    code: nil,
+                    locations: [],
+                    inputs: [],
+                    detailExcludesField: true,
+                    scopedToDetailItems: false
+                )
+            }
+            var messages: [String] = []
+            var codes: [String] = []
+            var locations: [String] = []
+            var inputs: [String] = []
+            for item in selected {
+                if let msg = item["msg"] as? String { messages.append(msg) }
+                if let type = item["type"] as? String { codes.append(type.lowercased()) }
+                if let loc = locString(item) { locations.append(loc) }
+                if let input = item["input"] as? String {
+                    inputs.append(input.lowercased())
+                }
+            }
+            return ErrorEnvelope(
+                message: messages.joined(separator: "; "),
+                code: codes.first,
+                locations: locations,
+                inputs: inputs,
+                detailExcludesField: false,
+                scopedToDetailItems: !namingField.isEmpty
+            )
+        }
+        return errorEnvelope(from: body)
+    }
+
+    /// The text generic refusal parsers read: JSON message strings when the
+    /// body is a JSON envelope, otherwise the body itself.
     static func messageText(from body: String) -> String {
         if let envelope = errorEnvelope(from: body), !envelope.message.isEmpty {
             return envelope.message.lowercased()
+        }
+        return body.lowercased()
+    }
+
+    /// The message text `reasoning_effort` refusal parsers read: scoped to
+    /// `reasoning_effort`'s `detail[]` items when `detail[]` is present, and
+    /// empty when `detail[]` names only other fields.
+    static func reasoningMessageText(from body: String) -> String {
+        if let envelope = reasoningEnvelope(from: body) {
+            if envelope.detailExcludesField { return "" }
+            if !envelope.message.isEmpty {
+                return envelope.message.lowercased()
+            }
+            if envelope.scopedToDetailItems || !envelope.locations.isEmpty {
+                return envelope.locations.joined(separator: "; ").lowercased()
+            }
         }
         return body.lowercased()
     }
@@ -286,7 +405,7 @@ nonisolated public enum CloudReasoningProbe {
         "does", "do", "did", "cannot", "may", "might", "would", "could",
         "got", "received", "instead", "rather", "which", "following",
         "either", "both", "these", "those", "such", "nor", "but", "no",
-        "neither", "models", "endpoint", "endpoints", "all", "any"
+        "neither", "models", "endpoint", "endpoints", "all", "any", "choose", "chose"
     ]
 
     static func isExcludedToken(_ word: String) -> Bool {
@@ -350,8 +469,9 @@ nonisolated public enum CloudReasoningProbe {
         "must be one of", "should be one of", "expected one of", "must be", "should be",
         "input should be", "choose from", "use one of", "use", "expected:", "expected",
         "allowed:", "allowed", "supported:", "options are", "options:", "options",
-        "one of", "only supports", "only support", "only allows", "only allow",
-        "only accepts", "only accept", "accepts", "values are", "here are"
+        "choose", "one of", "only supports", "only support", "only allows", "only allow",
+        "only accepts", "only accept", "accepts", "values are", "here are",
+        "only"
     ]
 
     static func markerRegex(_ marker: String) -> NSRegularExpression? {
@@ -536,13 +656,24 @@ nonisolated public enum CloudReasoningProbe {
     /// `detail[].loc`) is read. Candidates come ONLY from announced list
     /// segments or bounded tails after the field name — never from
     /// `field:`/`value:` trailers — and never include field spellings, type
-    /// words, the sentinel, or the value the refusal just rejected. Requires
-    /// at least two known canonical values so prose is never mistaken for a
-    /// menu; unknown words are kept only when single-quoted inside that list.
+    /// words, the sentinel, or the value the refusal just rejected. Returns
+    /// nil for explicit field-level refusals even when they mention example
+    /// values. Requires at least two known canonical values so prose is never
+    /// mistaken for a menu; unknown words are kept only when single-quoted
+    /// inside that list.
     public static func ladder(fromRefusalBody body: String) -> [String]? {
         guard namesReasoningEffortField(body) else { return nil }
-        let envelope = errorEnvelope(from: body)
-        let message = messageText(from: body)
+        let envelope = reasoningEnvelope(from: body)
+        let message = reasoningMessageText(from: body)
+        // A body that explicitly refuses the FIELD never yields a ladder,
+        // even if it mentions example values for other models.
+        if isExplicitFieldRefusal(
+            message: message,
+            code: envelope?.code,
+            locations: envelope?.locations ?? []
+        ) {
+            return nil
+        }
         let rejected = rejectedValues(message: message, envelope: envelope)
         for (segment, _) in listSegments(in: message, includeFieldTail: true) {
             let parsed = tokens(in: segment)
@@ -560,32 +691,143 @@ nonisolated public enum CloudReasoningProbe {
     /// BEFORE any value heuristic (including `code: "unsupported_value"`,
     /// which SubQ and gateways also attach to field-level refusals).
     /// Scope phrases that can follow `for`/`with` in a FIELD-level refusal
-    /// (`is not supported for this model`, `is invalid for this endpoint`,
-    /// `is not supported for all models`). Any other token after `for`/`with`
-    /// (`for off`, `for 'adaptive'`, `for turbo`) specifies a VALUE.
+    /// (`is not supported for this model`, `is not supported for your model`,
+    /// `is not supported for streaming`, `is not supported with tools`).
+    private static let fieldScopeAfterPrepositionPattern =
+        #"(?:(?:this|these|the|a|an|all|any|current|your|our)\s+(?:models?|endpoints?|providers?|servers?|apis?|deployments?|engines?|families|versions?|accounts?|plans?|tiers?|organizations?|workspaces?)\b|models?\s+(?:with|without|that|which|using)\b|(?:models?|endpoints?|providers?|accounts?|plans?|streaming(?:\s+mode)?|tools?|tool\s+use|function\s+calling|tool\s+calling|chat\s+completions?|completions?|responses\s+api|assistants?|batches|batch\s+api|fine[- ]tuning)\b)"#
+
     /// Value specification after `for`/`with` in `is not supported for X` /
-    /// `is invalid for X`: `value 'high'`, quoted pure-alpha `'off'`, or bare
-    /// pure-alpha `adaptive` (never model ids like `deepseek-v4`).
+    /// `is invalid for X`: `value 'high'`, a quoted token (`'off'`, `'turbo'`),
+    /// or a bare pure-alpha word (`off`, `adaptive`, `turbo`) that is not a
+    /// scope phrase in `fieldScopeAfterPrepositionPattern` (`your model`,
+    /// `streaming`, `tools`, ...). Model ids with digits/hyphens (`deepseek-v4`)
+    /// never match the bare-word branch.
     private static let valueAfterForWithPattern =
         #"(?:value\s*[:=]?\s*['"`]?[a-z]+['"`]?(?![a-z0-9_-])|['"`][a-z]+['"`]|[a-z]+(?![a-z0-9_-]))"#
 
-    private static let fieldScopeAfterPrepositionPattern =
-        #"(?:(?:this|these|the|a|an|all|any|current)\s+(?:models?|endpoints?|providers?|servers?|apis?|deployments?|engines?|families|versions?)\b|(?:models?|endpoints?|providers?)\b)"#
+    /// Explicit value grammar that proves a complaint is about the VALUE sent
+    /// rather than the field itself, even when it sits next to words like
+    /// `is not supported` or `is invalid` (`is not supported, got 'high'`,
+    /// `is invalid. Expected: low, medium`, `is invalid. Only 'low' and
+    /// 'medium' are supported`, `is not supported for off`).
+    private static func hasExplicitValueGrammar(_ lower: String) -> Bool {
+        // Rejection trailers naming what was sent: `got 'high'`, `got: 'high'`,
+        // `(got 'high')`, `[got 'high']`, `received 'high'`.
+        let trailerPattern = #"[,;.(\[\-]\s*(?:got|received)\b|\(\s*(?:got|received)\b|\[\s*(?:got|received)\b|\binput\s+(?:was|is)\s+['"`]?[a-z0-9_-]+"#
+        if lower.range(of: trailerPattern, options: .regularExpression) != nil {
+            return true
+        }
+        // Pydantic `input_value='high'` validator trailer.
+        if lower.range(of: #"input_value\s*[:=]"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Value specification after `for`/`with` (`for off`, `for 'adaptive'`,
+        // `for value 'high'`, `with 'none'`) that is not a scope phrase.
+        // Strip scope prepositional phrases first (`for this model`, `for
+        // models with thinking`, `with tools`) so a `with` INSIDE a scope
+        // phrase (`models with thinking`) is never read as `with <value>`.
+        var strippedScope = lower
+        if let scopeRegex = try? NSRegularExpression(
+            pattern: #"\b(?:for|with)\s+(?:the\s+)?"# + fieldScopeAfterPrepositionPattern
+        ) {
+            let nsRange = NSRange(strippedScope.startIndex..<strippedScope.endIndex, in: strippedScope)
+            strippedScope = scopeRegex.stringByReplacingMatches(
+                in: strippedScope,
+                range: nsRange,
+                withTemplate: " "
+            )
+        }
+        let forWithValue = #"\b(?:for|with)\s+(?:the\s+)?"# + valueAfterForWithPattern
+        if strippedScope.range(of: forWithValue, options: .regularExpression) != nil {
+            return true
+        }
+        // Negated value (`cannot be 'high'`, `must not be 'none'`, `is not
+        // allowed to be 'none'`) — never `cannot be disabled` (thinking-only).
+        let negatedValue = #"(?:cannot|can't|must\s+not|should\s+not)\s+be\s+(?!disabled\b)['"`]?(?:[a-z][a-z0-9_-]*)['"`]?\b|not\s+(?:allowed|permitted)\s+to\s+be\s+['"`]?[a-z]"#
+        if lower.range(of: negatedValue, options: .regularExpression) != nil,
+           !lower.contains("cannot be disabled") && !lower.contains("can't be disabled") {
+            return true
+        }
+        // Value-as-subject: `'high' is not supported` / `'high' is invalid` /
+        // `high is not a valid ...`
+        let valueSubject = #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s*(?:,\s*which\s+)?is\s+(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted|one\s+of)|unsupported|invalid)|(?:none|minimal|low|medium|high|xhigh|max|off|adaptive)\s+is\s+not\s+(?:supported|a\s+valid|valid|allowed)|\bthe\s+value\s+['"`][a-z][a-z0-9_-]*['"`]\s+for\s+(?:reasoning[_ -]?effort)"#
+        if lower.range(of: valueSubject, options: .regularExpression) != nil {
+            return true
+        }
+        // `<field> does not support <value>` (field-first).
+        let fieldDoesNotSupport = #"(?:reasoning[_ -]?effort|reasoningeffort)\s+(?:does\s+not\s+support|doesn't\s+support)\s+"#
+        if lower.range(of: fieldDoesNotSupport, options: .regularExpression) != nil {
+            return true
+        }
+        // `is invalid: high` / `is not supported: high` (colon followed by a
+        // value token, not `:` introducing a list — lists are handled below).
+        let colonValue = #"(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+supported|unsupported|not\s+allowed)\s*[:=]\s*['"`]?(?:none|minimal|low|medium|high|xhigh|max|off|adaptive|turbo)\b"#
+        if lower.range(of: colonValue, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
 
     static func isExplicitFieldRefusal(message: String, code: String?, locations: [String]) -> Bool {
         let lower = message.lowercased()
+        let fieldNamedInMessage = fieldRange(in: lower) != nil
+        let fieldNamedInLocation = locations.contains { fieldRange(in: $0.lowercased()) != nil }
+
+        // Unambiguous schema/parameter refusals win FIRST — even when the
+        // message also mentions example values (`Unsupported parameter:
+        // reasoning_effort (allowed values: low, medium)`). `code` is only
+        // trusted when `reasoning_effort` is named in the message or in
+        // `locations` (never from a sibling `detail[]` item).
+        if (fieldNamedInMessage || fieldNamedInLocation),
+           code == "unsupported_parameter" || code == "unknown_parameter"
+            || code == "extra_forbidden" || code == "unrecognized_request_argument" {
+            return true
+        }
+
+        let paramPhrases = [
+            "unsupported parameter", "unsupported_parameter",
+            "unrecognized request argument", "unrecognized parameter",
+            "unknown parameter", "unknown field", "unexpected field",
+            "extra fields not permitted", "extra_forbidden",
+            "additional properties", "not a valid parameter",
+            "no such parameter"
+        ]
+        if (fieldNamedInMessage || fieldNamedInLocation),
+           paramPhrases.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // `parameter is not supported` / `field is not supported` only when
+        // they refer to the parameter itself, not `<field> is not supported`.
+        if (fieldNamedInMessage || fieldNamedInLocation),
+           lower.range(of: #"\b(?:parameter|field)\s+is\s+not\s+supported\b"#, options: .regularExpression) != nil,
+           lower.range(of: #"(?:parameter|field)\s+['"`]?(?:reasoning[_ -]?effort)"#, options: .regularExpression) != nil
+            || fieldRange(in: lower) == nil {
+            return true
+        }
+
+        // Explicit value grammar beats `strictPattern` / `loosePattern` /
+        // `modelRefusesPattern` (`reasoning_effort is not supported, got
+        // 'high'`, `is invalid. Expected: low, medium`, `is not supported for
+        // off`). Also any parseable accepted-value list proves a value
+        // complaint (computed without calling back into this function).
+        if hasExplicitValueGrammar(lower) {
+            return false
+        }
+
         let hasValueListPhrase = [
             "input should be", "must be one of", "supported values", "supported types",
             "allowed values", "valid values", "accepted values", "available values",
-            "invalid value", "unsupported value", "does not support '", "unexpected reasoning effort"
+            "valid options", "allowed options", "supported options", "options are", "options:",
+            "allowed:", "choose from", "choose low", "choose medium", "choose high",
+            "use low", "use medium", "use high", "use none", "use 'low'", "use 'medium'",
+            "invalid value", "unsupported value", "does not support '", "unexpected reasoning effort",
+            "expected", "only '", "only \""
         ].contains { lower.contains($0) }
 
         // `<field> should be disabled` / `must be disabled` / `must be off`
         // (without a thinking-context phrase like `thinking should be
         // disabled`, and not part of a list like `must be off or low`) tells
-        // the caller to turn reasoning OFF, not to pick another rung. Treating
-        // it as a value complaint would drop the field once, succeed, and
-        // never latch -- paying a 400 + retry on every later turn forever.
+        // the caller to turn reasoning OFF, not to pick another rung.
         if !lower.contains("thinking") {
             for spelling in fieldSpellings {
                 let escaped = NSRegularExpression.escapedPattern(for: spelling)
@@ -596,64 +838,34 @@ nonisolated public enum CloudReasoningProbe {
             }
         }
 
-        // After `for`/`with`, a pure alphabetic word (`off`, `adaptive`,
-        // `turbo`) or a quoted pure alphabetic word (`'off'`) or `value <word>`
-        // specifies a VALUE. A model identifier carrying digits, hyphens,
-        // underscores, dots, or slashes (`deepseek-v4`, `gpt-4o`) or a scope
-        // noun (`this model`, `this endpoint`) is a model/endpoint scope.
         let valueAfterPrepositionGuard =
             #"(?!\s+(?:for|with)\s+(?:the\s+)?(?!"# + fieldScopeAfterPrepositionPattern + #")"# + Self.valueAfterForWithPattern + #")"#
+        // Trailers after `is not supported` / `is invalid` that indicate a
+        // value complaint rather than a bare field refusal: `, got`, `(got`,
+        // `; got`, `[got`, `, expected`, `. expected`, `. must be`, `. only`,
+        // `: 'high'`, `= 'high'`, `to be`.
+        let valueTrailerGuard =
+            #"(?!\s*(?:to\s+be\b|:|=)|\s*[,;.(\[\-]\s*(?:got|received|expected|must|only|use|input|choose|allowed|options)\b|\s+(?:got|received)\b)"#
+
         for spelling in fieldSpellings {
             let escaped = NSRegularExpression.escapedPattern(for: spelling)
-            // `reasoning_effort is not supported` (optionally quoted field
-            // name). Deliberately does NOT allow `='none'` or `'high'` between
-            // the field and `is not supported`, and does NOT match when a
-            // value specification follows (`is not allowed to be 'none'`,
-            // `is not allowed: 'none'`, `is not supported for value 'high'`,
-            // `is not supported for off`, `is not supported for 'adaptive'`):
-            // those are value complaints. Only model/endpoint scope phrases
-            // (`for this model`, `for this endpoint`, `for all models`) keep
-            // `is not supported for ...` field-level.
-            let strictPattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted)\b(?!\s*(?:to\s+be\b|:|=))"# + valueAfterPrepositionGuard
+            let strictPattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted)\b"# + valueTrailerGuard + valueAfterPrepositionGuard
             if lower.range(of: strictPattern, options: .regularExpression) != nil {
                 return true
             }
             if !hasValueListPhrase {
-                let loosePattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:invalid|unrecognized|unknown)\b(?!\s*[:=(]|\s*,?\s*(?:got|received)\b)"# + valueAfterPrepositionGuard
+                let loosePattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:invalid|unrecognized|unknown)\b"# + valueTrailerGuard + valueAfterPrepositionGuard
                 if lower.range(of: loosePattern, options: .regularExpression) != nil {
                     return true
                 }
             }
             // `does not support reasoning_effort` is a field refusal only when
-            // no specific value follows the field name. A quoted token of ANY
-            // spelling (`'off'`, `'adaptive'`, `'turbo'`) or an unquoted word
-            // that is not a preposition/article/scope word (`off`, `adaptive`,
-            // `turbo`) is a value specification, as is `= 'none'` / `: high`.
+            // no specific value or value trailer follows the field name.
             let prepositionOnly = #"(?:for|with|on|in|by|from|to|the|a|an)\b"#
-            let modelRefusesPattern = #"(?:does\s+not\s+support|doesn't\s+support|not\s+support)\s+['"`]?\#(escaped)\b(?!\s*[:=]\s*['"`]?\w|\s+['"`]?(?!\#(prepositionOnly))[a-z0-9_'"-]|\s+(?:for|with)\s+(?:the\s+)?(?!\#(Self.fieldScopeAfterPrepositionPattern))\#(Self.valueAfterForWithPattern))"#
+            let modelRefusesPattern = #"(?:does\s+not\s+support|doesn't\s+support|not\s+support)\s+['"`]?\#(escaped)\b(?!\s*[:=]\s*['"`]?\w|\s*[,;.(\[\-]|\s+['"`]?(?!\#(prepositionOnly))[a-z0-9_'"-]|\s+(?:for|with)\s+(?:the\s+)?(?!\#(Self.fieldScopeAfterPrepositionPattern))\#(Self.valueAfterForWithPattern))"#
             if lower.range(of: modelRefusesPattern, options: .regularExpression) != nil {
                 return true
             }
-        }
-        let fieldNamedInMessage = fieldRange(in: lower) != nil
-        let fieldNamedInLocation = locations.contains { fieldRange(in: $0.lowercased()) != nil }
-        if (fieldNamedInMessage || fieldNamedInLocation), !hasValueListPhrase {
-            let fieldPhrases = [
-                "unsupported parameter", "unsupported_parameter",
-                "unrecognized request argument", "unrecognized parameter",
-                "unknown parameter", "unknown field", "unexpected field",
-                "extra fields not permitted", "extra inputs are not permitted", "extra_forbidden",
-                "additional properties", "not a valid parameter",
-                "no such parameter", "parameter is not supported",
-                "field is not supported"
-            ]
-            if fieldPhrases.contains(where: { lower.contains($0) }) {
-                return true
-            }
-        }
-        if code == "unsupported_parameter" || code == "unknown_parameter"
-            || code == "extra_forbidden" || code == "unrecognized_request_argument" {
-            return true
         }
         return false
     }
@@ -680,19 +892,23 @@ nonisolated public enum CloudReasoningProbe {
     /// body whose accepted-value list parses (`acceptedEfforts`) is a value
     /// complaint by construction -- explicit field wording still wins first.
     public static func refusalIsAboutTheValue(_ body: String) -> Bool {
-        let envelope = errorEnvelope(from: body)
-        let message = messageText(from: body)
+        let envelope = reasoningEnvelope(from: body)
+        if envelope?.detailExcludesField == true { return false }
+        let message = reasoningMessageText(from: body)
         let lowerBody = body.lowercased()
-        if lowerBody.contains(sentinel) || message.contains(sentinel) { return true }
         let locations = envelope?.locations ?? []
-        let fieldNamed = fieldRange(in: message) != nil
-            || fieldRange(in: lowerBody) != nil
-            || locations.contains { fieldRange(in: $0.lowercased()) != nil }
+        let fieldNamed = namesReasoningEffortField(body)
         guard fieldNamed else { return false }
 
+        // Explicit field-refusal wording is checked BEFORE the sentinel
+        // shortcut: a Pydantic `extra_forbidden` item for `reasoning_effort`
+        // carries `input: "__dynamoe_probe__"`, and that input must not turn
+        // a genuine field refusal into `.accepted`.
         if isExplicitFieldRefusal(message: message, code: envelope?.code, locations: locations) {
             return false
         }
+        if lowerBody.contains(sentinel) || message.contains(sentinel) { return true }
+        if hasExplicitValueGrammar(message) { return true }
 
         // A body that names an accepted-value list is complaining about the
         // value sent. `acceptedEfforts` never calls back into this function,
@@ -745,6 +961,8 @@ nonisolated public enum CloudReasoningProbe {
         // the seven canonical words.
         let bareValueWord = #"(?!(?:for|with|on|in|by|from|to|the|a|an|this|these|all|any|models?|endpoints?|providers?|use|using|string|integer|int|bool|boolean|number|float|literal|object|array)\b)(?!reasoning[_ -]?effort\b)['"`]?[a-z][a-z0-9_-]*['"`]?"#
         let valueToken = #"(?:"# + bareEffort + #"|"# + quotedValue + #"|"# + bareValueWord + #")"#
+        let scopeAfterPrep = Self.fieldScopeAfterPrepositionPattern
+        let valueAfterForWithToken = #"(?:the\s+)?(?!"# + scopeAfterPrep + #")"# + valueToken
         let valuePatterns = [
             #"(?:must|should)\s+be\s+(?:one\s+of\s+(?:the\s+following\s+(?:values?\s*)?)?)?(?:either\s+|in\s+)?[:\[]?\s*"# + bareEffort,
             #"expected\s*(?:one\s+of\s*:?|:)\s*"# + bareEffort,
@@ -754,16 +972,18 @@ nonisolated public enum CloudReasoningProbe {
             #"['"`]?"# + effortWords + #"['"`]?(?:,\s*which\s+|\s+)is\s+(?:not\s+supported|unsupported|not\s+(?:a\s+)?valid|invalid|not\s+allowed|not\s+a\s+supported|not\s+one\s+of|not\s+among)\b"#,
             #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`](?:,\s*which\s+|\s+)is\s+(?:not\s+supported|unsupported|not\s+(?:a\s+)?valid|invalid|not\s+allowed|not\s+a\s+supported|not\s+one\s+of|not\s+among)\b"#,
             #"(?:reasoning[_ -]?effort|reasoningeffort)\s+(?:is|are)\s+(?:invalid|unrecognized|unknown)\s*[:=(,]?\s*(?:got\s+|received\s+)?"# + valueToken,
-            #"(?:is|are)\s+(?:not\s+(?:supported|allowed|permitted)|unsupported)\s+(?:for|with)\s+(?:the\s+)?"# + Self.valueAfterForWithPattern,
+            #"(?:is|are)\s+(?:not\s+(?:supported|allowed|permitted)|unsupported)\s+(?:for|with)\s+"# + valueAfterForWithToken,
             #"(?:is|are)\s+not\s+(?:supported|allowed|permitted)\s*[:=]\s*"# + valueToken,
             #"(?:does\s+not\s+support|doesn't\s+support)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s*[:=]?\s*"# + valueToken,
             #"(?:reasoning[_ -]?effort|reasoningeffort)\s+(?:does\s+not\s+support|doesn't\s+support)\s+(?:value\s*[:=]?\s*)?"# + valueToken,
-            #"(?:does\s+not\s+support|doesn't\s+support)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s+(?:for|with)\s+(?:the\s+)?"# + Self.valueAfterForWithPattern,
-            #"(?:is|are)\s+(?:invalid|unrecognized|unknown)\s+(?:for|with)\s+(?:the\s+)?"# + Self.valueAfterForWithPattern,
+            #"(?:does\s+not\s+support|doesn't\s+support)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s+(?:for|with)\s+"# + valueAfterForWithToken,
+            #"(?:is|are)\s+(?:invalid|unrecognized|unknown)\s+(?:for|with)\s+"# + valueAfterForWithToken,
             #"(?:cannot|can't|must\s+not|should\s+not)\s+be\s+"# + valueToken,
             #"(?:is|are)\s+not\s+(?:allowed|permitted)(?:\s+to\s+be|\s*:)\s*"# + valueToken,
             #"not\s+(?:allowed|permitted)\s*:\s*"# + valueToken,
-            #"(?:the\s+)?value\s+(?:of|for)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s+is\s+(?:not\s+(?:a\s+)?valid|invalid|unsupported|not\s+supported)\b"#
+            #"(?:the\s+)?value\s+(?:of|for)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s+is\s+(?:not\s+(?:a\s+)?valid|invalid|unsupported|not\s+supported)\b"#,
+            #"\bthe\s+value\s+['"`][a-z][a-z0-9_-]*['"`]\s+for\s+(?:reasoning[_ -]?effort|reasoningeffort)\s+is\s+(?:not\s+(?:a\s+)?(?:valid|supported)|invalid|unsupported)"#,
+            #"\binput\s+(?:was|is)\s+['"`][a-z][a-z0-9_-]*['"`]"#
         ]
         for pattern in valuePatterns {
             if message.range(of: pattern, options: .regularExpression) != nil { return true }
@@ -866,8 +1086,15 @@ nonisolated public enum CloudReasoningProbe {
     /// Returns nil when the body names no accepted values.
     public static func acceptedEfforts(fromRefusalBody body: String) -> [String]? {
         guard namesReasoningEffortField(body) else { return nil }
-        let envelope = errorEnvelope(from: body)
-        let message = messageText(from: body)
+        let envelope = reasoningEnvelope(from: body)
+        let message = reasoningMessageText(from: body)
+        if isExplicitFieldRefusal(
+            message: message,
+            code: envelope?.code,
+            locations: envelope?.locations ?? []
+        ) {
+            return nil
+        }
         let rejected = rejectedValues(message: message, envelope: envelope)
         for (segment, explicit) in listSegments(in: message, includeFieldTail: true) {
             let parsed = tokens(in: segment)

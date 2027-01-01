@@ -1294,13 +1294,46 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         )
     }
 
-    /// Sampling field names that bound a field-scoped clause: a phrase after
-    /// `top_p` in `"invalid value for temperature: top_p must be 1"` belongs
-    /// to `top_p`, never to `temperature`.
-    private nonisolated static let samplingFieldNames = [
+    /// Regex fragment matching one sampling field's underscore, hyphen, or
+    /// space spelling with word boundaries (`top_p` / `top-p` / `top p`).
+    private nonisolated static func samplingFieldPattern(_ field: String) -> String {
+        let parts = field.lowercased()
+            .split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " })
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+        // `[_ -]?` covers `top_p`, `top-p`, `top p`, and camelCase `topP`
+        // (matched case-insensitively) without matching unrelated words.
+        return #"\b"# + parts.joined(separator: #"[_ -]?"#) + #"\b"#
+    }
+
+    private nonisolated static let otherSamplingFieldStems = [
         "temperature", "top_p", "presence_penalty", "frequency_penalty",
-        "max_tokens", "max_completion_tokens", "reasoning_effort", "reasoning effort"
+        "max_tokens", "max_completion_tokens", "reasoning_effort"
     ]
+
+    private nonisolated static func samplingFieldRegexes(
+        excluding field: String
+    ) -> [NSRegularExpression] {
+        let targetParts = field.lowercased()
+            .split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " })
+            .map(String.init)
+            .joined(separator: "_")
+        return otherSamplingFieldStems.compactMap { stem in
+            guard stem != targetParts else { return nil }
+            return try? NSRegularExpression(
+                pattern: samplingFieldPattern(stem),
+                options: [.caseInsensitive]
+            )
+        }
+    }
+
+    private nonisolated static func targetFieldRegex(
+        _ field: String
+    ) -> NSRegularExpression? {
+        try? NSRegularExpression(
+            pattern: samplingFieldPattern(field),
+            options: [.caseInsensitive]
+        )
+    }
 
     /// Clauses of the error message mentioning `field`: each slice starts at
     /// the sentence boundary before the field (so a complaint placed BEFORE
@@ -1308,31 +1341,27 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// unless another sampling field was mentioned earlier in the same
     /// sentence (its clause owns that prefix instead), and ends at the next
     /// sampling-field mention or segment boundary (`;`, newline, validator
-    /// trailer). A period ends the slice UNLESS the field's own sentence is a
-    /// bare complaint that states no number of its own (`Invalid value for
-    /// temperature. Only 1 is allowed.`, `Invalid temperature value. Must be
-    /// 1.`, `Invalid value for temperature. Expected: 1.`): there the
-    /// following sentences of the same message are included up to the next
-    /// sentence that names a DIFFERENT sampling field or a validator trailer,
-    /// so the fixed value stated in the next sentence is not cut off.
-    /// Scoping keeps `top_p must be 1` inside a temperature error from being
-    /// read as `temperature = 1`.
+    /// trailer). Field mentions are matched in underscore, hyphen, AND space
+    /// spellings (`top_p` / `top-p` / `top p`, `presence_penalty` /
+    /// `presence penalty`, `max_tokens` / `max tokens`), so another field's
+    /// value never leaks into `temperature`.
+    ///
+    /// A period ends the slice UNLESS the sentence is followed by adjacent
+    /// sentences that state a fixed-value/bound rule and name no other
+    /// sampling field (`Invalid value for temperature: 0.6. Only 1 is
+    /// allowed.`, `Invalid value for temperature. Expected: 1.`). Extending
+    /// even when the first sentence echoes the rejected number is safe
+    /// because `samplingRetryValue` excludes both `sentValue` and echoed
+    /// rejected values.
     nonisolated static func samplingFieldSlices(in body: String, field: String) -> [String] {
         let message = CloudReasoningProbe.messageText(from: body)
         let lower = message.lowercased()
-        let fieldLower = field.lowercased()
-        let numberRegex = try? NSRegularExpression(pattern: #"\d"#)
-        func containsDigit(_ text: String) -> Bool {
-            guard let numberRegex else { return false }
-            return numberRegex.firstMatch(
-                in: text,
-                range: NSRange(text.startIndex..<text.endIndex, in: text)
-            ) != nil
-        }
+        let otherFieldRegexes = samplingFieldRegexes(excluding: field)
+        guard let fieldRegex = targetFieldRegex(field) else { return [] }
+
         func isNonDecimalPeriod(_ text: String, at index: String.Index) -> Bool {
             guard text[index] == "." else { return false }
             let next = text.index(after: index)
-            // `..` is a range operator (`0..2`) or ellipsis, never a sentence end.
             if next < text.endIndex && text[next] == "." { return false }
             if index > text.startIndex && text[text.index(before: index)] == "." { return false }
             let prevDigit = index > text.startIndex && text[text.index(before: index)].isNumber
@@ -1347,11 +1376,15 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 options: .regularExpression
             ) != nil
         }
+        func namesOtherField(_ text: String) -> Bool {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            return otherFieldRegexes.contains { $0.firstMatch(in: text, range: range) != nil }
+        }
 
         var slices: [String] = []
-        var search = lower.startIndex
-        while search < lower.endIndex,
-              let found = lower.range(of: fieldLower, range: search..<lower.endIndex) {
+        let fullNSRange = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        for match in fieldRegex.matches(in: lower, range: fullNSRange) {
+            guard let found = Range(match.range, in: lower) else { continue }
             // Walk back to the start of this sentence/clause.
             var scan = found.lowerBound
             while scan > lower.startIndex {
@@ -1363,19 +1396,19 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             }
             let sentenceStart = scan
             let prefix = String(lower[sentenceStart..<found.lowerBound])
-            let prefixNamesOtherField = samplingFieldNames.contains { other in
-                other != fieldLower && prefix.contains(other)
-            }
-            let start = prefixNamesOtherField ? found.lowerBound : sentenceStart
+            let start = namesOtherField(prefix) ? found.lowerBound : sentenceStart
 
             var end = lower.endIndex
-            // Stop at the next mention of a DIFFERENT sampling field.
-            for other in samplingFieldNames where other != fieldLower {
-                if let nextOther = lower.range(of: other, range: found.upperBound..<lower.endIndex),
-                   nextOther.lowerBound < end {
-                    end = nextOther.lowerBound
+            // Stop at the next mention of a DIFFERENT sampling field in any spelling.
+            let afterFieldNS = NSRange(found.upperBound..<lower.endIndex, in: lower)
+            for regex in otherFieldRegexes {
+                if let nextOther = regex.firstMatch(in: lower, range: afterFieldNS),
+                   let r = Range(nextOther.range, in: lower),
+                   r.lowerBound < end {
+                    end = r.lowerBound
                 }
             }
+
             // First find the end of the field's own sentence/segment.
             var ownSentenceEnd = end
             var index = found.upperBound
@@ -1389,21 +1422,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 index = lower.index(after: index)
             }
 
-            let ownSentence = String(lower[start..<ownSentenceEnd])
-            // A bare complaint with no number in its own sentence (`Invalid
-            // value for temperature`, `Invalid temperature value`) may state
-            // the fixed value in the next sentence (`Only 1 is allowed.`).
-            // Extend across adjacent sentences that do not name another
-            // sampling field and do not carry validator trailers.
             let endedAtPeriod = ownSentenceEnd < lower.endIndex
                 && lower[ownSentenceEnd] == "."
-            if !containsDigit(ownSentence), endedAtPeriod {
+            if endedAtPeriod {
                 var extendedEnd = ownSentenceEnd
                 var cursor = ownSentenceEnd
                 while cursor < lower.endIndex {
-                    // Advance past the sentence period, closing quotes, and
-                    // whitespace (never across `;` or newlines, which separate
-                    // independent validator segments).
+                    // Advance past sentence periods, closing quotes, and
+                    // whitespace (never across `;` or newlines).
                     while cursor < lower.endIndex {
                         let ch = lower[cursor]
                         if ch == "." || ch.isWhitespace || ch == "\"" || ch == "'" {
@@ -1413,10 +1439,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         }
                     }
                     guard cursor < lower.endIndex else { break }
-                    // Find the end of this next sentence.
                     var nextEnd = lower.endIndex
                     var scanNext = cursor
-                    var nextHasOtherField = false
                     while scanNext < lower.endIndex {
                         let ch = lower[scanNext]
                         if ch == ";" || ch == "\n" || isNonDecimalPeriod(lower, at: scanNext)
@@ -1427,16 +1451,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         scanNext = lower.index(after: scanNext)
                     }
                     let nextSentence = String(lower[cursor..<nextEnd])
-                    for other in samplingFieldNames where other != fieldLower {
-                        if nextSentence.contains(other) {
-                            nextHasOtherField = true
-                            break
-                        }
-                    }
-                    if nextHasOtherField { break }
-                    // Only fold in a sentence that states a fixed-value or
-                    // bound rule (`Only 1 is allowed`, `Must be 1`,
-                    // `Expected: 1`), never an unrelated trailing sentence.
+                    if namesOtherField(nextSentence) { break }
                     let ruleMarkers = [
                         "only", "must", "should", "expected", "fixed", "allow",
                         "support", "permit", "require", "equal", "cannot", "can't",
@@ -1451,7 +1466,6 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 end = ownSentenceEnd
             }
             slices.append(String(lower[start..<end]))
-            search = found.upperBound
         }
         return slices
     }
@@ -1512,18 +1526,24 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         in body: String,
         field: String
     ) -> Bool {
-        let fieldLower = field.lowercased()
+        guard let regex = targetFieldRegex(field) else { return false }
         if let envelope = CloudReasoningProbe.errorEnvelope(from: body) {
-            return envelope.locations.contains { $0.lowercased().contains(fieldLower) }
+            return envelope.locations.contains { loc in
+                let range = NSRange(loc.startIndex..<loc.endIndex, in: loc)
+                return regex.firstMatch(in: loc, range: range) != nil
+            }
         }
-        return body.lowercased().contains(fieldLower)
+        let lower = body.lowercased()
+        let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        return regex.firstMatch(in: lower, range: range) != nil
     }
 
     /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
     /// `fixed at 1`, `must be 0`, `should be 1`, `should equal 0.95`,
-    /// `expected 1`, `expected: 1`, `expected temperature to be 1`,
-    /// `must be set to 1`, `top_p=0.95`), or nil when no fixed value is stated
-    /// (caller then omits the field on its one retry).
+    /// `can only be 1`, `must only be 1`, `required to be 1`, `expected 1`,
+    /// `expected: 1`, `expected temperature to be 1`, `must be set to 1`,
+    /// `top_p=0.95`), or nil when no fixed value is stated (caller then omits
+    /// the field on its one retry).
     ///
     /// A bound (`must be 1.5 or less`, `less than or equal to 2`, `greater than
     /// or equal to 0.5`, `at most 10`, `between 0 and 2`, `cannot exceed 1`,
@@ -1542,30 +1562,37 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         if slices.isEmpty,
            samplingFieldNamedInLocation(in: body, field: field) {
             // Envelope where `param`/`loc` names the field and the message
-            // only states the fixed value (`only 1 is allowed`). Read the
-            // whole message only when it does not mention a DIFFERENT sampling
-            // field, whose clause would own it.
+            // only states the fixed value (`only 1 is allowed`, `Must be 1.`).
+            // Read the message only when it does not mention a DIFFERENT
+            // sampling field, and split at sentence/segment boundaries so a
+            // trailing period (`Must be 1.`) never sticks to the number.
             let message = CloudReasoningProbe.messageText(from: body)
-            let namesOtherField = samplingFieldNames.contains {
-                $0 != field.lowercased() && message.contains($0)
+            let otherRegexes = samplingFieldRegexes(excluding: field)
+            let msgNS = NSRange(message.startIndex..<message.endIndex, in: message)
+            let namesOtherField = otherRegexes.contains {
+                $0.firstMatch(in: message, range: msgNS) != nil
             }
             if !namesOtherField, !message.isEmpty {
-                slices = [message]
+                slices = CloudTurnFailure.nonDecimalClauses(in: message)
+                    .map {
+                        $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n.\"'"))
+                    }
+                    .filter { !$0.isEmpty }
             }
         }
-        let number = #"(?<![\d.])(-?(?:\d+(?:\.\d+)?|\.\d+))(?![\d.])"#
-        let escapedField = NSRegularExpression.escapedPattern(for: field.lowercased())
+        let number = #"(?<![\d.])(-?(?:\d+(?:\.\d+)?|\.\d+))(?!\d|\.\d)"#
+        let fieldPat = samplingFieldPattern(field)
         // A number sitting in the rejected-value position (`Invalid value:
         // 0.6 for temperature`, `temperature: 0.6 is not supported`,
         // `input_value: 0.6`) is the value that was REFUSED, never the fixed
         // value to retry with -- even when `sentValue` was nil or differs.
         let rejectedEchoPatterns = [
             #"(?:invalid|unsupported)\s+value\s*:\s*[`"']?"# + number,
-            #"(?:invalid|unsupported)\s+value\s+for\s+"# + escapedField + #"\s*[:=]\s*[`"']?"# + number,
-            #"(?:invalid|unsupported)\s+"# + escapedField + #"\s*[:=]\s*[`"']?"# + number,
+            #"(?:invalid|unsupported)\s+value\s+for\s+"# + fieldPat + #"\s*[:=]\s*[`"']?"# + number,
+            #"(?:invalid|unsupported)\s+"# + fieldPat + #"\s*[:=]\s*[`"']?"# + number,
             #"input_value\s*[:=]\s*[`"']?"# + number,
             #"\b(?:got|received)\s*[:=]?\s*[`"']?"# + number,
-            escapedField + #"\s*[:=]\s*[`"']?"# + number + #"\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#
+            fieldPat + #"\s*[:=]\s*[`"']?"# + number + #"\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#
         ]
         var echoedValues: [Double] = []
         for slice in slices {
@@ -1582,14 +1609,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         let patterns = [
             #"fixed\s+(?:at|to)\s*[`"']?"# + number,
             #"\b(?:is|are)\s+equal\s+to\s*[`"']?"# + number,
-            #"(?:must|should)\s+(?:be\s+(?:(?:equal|set)\s+to\s*)?|equal(?:\s+to)?\s*)[`"']?"# + number,
+            #"(?:must|should)\s+(?:only\s+)?(?:be\s+(?:(?:exactly\s+)|(?:equal|set)\s+to\s*)?|equal(?:\s+to)?\s*)[`"']?"# + number,
+            #"(?:can|could)\s+only\s+be\s*[`"']?"# + number,
+            #"(?:is\s+)?required\s+to\s+be\s*[`"']?"# + number,
             #"\bset\s+to\s*[`"']?"# + number,
-            #"only\s+"# + escapedField + #"\s+[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
+            #"only\s+"# + fieldPat + #"\s+[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+(?:supports?\s+|allows?\s+)?[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+[`"']?"# + number,
-            #"\bexpected\s+"# + escapedField + #"\s+to\s+be\s*[`"']?"# + number,
+            #"\bexpected\s+"# + fieldPat + #"\s+to\s+be\s*[`"']?"# + number,
             #"\bexpected\s*(?:to\s+be\s*|:\s*|\s+)[`"']?"# + number,
-            escapedField + #"\s*[=:]\s*[`"']?"# + number
+            fieldPat + #"\s*[=:]\s*[`"']?"# + number
         ]
         for slice in slices {
             let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
@@ -1700,9 +1729,15 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// `shouldRetryWithoutReasoningEffort` for why the retry stays generous.
     nonisolated static func recordsReasoningRefusal(body: String) -> Bool {
         let lower = body.lowercased()
-        guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
-        guard !CloudReasoningProbe.refusalIsAboutTheValue(lower) else { return false }
-        return !reportsTransientCondition(lower)
+        guard CloudReasoningProbe.namesReasoningEffortField(body) else { return false }
+        guard !CloudReasoningProbe.refusalIsAboutTheValue(body) else { return false }
+        // Transient markers are checked against the reasoning-scoped message
+        // (plus the raw body only when no `detail[]` scoped the error), so a
+        // sibling `max_tokens` error saying "try again" cannot mask a real
+        // `extra_forbidden` refusal of `reasoning_effort`.
+        let scopedMessage = CloudReasoningProbe.reasoningMessageText(from: body)
+        let transientSource = scopedMessage.isEmpty ? lower : scopedMessage
+        return !reportsTransientCondition(transientSource)
     }
 
     /// Whether a body reports a condition that clears by itself. Both retry
@@ -2004,6 +2039,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 // `errorBodyParseLimit` (64 KB) and consumes the rest to return
                 // the connection.
                 let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: apiKey)
+                // Explicit field refusals are checked BEFORE ladder parsing:
+                // a gateway that says "unsupported parameter: reasoning_effort
+                // (allowed values for other models: low, medium)" refuses the
+                // field, and must never persist a `.probe` ladder or clear a
+                // real refusal. `ladder(fromRefusalBody:)` also guards itself.
+                if Self.recordsReasoningRefusal(body: parserBody) {
+                    return .refused
+                }
                 if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: parserBody) {
                     return .ladder(ladder)
                 }
@@ -2027,9 +2070,6 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     // earlier refusal in place for a model the endpoint had
                     // just accepted.
                     return .accepted
-                }
-                if Self.recordsReasoningRefusal(body: parserBody) {
-                    return .refused
                 }
                 if CloudReasoningProbe.namesReasoningEffortField(parserBody) {
                     return .stopProbing

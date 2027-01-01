@@ -191,7 +191,10 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                    code == 400 || code == 422,
                    let recovery = CloudContextPolicy.replyBudgetRecovery(
                        afterRejectionOf: activeBudget,
-                       body: summary
+                       // Full redacted body (up to 64 KB) from the receipt:
+                       // `summary` is capped at 240 characters for display,
+                       // and a provider-named cap past that cut would be lost.
+                       body: receipt.errorBody ?? summary
                    ) {
                     didRetryWithSmallerOutputBudget = true
                     activeBudget = recovery.budget

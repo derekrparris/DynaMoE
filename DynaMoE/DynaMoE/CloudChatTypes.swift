@@ -1158,7 +1158,9 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
     /// counts here rather than as an overflow: lowering the reply budget is
     /// what can make it fit, and a prompt that is genuinely too long will
     /// still be over the window on the retry, where the overflow path gets
-    /// its turn.
+    /// its turn. A body that only bounds the CONTEXT window or context length
+    /// ("context length must be between 1 and 32768 tokens") is NOT an output
+    /// budget refusal: its numbers describe the window, never an output cap.
     public nonisolated static func indicatesOutputBudgetRejection(_ summary: String) -> Bool {
         let lower = summary.lowercased()
         let namesBudget = lower.contains("max_tokens")
@@ -1172,14 +1174,95 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
             || lower.contains("output limit")
             || lower.contains("max output")
             || lower.contains("maximum output")
+            || lower.contains("completion token")
         let namesField = lower.contains("max_tokens") || lower.contains("max_completion_tokens")
         if indicatesContextOverflow(lower), !namesOutputCap, !namesField { return false }
+
+        // Context-window / context-length bounds are not output caps unless
+        // the body either names an output cap explicitly or bounds
+        // `max_tokens` directly in a clause that is not about context length.
+        let namesContext = lower.contains("context length")
+            || lower.contains("context window")
+            || lower.contains("context_length")
+            || lower.contains("context range")
+        if namesContext, !namesOutputCap, !hasDirectMaxTokensBound(lower) {
+            return false
+        }
+
         let overLimitMarkers = [
             "too large", "too long", "too high", "exceed", "greater than",
             "less than", "at most", "up to", "valid range", "range", "between",
             "maximum", "max ", "limit", "≤", "<=", ">"
         ]
         return overLimitMarkers.contains { lower.contains($0) }
+    }
+
+    /// Whether `lower` bounds `max_tokens` / `max_completion_tokens` directly
+    /// by a number in a sentence/segment that is not about context length or
+    /// context window (so lowering the reply budget is justified).
+    private nonisolated static func hasDirectMaxTokensBound(_ lower: String) -> Bool {
+        let boundPattern = #"(?:max_tokens|max_completion_tokens)[^.;\n]{0,60}?(?:<=|≥|≤|>|<|at\s+most|up\s+to|less\s+than\s+\d|between\s+\d|range\s*\[\s*\d|limit\s+of\s+\d|maximum\s*:?\s*\d|max\s*:?\s*\d|too\s+large\s*:?\s*\d)"#
+        guard let regex = try? NSRegularExpression(pattern: boundPattern) else { return false }
+        let fullRange = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        for match in regex.matches(in: lower, range: fullRange) {
+            guard let r = Range(match.range, in: lower) else { continue }
+            // Inspect the whole sentence/segment around the match (including
+            // a trailing `(context window)` label after the number).
+            var start = r.lowerBound
+            while start > lower.startIndex {
+                let prev = lower.index(before: start)
+                if lower[prev] == ";" || lower[prev] == "\n" || lower[prev] == "." { break }
+                start = prev
+            }
+            var end = r.upperBound
+            while end < lower.endIndex {
+                let ch = lower[end]
+                if ch == ";" || ch == "\n" || ch == "." { break }
+                end = lower.index(after: end)
+            }
+            let sentence = String(lower[start..<end])
+            let namesContext = sentence.contains("context length")
+                || sentence.contains("context window")
+                || sentence.contains("context_length")
+                || sentence.contains("context range")
+            let namesOutput = sentence.contains("output token")
+                || sentence.contains("max output")
+                || sentence.contains("maximum output")
+                || sentence.contains("output limit")
+            if namesContext && !namesOutput { continue }
+            return true
+        }
+        return false
+    }
+
+    /// Splits `text` at `;`, newlines, and non-decimal periods (`1.5` and `..`
+    /// stay inside their clause).
+    nonisolated static func nonDecimalClauses(in text: String) -> [String] {
+        var clauses: [String] = []
+        var current = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == ";" || ch == "\n" {
+                clauses.append(current)
+                current = ""
+            } else if ch == "." {
+                let next = text.index(after: index)
+                let prevDigit = index > text.startIndex && text[text.index(before: index)].isNumber
+                let nextDigit = next < text.endIndex && text[next].isNumber
+                if !(prevDigit && nextDigit) {
+                    clauses.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                current.append(ch)
+            }
+            index = text.index(after: index)
+        }
+        clauses.append(current)
+        return clauses
     }
 
     /// Whether a provider's 400/422 body is complaining about the image content

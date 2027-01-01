@@ -1153,6 +1153,18 @@ final class CloudProfileAddressingTests: XCTestCase {
             ),
             "a context window is not an output cap"
         )
+        XCTAssertNil(
+            CloudContextPolicy.publishedOutputLimit(
+                in: "max_tokens exceeds the limit of 8192 (context window)"
+            ),
+            "a context-window limit is never persisted as an output cap"
+        )
+        XCTAssertNil(
+            CloudContextPolicy.publishedOutputLimit(
+                in: "max_tokens too large; context window maximum: 8192"
+            ),
+            "context window maximum: N is not an output cap"
+        )
 
         XCTAssertTrue(
             CloudContextPolicy.recordObservedOutputLimit(
