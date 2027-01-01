@@ -1464,6 +1464,48 @@ public nonisolated enum CloudContextPolicy {
         return ReplyBudgetRecovery(budget: budget, publishedLimit: named)
     }
 
+    /// A lower summarizer budget after a provider refused `max_tokens`, or nil
+    /// when the body is not an output-budget refusal or no smaller budget fits.
+    ///
+    /// Summarizer budgets are not `ReplyBudget` values: they are sized from the
+    /// chunk (with a reasoning-aware floor and ceiling) rather than from the
+    /// user's Max Output Tokens setting, so they cannot borrow
+    /// `replyBudgetRecovery`'s 20%-of-window ceiling. The retry instead lowers
+    /// to the cap the provider named, or halves the current budget down to at
+    /// most `minimumSummaryResponseTokens` when no number was named, and keeps
+    /// the result inside the window's quarter-window share and any known
+    /// output limit. `publishedLimit` is the cap the provider named, for
+    /// `recordObservedOutputLimit`.
+    public static func summaryBudgetRecovery(
+        afterRejectionOf currentMaxTokens: Int,
+        window: Int?,
+        outputLimit: Int?,
+        body: String
+    ) -> (maxTokens: Int, publishedLimit: Int?)? {
+        guard CloudTurnFailure.indicatesOutputBudgetRejection(body),
+              currentMaxTokens > 1 else { return nil }
+        let named = publishedOutputLimit(in: body).flatMap {
+            $0 < currentMaxTokens ? $0 : nil
+        }
+        let fallback = max(1, min(currentMaxTokens / 2, minimumSummaryResponseTokens))
+        var requested = min(named ?? fallback, currentMaxTokens - 1)
+        if let window, window >= minimumPlausibleWindow {
+            let room = Double(window) * 0.25
+            if room.isFinite, room < Double(Int.max) {
+                requested = min(requested, Int(room))
+            }
+        }
+        let limits = [outputLimit, named]
+            .compactMap { $0 }
+            .filter { $0 >= minimumPlausibleOutputLimit }
+        if let tightest = limits.min() {
+            requested = min(requested, tightest)
+        }
+        requested = max(1, requested)
+        guard requested >= 1, requested < currentMaxTokens else { return nil }
+        return (requested, named)
+    }
+
     /// The output-token cap a provider's rejection names, if it names one.
     ///
     /// Only called after `CloudTurnFailure.indicatesOutputBudgetRejection`
@@ -1655,36 +1697,60 @@ public nonisolated enum CloudContextPolicy {
         return min(base, cappedRemaining)
     }
 
-    /// Output ceiling for a single summarizer pass. Most gateways cap
-    /// `max_tokens` at 8–32k and answer 400 above it; the cap's job is avoiding
-    /// summary truncation without triggering an impossible-length refusal on
-    /// 1M-window models.
-    public static let maximumSummaryResponseTokens = 8_000
+    /// Output ceiling for a single summarizer pass.
+    ///
+    /// Reasoning tokens share `max_tokens` with the visible summary on
+    /// reasoning-first models (SubQ Savant, Kimi), so an 8k ceiling was spent
+    /// on reasoning alone and returned `content: null` with
+    /// `finish_reason: "length"`. 65,536 gives long reasoning plus a detailed
+    /// digest room on large windows; gateways that cap lower answer 400 and
+    /// are handled by `summaryBudgetRecovery` (and `outputLimit` up front).
+    public static let maximumSummaryResponseTokens = 65_536
+
+    /// Output floor for a single summarizer pass.
+    ///
+    /// SubQ's own guidance is `max_tokens` above 16,000 for reasoning models;
+    /// below that, default/high reasoning effort can consume the whole budget
+    /// before writing any `content`.
+    public static let minimumSummaryResponseTokens = 16_384
 
     /// Tokens one summarizer pass may write.
     ///
-    /// Scales from 2,000 up to `maximumSummaryResponseTokens` (10% of the
-    /// chunk's estimated tokens, bounded by a quarter of the window for small
-    /// models and by the output ceiling for large ones).
+    /// Scales from `minimumSummaryResponseTokens` up to
+    /// `maximumSummaryResponseTokens` (20% of the chunk's estimated provider
+    /// tokens, bounded by a quarter of the window for small models and by the
+    /// model's published `maxOutput` limit when known). Tiny hand-typed
+    /// windows still get at least 1 token rather than 0 or a negative number.
     ///
     /// `max_tokens` is in provider tokens, so the chunk's size is converted
-    /// through the same `promptScale` the chunk budget was sized with: a tenth
-    /// of the raw estimate is a tenth of the provider's chunk only at a neutral
-    /// calibration.
+    /// through the same `promptScale` the chunk budget was sized with. At 20%
+    /// of the chunk, a 1M-token window asks for the full 65,536 ceiling while
+    /// 128k–200k windows land on the 16,384 reasoning floor.
     public static func summaryResponseTokens(
         window: Int?,
-        calibration: CloudContextCalibration = CloudContextCalibration()
+        calibration: CloudContextCalibration = CloudContextCalibration(),
+        outputLimit: Int? = nil
     ) -> Int {
         let chunkTokens = chunkCharacterBudget(window: window, calibration: calibration) / 4
         let providerChunkTokens = calibration.scaledPromptEstimate(chunkTokens)
-        let proportion = min(maximumSummaryResponseTokens, max(2_000, providerChunkTokens / 10))
-        guard let window, window >= minimumPlausibleWindow else { return proportion }
-        // The window is hand-typed, so the conversion is guarded the way
-        // `usagePercent`'s is: a value at or above `Int.max` is a units mistake,
-        // and the proportion is the smaller answer either way.
-        let room = Double(window) * 0.25
-        guard room.isFinite, room < Double(Int.max) else { return proportion }
-        return min(proportion, Int(room))
+        let proportion = min(
+            maximumSummaryResponseTokens,
+            max(minimumSummaryResponseTokens, providerChunkTokens / 5)
+        )
+        var result = proportion
+        if let window, window >= minimumPlausibleWindow {
+            // The window is hand-typed, so the conversion is guarded the way
+            // `usagePercent`'s is: a value at or above `Int.max` is a units
+            // mistake, and the proportion is the smaller answer either way.
+            let room = Double(window) * 0.25
+            if room.isFinite, room < Double(Int.max) {
+                result = min(result, Int(room))
+            }
+        }
+        if let outputLimit, outputLimit >= minimumPlausibleOutputLimit {
+            result = min(result, outputLimit)
+        }
+        return max(1, result)
     }
 }
 
@@ -1958,12 +2024,24 @@ public nonisolated struct CloudSummarizerBudget: Equatable, Sendable {
 
     public init(
         window: Int?,
-        calibration: CloudContextCalibration = CloudContextCalibration()
+        calibration: CloudContextCalibration = CloudContextCalibration(),
+        outputLimit: Int? = nil
     ) {
         self.maxTokens = CloudContextPolicy.summaryResponseTokens(
             window: window,
-            calibration: calibration
+            calibration: calibration,
+            outputLimit: outputLimit
         )
+    }
+
+    private init(maxTokens: Int) {
+        self.maxTokens = max(1, maxTokens)
+    }
+
+    /// A budget carrying a reduced `maxTokens` after the provider refused the
+    /// window-derived one, keeping every other property of this budget type.
+    public func withMaxTokens(_ newValue: Int) -> CloudSummarizerBudget {
+        CloudSummarizerBudget(maxTokens: newValue)
     }
 }
 
@@ -2232,14 +2310,19 @@ public nonisolated enum CloudCompactionFailure: Equatable, Error, Sendable {
 /// cannot be reached from a test.
 public nonisolated enum CloudCompactionGate {
     public static func refusal(for completion: CloudTextCompletion) -> CloudCompactionFailure? {
-        if completion.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .emptySummary
-        }
+        // Checked BEFORE emptiness: a reasoning model that spends its whole
+        // `max_tokens` on reasoning returns `content: ""` with
+        // `finish_reason: "length"`. That is a truncated pass, not an empty
+        // answer, and the operator-facing notice must say so.
+        //
         // The ALLOWLIST (`finishedCleanly`), not "not `length`": an unknown
         // reason is exactly what a dialect spelling `MAX_TOKENS` or a
         // provider-side `content_filter` stop looks like, and either one
         // committed here would delete messages the summary never covered.
         guard completion.finishedCleanly else { return .truncatedSummary }
+        if completion.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .emptySummary
+        }
         return nil
     }
 }

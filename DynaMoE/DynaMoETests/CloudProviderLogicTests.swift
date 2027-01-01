@@ -3903,9 +3903,10 @@ final class CloudContextPolicyTests: XCTestCase {
             CloudContextPolicy.chunkCharacterBudget(window: Int.max / 2),
             8_000_000
         )
-        // The reply budget is bounded by `maximumSummaryResponseTokens` so
-        // gateways that cap `max_tokens` at 8–32k do not answer 400 on 1M-window
-        // models, while absurd windows cannot trap the quarter-window guard.
+        // The reply budget is bounded by `maximumSummaryResponseTokens` (65,536)
+        // while absurd windows cannot trap the quarter-window guard; gateways
+        // with a lower `max_tokens` cap are handled by the one-time budget
+        // recovery rather than by capping every model at 8k.
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: Int.max),
             CloudContextPolicy.maximumSummaryResponseTokens
@@ -3915,10 +3916,19 @@ final class CloudContextPolicyTests: XCTestCase {
     }
 
     func testTheSummarizerBudgetScalesWithTheChunkAndRespectsTheOutputCeiling() {
-        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: nil), 2_000)
+        XCTAssertEqual(CloudContextPolicy.maximumSummaryResponseTokens, 65_536)
+        XCTAssertEqual(CloudContextPolicy.minimumSummaryResponseTokens, 16_384)
+        // Unrecorded window: the 16,384 reasoning floor (SubQ recommends >16,000).
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: nil), 16_384)
+        // Small windows are bounded by a quarter of the window so the prompt
+        // still has room; 25% of 2,000 is 500 and of 32,000 is 8,000.
         XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 2_000), 500)
-        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 32_000), 2_000)
-        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 200_000), 6_600)
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 32_000), 8_000)
+        // 128k and 200k windows have 32k / 50k of quarter-window room, and the
+        // 16,384 floor binds below that (20% of the chunk is ~8.4k / 13.2k).
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 128_000), 16_384)
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 200_000), 16_384)
+        // 1M windows: 20% of the chunk exceeds the 65,536 ceiling.
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 1_000_000),
             CloudContextPolicy.maximumSummaryResponseTokens
@@ -3927,6 +3937,16 @@ final class CloudContextPolicyTests: XCTestCase {
             CloudContextPolicy.summaryResponseTokens(window: 1_048_576),
             CloudContextPolicy.maximumSummaryResponseTokens
         )
+        // A published output limit tighter than the formula binds even on a
+        // 1M-window model.
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 1_000_000, outputLimit: 8_192),
+            8_192
+        )
+        // Sub-plausible windows are treated as unrecorded; a tiny plausible
+        // window never yields 0 or a negative `max_tokens`.
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 1), 16_384)
+        XCTAssertEqual(CloudContextPolicy.summaryResponseTokens(window: 1_024), 256)
     }
 
     func testTheChunkBudgetIsSizedInProviderTokensNotRawCharacters() {
@@ -4003,34 +4023,134 @@ final class CloudContextPolicyTests: XCTestCase {
     }
 
     func testTheSummarizerReplyCapIsInProviderTokens() {
-        // `max_tokens` is in provider tokens, so a tenth of the chunk is a
-        // tenth of the PROVIDER chunk: 161,375 characters = 40,343 raw tokens
-        // = 42,239 provider tokens, a tenth of which is 4,223.
+        // `max_tokens` is in provider tokens. On a 128k window the chunk's
+        // provider-token estimate is ~42k whether calibrated (161,375 chars =
+        // 40,343 raw tokens = 42,239 provider tokens) or neutral (42,240), and
+        // 20% of either (~8.4k) sits below the 16,384 reasoning floor.
         let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 128_000, calibration: late),
-            4_223
+            16_384
         )
-        // Neutral is the old answer: 168,960 / 4 = 42,240 raw, a tenth = 4,224.
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 128_000),
-            4_224
+            16_384
         )
-        // The 2,000-token floor still applies on a small window.
+        // A small window's quarter-window cap (8,000 on 32k) still binds below
+        // the 16,384 floor so the prompt keeps its room.
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 32_000, calibration: late),
-            2_000
+            8_000
         )
-        // The budget type carries the calibration through, so a caller cannot
-        // build one from the window alone and get the raw answer.
+        // The budget type carries the calibration and output limit through.
         XCTAssertEqual(
             CloudSummarizerBudget(window: 128_000, calibration: late).maxTokens,
-            4_223
+            16_384
         )
         XCTAssertEqual(
             CloudSummarizerBudget(window: 128_000).maxTokens,
-            4_224
+            16_384
         )
+
+        // Calibration still scales `providerChunkTokens / 5` above the floor
+        // and below the ceiling: on a 4M window with a learned scale of 0.08,
+        // the chunk budget is capped at 8,000,000 characters (2,000,000 raw
+        // tokens) = 160,000 provider tokens, and a fifth of that is 32,000 —
+        // whereas neutral calibration on the same window hits 65,536.
+        let lowScale = CloudContextCalibration(promptScale: 0.08, samples: 2)
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 4_000_000, calibration: lowScale),
+            32_000
+        )
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 4_000_000),
+            CloudContextPolicy.maximumSummaryResponseTokens
+        )
+        let scaledBudget = CloudSummarizerBudget(window: 4_000_000, calibration: lowScale)
+        XCTAssertEqual(scaledBudget.maxTokens, 32_000)
+        XCTAssertEqual(
+            CloudSummarizerBudget(window: 4_000_000, calibration: lowScale, outputLimit: 20_000).maxTokens,
+            20_000,
+            "a published output limit below the scaled budget binds"
+        )
+        XCTAssertEqual(scaledBudget.withMaxTokens(8_192).maxTokens, 8_192)
+        XCTAssertEqual(scaledBudget.withMaxTokens(0).maxTokens, 1)
+    }
+
+    func testSummaryBudgetRecoveryLowersOnceAndOnlyForOutputCapRefusals() {
+        // Named cap: the provider's number is used for the retry and returned
+        // as `publishedLimit` so the caller can persist it.
+        let named = CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 65_536,
+            window: 200_000,
+            outputLimit: nil,
+            body: "max_tokens: 65536 > 32768"
+        )
+        XCTAssertEqual(named?.maxTokens, 32_768)
+        XCTAssertEqual(named?.publishedLimit, 32_768)
+
+        // A named cap larger than the window's quarter-window share is still
+        // bounded by the window for the retry, while the published cap itself
+        // is what gets recorded.
+        let windowBounded = CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 16_384,
+            window: 32_000,
+            outputLimit: nil,
+            body: "max_tokens: 16384 > 12000"
+        )
+        XCTAssertEqual(windowBounded?.maxTokens, 8_000)
+        XCTAssertEqual(windowBounded?.publishedLimit, 12_000)
+
+        // Unnamed refusal: min(current / 2, minimumSummaryResponseTokens).
+        let unnamedLarge = CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 65_536,
+            window: nil,
+            outputLimit: nil,
+            body: "Invalid 'max_tokens': integer too large"
+        )
+        XCTAssertEqual(unnamedLarge?.maxTokens, 16_384)
+        XCTAssertNil(unnamedLarge?.publishedLimit)
+
+        let unnamedFloor = CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 16_384,
+            window: nil,
+            outputLimit: nil,
+            body: "Invalid 'max_tokens': integer too large"
+        )
+        XCTAssertEqual(unnamedFloor?.maxTokens, 8_192)
+        XCTAssertNil(unnamedFloor?.publishedLimit)
+
+        // A known output limit also bounds the fallback retry.
+        let limited = CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 65_536,
+            window: nil,
+            outputLimit: 8_192,
+            body: "Invalid 'max_tokens': integer too large"
+        )
+        XCTAssertEqual(limited?.maxTokens, 8_192)
+
+        // Degenerate budgets and non-budget 400s never earn a retry.
+        XCTAssertNil(CloudContextPolicy.summaryBudgetRecovery(
+            afterRejectionOf: 1,
+            window: nil,
+            outputLimit: nil,
+            body: "Invalid 'max_tokens': integer too large"
+        ))
+        for body in [
+            "temperature must be 1",
+            "context_length_exceeded ... reduce the length of the messages",
+            "max_tokens must be a positive integer"
+        ] {
+            XCTAssertNil(
+                CloudContextPolicy.summaryBudgetRecovery(
+                    afterRejectionOf: 65_536,
+                    window: 200_000,
+                    outputLimit: nil,
+                    body: body
+                ),
+                body
+            )
+        }
     }
 
     func testWindowOverridesTolerateThousandsSeparatorsAndPruneCleanly() {
@@ -4666,11 +4786,42 @@ final class CloudCompactionFailureTests: XCTestCase {
             .truncatedSummary,
             "a provider-side filter also stops before the text covered the chunk"
         )
+        // Reasoning models that spend the whole budget on reasoning return
+        // EMPTY content with `finish_reason: "length"` (or `"MAX_TOKENS"`).
+        // That is truncation, not an empty answer, and must report as such.
+        for reason in ["length", "LENGTH", "max_tokens", "MAX_TOKENS", "content_filter"] {
+            XCTAssertEqual(
+                CloudCompactionGate.refusal(for: CloudTextCompletion(
+                    text: "", usage: nil, finishReason: reason
+                )),
+                .truncatedSummary,
+                "empty text with finish_reason \(reason) is a non-clean stop"
+            )
+        }
+        XCTAssertEqual(
+            CloudCompactionGate.refusal(for: CloudTextCompletion(
+                text: "   ", usage: nil, finishReason: "length"
+            )),
+            .truncatedSummary
+        )
         XCTAssertEqual(
             CloudCompactionGate.refusal(for: CloudTextCompletion(
                 text: "   ", usage: nil, finishReason: "stop"
             )),
             .emptySummary
+        )
+        XCTAssertEqual(
+            CloudCompactionGate.refusal(for: CloudTextCompletion(
+                text: "", usage: nil, finishReason: "stop"
+            )),
+            .emptySummary
+        )
+        XCTAssertEqual(
+            CloudCompactionGate.refusal(for: CloudTextCompletion(
+                text: "", usage: nil, finishReason: nil
+            )),
+            .emptySummary,
+            "empty text on a clean [DONE] stop with no finish_reason is still emptySummary"
         )
         XCTAssertNil(CloudCompactionGate.refusal(for: CloudTextCompletion(
             text: "the conversation so far", usage: nil, finishReason: "stop"
@@ -4857,19 +5008,21 @@ final class CloudTextCompletionTests: XCTestCase {
         // The cap is pinned by `summaryResponseTokens`' own case, but that case
         // cannot see whether the caller passed it. A budget the type can only
         // build from a window, carried onto the wire here, closes the gap: a
-        // constant at the summarizer call site no longer compiles.
+        // constant at the summarizer call site no longer compiles. The same
+        // applies to temperature 1 (SubQ Savant refuses 0) and the default
+        // `reasoning_effort: "high"`.
         final class ParamsBox: @unchecked Sendable {
             private let lock = NSLock()
-            private var maxTokens: Int?
-            func record(_ params: CloudChatGenerationParams) {
+            private var params: [CloudChatGenerationParams] = []
+            func record(_ value: CloudChatGenerationParams) {
                 lock.lock()
-                maxTokens = params.maxTokens
+                params.append(value)
                 lock.unlock()
             }
-            var recordedMaxTokens: Int? {
+            var recorded: [CloudChatGenerationParams] {
                 lock.lock()
                 defer { lock.unlock() }
-                return maxTokens
+                return params
             }
         }
         let box = ParamsBox()
@@ -4890,15 +5043,58 @@ final class CloudTextCompletionTests: XCTestCase {
             }
         )
         let budget = CloudSummarizerBudget(window: 200_000)
-        XCTAssertEqual(budget.maxTokens, 6_600)
+        XCTAssertEqual(budget.maxTokens, 16_384)
         _ = try await client.completeText(
             model: "m",
             systemPrompt: "summarize",
             userPrompt: "the chunk",
             budget: budget,
-            sessionKey: nil
+            sessionKey: "session-1"
         )
-        XCTAssertEqual(box.recordedMaxTokens, 6_600)
+        XCTAssertEqual(box.recorded.count, 1)
+        XCTAssertEqual(box.recorded.first?.maxTokens, 16_384)
+        XCTAssertEqual(box.recorded.first?.temperature, 1)
+        XCTAssertEqual(box.recorded.first?.reasoningEffort, "high")
+        XCTAssertEqual(box.recorded.first?.reasoningEffortFromOverride, false)
+        XCTAssertEqual(box.recorded.first?.sessionKey, "session-1")
+
+        // Passing `reasoningEffort: nil` explicitly omits the field.
+        _ = try await client.completeText(
+            model: "m",
+            systemPrompt: "summarize",
+            userPrompt: "the chunk",
+            budget: budget,
+            sessionKey: nil,
+            reasoningEffort: nil
+        )
+        XCTAssertEqual(box.recorded.count, 2)
+        XCTAssertNil(box.recorded.last?.reasoningEffort)
+        XCTAssertEqual(box.recorded.last?.temperature, 1)
+        XCTAssertEqual(box.recorded.last?.maxTokens, 16_384)
+    }
+
+    func testThinkingDeltasAreNeverIncludedInTheSummaryText() async throws {
+        // SubQ's reasoning channel is an opaque encrypted `rt1.…` blob and
+        // Fireworks' reasoning trace is chain-of-thought: neither is the
+        // summary. `completeText` must collect only `.contentDelta` (and the
+        // terminal result's text), never `.thinkingDelta`.
+        let client = client { continuation in
+            continuation.yield(.started)
+            continuation.yield(.thinkingDelta("rt1.1.encryptedblob"))
+            continuation.yield(.thinkingDelta(" more private reasoning"))
+            continuation.yield(.contentDelta("summary"))
+            continuation.yield(.finished(CloudTurnResult(
+                text: "summary",
+                thinking: "rt1.1.encryptedblob more private reasoning",
+                finishReason: "stop",
+                usage: nil
+            )))
+            continuation.finish()
+        }
+        let completion = try await complete(client)
+        XCTAssertEqual(completion.text, "summary")
+        XCTAssertFalse(completion.text.contains("rt1."))
+        XCTAssertNil(CloudCompactionGate.refusal(for: completion))
     }
 
     func testAFinishedStreamReturnsItsTextUsageAndReason() async throws {
@@ -5103,6 +5299,194 @@ final class CloudTextCompletionTests: XCTestCase {
         } catch {
             XCTFail("unexpected error: \(error)")
         }
+    }
+
+    // MARK: Wire-level summarizer requests through OpenAICloudChatService
+
+    override func setUp() {
+        super.setUp()
+        CloudStubURLProtocol.status = 200
+        CloudStubURLProtocol.body = Data()
+        CloudStubURLProtocol.responses = []
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.affinityHeaders = []
+        CloudStubURLProtocol.sessionIdHeaders = []
+        CloudStubURLProtocol.onRequest = nil
+    }
+
+    override func tearDown() {
+        CloudStubURLProtocol.status = 200
+        CloudStubURLProtocol.body = Data()
+        CloudStubURLProtocol.responses = []
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.affinityHeaders = []
+        CloudStubURLProtocol.sessionIdHeaders = []
+        CloudStubURLProtocol.onRequest = nil
+        super.tearDown()
+    }
+
+    private func transportClient(
+        host: String,
+        reasoningMemory: CloudReasoningMemory = CloudReasoningMemory(),
+        providerId: String? = nil
+    ) -> CloudChatClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudStubURLProtocol.self]
+        let base = "https://\(host)/v1"
+        let service = OpenAICloudChatService(
+            chatURL: URL(string: "\(base)/chat/completions")!,
+            modelsURL: URL(string: "\(base)/models")!,
+            apiKey: "sk-test-key",
+            requestTimeout: 5,
+            session: URLSession(configuration: configuration),
+            // Off so affinity/cache-key retries cannot consume scripted replies.
+            cacheHints: .none,
+            cacheHintMemory: CloudCacheHintMemory(),
+            reasoningMemory: reasoningMemory,
+            providerId: providerId
+        )
+        return CloudChatClient(
+            provider: CloudProvider(
+                id: providerId ?? "transport-test",
+                displayName: "Transport Test",
+                openAIBaseURL: URL(string: base)!
+            ),
+            flavor: .openAI,
+            service: service
+        )
+    }
+
+    private func sentJSON(_ index: Int) throws -> [String: Any] {
+        XCTAssertLessThan(index, CloudStubURLProtocol.requestBodies.count)
+        let data = CloudStubURLProtocol.requestBodies[index]
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testWireRequestCarriesTemperatureOneHighEffortAndBudgetAndDoesNotRetryMaxTokens() async throws {
+        // `completeText` itself does NOT retry `max_tokens` (that one-time
+        // recovery lives in `ContentView.runSummarizerPass`). This pins the
+        // wire shape it sends and that a `max_tokens` 400 surfaces straight
+        // back to the caller with `spentRequest == false` on the receipt.
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":{"message":"max_tokens too large: 65536 > 32768","code":"unsupported_value"}}"#.utf8))
+        ]
+        let client = transportClient(host: "summarizer-wire-\(UUID().uuidString).test")
+        let budget = CloudSummarizerBudget(window: 1_000_000)
+        XCTAssertEqual(budget.maxTokens, 65_536)
+        let receipt = CloudTurnReceipt()
+        do {
+            _ = try await client.completeText(
+                model: "subq-savant-latest",
+                systemPrompt: "summarize",
+                userPrompt: "the chunk",
+                budget: budget,
+                sessionKey: nil,
+                receipt: receipt
+            )
+            XCTFail("expected the max_tokens 400 to be thrown")
+        } catch let failure as CloudTurnFailure {
+            guard case .httpStatus(let code, let summary) = failure else {
+                return XCTFail("unexpected failure: \(failure)")
+            }
+            XCTAssertEqual(code, 400)
+            // The recovery policy `runSummarizerPass` applies to this failure:
+            let recovery = CloudContextPolicy.summaryBudgetRecovery(
+                afterRejectionOf: budget.maxTokens,
+                window: 1_000_000,
+                outputLimit: nil,
+                body: summary
+            )
+            XCTAssertEqual(recovery?.maxTokens, 32_768)
+            XCTAssertEqual(recovery?.publishedLimit, 32_768)
+        }
+
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 1, "completeText must not retry max_tokens itself")
+        XCTAssertEqual(receipt.spentRequest, false, "a 400 refusal is unbilled")
+        let body = try sentJSON(0)
+        XCTAssertEqual(body["temperature"] as? Double, 1)
+        XCTAssertEqual(body["reasoning_effort"] as? String, "high")
+        XCTAssertEqual(body["max_tokens"] as? Int, 65_536)
+    }
+
+    func testReasoningEffortRefusalRetriesWithoutItAndTruncatedEmptyContentIsRefusedAsTruncated() async throws {
+        // Script:
+        // 1. 400 naming `reasoning_effort` -> streamTurn retries once without it.
+        // 2. 200 SSE whose reasoning consumes the whole budget: reasoning_content
+        //    deltas, empty content, finish_reason "length", [DONE].
+        // `completeText` must return text == "" and finishReason == "length",
+        // and `CloudCompactionGate` must classify it `.truncatedSummary`.
+        let sse = Data(
+            """
+            data: {"choices":[{"delta":{"reasoning_content":"rt1.1.encryptedblob"}}]}
+
+            data: {"choices":[{"delta":{"reasoning_content":"more reasoning"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+            data: [DONE]
+
+
+            """.utf8
+        )
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":{"message":"reasoning_effort is not supported for this model","code":"unsupported_parameter"}}"#.utf8)),
+            (200, sse)
+        ]
+        let host = "summarizer-effort-\(UUID().uuidString).test"
+        let providerId = "summarizer-effort-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let client = transportClient(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+
+        let budget = CloudSummarizerBudget(window: 128_000)
+        XCTAssertEqual(budget.maxTokens, 16_384)
+        let completion = try await client.completeText(
+            model: "m",
+            systemPrompt: "summarize",
+            userPrompt: "the chunk",
+            budget: budget,
+            sessionKey: nil
+        )
+        XCTAssertEqual(completion.text, "")
+        XCTAssertEqual(completion.finishReason, "length")
+        XCTAssertEqual(CloudCompactionGate.refusal(for: completion), .truncatedSummary)
+        XCTAssertFalse(CloudCompactionFailure.truncatedSummary.isRetryableOnNextStep)
+
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, "one reasoning_effort refusal, one retry")
+        let first = try sentJSON(0)
+        XCTAssertEqual(first["temperature"] as? Double, 1)
+        XCTAssertEqual(first["reasoning_effort"] as? String, "high")
+        XCTAssertEqual(first["max_tokens"] as? Int, 16_384)
+
+        let second = try sentJSON(1)
+        XCTAssertEqual(second["temperature"] as? Double, 1)
+        XCTAssertNil(second["reasoning_effort"], "the retry omits the refused reasoning_effort field")
+        XCTAssertEqual(second["max_tokens"] as? Int, 16_384)
+
+        // The refusal latched in `CloudReasoningMemory` (and durably in
+        // `CloudReasoningPolicy` because it is not value-related), so a later
+        // summarizer pass omits `reasoning_effort` up front without a 400.
+        XCTAssertFalse(memory.acceptsReasoningEffort(
+            endpoint: "https://\(host)/v1/chat/completions",
+            model: "m"
+        ))
+        XCTAssertTrue(CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"))
+
+        CloudStubURLProtocol.responses = [(200, sse)]
+        let secondCompletion = try await client.completeText(
+            model: "m",
+            systemPrompt: "summarize",
+            userPrompt: "the chunk",
+            budget: budget,
+            sessionKey: nil
+        )
+        XCTAssertEqual(secondCompletion.finishReason, "length")
+        XCTAssertEqual(CloudCompactionGate.refusal(for: secondCompletion), .truncatedSummary)
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 3, "no extra reasoning_effort refusal round trip")
+        XCTAssertNil(try sentJSON(2)["reasoning_effort"])
     }
 }
 

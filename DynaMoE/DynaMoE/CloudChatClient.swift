@@ -1761,7 +1761,15 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
     /// This exists for compaction: the summary has to come from the model the
     /// conversation is actually using, because the on-device system model is
     /// not guaranteed to exist and a user's cloud-only Mac had no working
-    /// `/compact` at all. No tools, no agent loop, temperature 0.
+    /// `/compact` at all. No tools, no agent loop, temperature 1 (SubQ Savant
+    /// rejects any temperature other than 1 with 400 `unsupported_value`, and
+    /// OpenAI-compatible providers accept 1), and `reasoning_effort` defaulting
+    /// to `"high"` so reasoning-first models do not run at a higher default
+    /// effort and spend the whole output budget on reasoning. Pass
+    /// `reasoningEffort: nil` to omit the field. `reasoningEffortFromOverride`
+    /// stays false so `CloudReasoningMemory` and `streamTurn`'s refusal retry
+    /// govern the field: a latched refusal suppresses it up front, and a fresh
+    /// 400/422 naming `reasoning_effort` drops it once and retries.
     ///
     /// The result carries the provider's usage block as well as the text: a
     /// summarizer pass is a billed request like any other, and dropping its
@@ -1786,6 +1794,7 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
         userPrompt: String,
         budget: CloudSummarizerBudget,
         sessionKey: String?,
+        reasoningEffort: String? = "high",
         receipt: CloudTurnReceipt? = nil
     ) async throws -> CloudTextCompletion {
         var messages: [CloudChatMessage] = []
@@ -1794,9 +1803,11 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
         }
         messages.append(CloudChatMessage(role: "user", content: userPrompt))
         let params = CloudChatGenerationParams(
-            temperature: 0,
+            temperature: 1,
             maxTokens: budget.maxTokens,
-            sessionKey: sessionKey
+            sessionKey: sessionKey,
+            reasoningEffort: reasoningEffort,
+            reasoningEffortFromOverride: false
         )
         var text = ""
         var usage: CloudUsage?

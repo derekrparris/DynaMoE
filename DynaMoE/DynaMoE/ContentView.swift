@@ -5736,7 +5736,19 @@ struct ContentView: View {
             providerId: provider.id,
             modelId: providerModelId
         )
-        let summarizerBudget = CloudSummarizerBudget(window: window, calibration: calibration)
+        // A published `maxOutput` cap bounds `max_tokens` up front; without it
+        // a reasoning-sized budget can exceed a gateway's output ceiling and
+        // draw a 400 before the summary starts.
+        let outputLimit = CloudContextPolicy.observedLimit(
+            forModelId: providerModelId,
+            providerId: provider.id
+        )?.maxOutput
+        var knownOutputLimit = outputLimit
+        let summarizerBudget = CloudSummarizerBudget(
+            window: window,
+            calibration: calibration,
+            outputLimit: outputLimit
+        )
         var mergedSummary = sessions[startIdx].rollingSummary
         var mergedRecap = sessions[startIdx].recentWorkDigest
         let reservingInstructions = summaryInstructions.count >= recapInstructions.count
@@ -5841,9 +5853,10 @@ struct ContentView: View {
                 throw CloudCompactionFailure.conversationUnavailable
             }
         }
-        // Runs one summarizer request and settles its billing from `passReceipt`
-        // so a cancelled or interrupted pass neither charges an unsent/4xx
-        // refusal nor drops usage that raced cancellation.
+        // Runs one summarizer pass and settles its billing from each attempt's
+        // receipt so a cancelled or interrupted pass neither charges an
+        // unsent/4xx refusal nor drops usage that raced cancellation. A 400/422
+        // refusing `max_tokens` earns ONE lower-budget retry on a fresh receipt.
         func runSummarizerPass(system: String, prompt: String) async throws -> CloudTextCompletion {
             // Checked BEFORE the request: a Stop that arrived while the history
             // was being chunked must not spend one more billed summarizer pass.
@@ -5858,41 +5871,102 @@ struct ContentView: View {
                 system: system,
                 messages: [CloudChatMessage(role: "user", content: prompt)]
             )
-            let passReceipt = CloudTurnReceipt()
-            let completion: CloudTextCompletion
-            do {
-                completion = try await client.completeText(
-                    model: providerModelId,
-                    systemPrompt: system,
-                    userPrompt: prompt,
-                    budget: summarizerBudget,
-                    sessionKey: sessionKey,
-                    receipt: passReceipt
-                )
-            } catch {
-                if let recorded = passReceipt.result {
-                    chargeInterruptedRequest(
-                        estimatedPromptTokens: estimatedPromptTokens,
-                        reportedUsage: recorded.usage,
-                        generatedText: recorded.text
+            // Rebuilt from `knownOutputLimit` so a cap learned during an earlier
+            // pass in this same compaction bounds later passes up front.
+            var currentBudget = CloudSummarizerBudget(
+                window: window,
+                calibration: calibration,
+                outputLimit: knownOutputLimit
+            )
+            for attempt in 0..<2 {
+                // A fresh receipt per attempt: attempt 1's `spent: false` must
+                // never mask attempt 2's billing (or vice versa).
+                let passReceipt = CloudTurnReceipt()
+                do {
+                    let completion = try await client.completeText(
+                        model: providerModelId,
+                        systemPrompt: system,
+                        userPrompt: prompt,
+                        budget: currentBudget,
+                        sessionKey: sessionKey,
+                        reasoningEffort: "high",
+                        receipt: passReceipt
                     )
-                } else {
-                    // The receipt preserves pre-send/4xx classifications even
-                    // when `CancellationError` swallowed the failure event.
-                    let spent = passReceipt.failure?.spentRequest
-                        ?? passReceipt.spentRequest
-                        ?? CloudTurnFailure.spentRequest(for: error)
-                    if spent {
-                        chargeInterruptedRequest(
-                            estimatedPromptTokens: estimatedPromptTokens,
-                            reportedUsage: nil
+                    charge(completion, estimatedPromptTokens: estimatedPromptTokens)
+                    return completion
+                } catch {
+                    var recovery: (maxTokens: Int, publishedLimit: Int?)?
+                    if attempt == 0,
+                       let failure = error as? CloudTurnFailure,
+                       case .httpStatus(let code, let summary) = failure,
+                       code == 400 || code == 422 {
+                        recovery = CloudContextPolicy.summaryBudgetRecovery(
+                            afterRejectionOf: currentBudget.maxTokens,
+                            window: window,
+                            outputLimit: knownOutputLimit,
+                            body: summary
                         )
                     }
+                    if let recovery {
+                        // A 400/422 sets `spent: false` on the receipt, so the
+                        // refused attempt is unbilled and is not charged. Guard
+                        // on that anyway: an unexpected billed classification
+                        // is settled through the interrupted-request path
+                        // before retrying so the retry cannot hide its spend.
+                        if passReceipt.spentRequest == true || passReceipt.result != nil {
+                            if let recorded = passReceipt.result {
+                                chargeInterruptedRequest(
+                                    estimatedPromptTokens: estimatedPromptTokens,
+                                    reportedUsage: recorded.usage,
+                                    generatedText: recorded.text
+                                )
+                            } else {
+                                chargeInterruptedRequest(
+                                    estimatedPromptTokens: estimatedPromptTokens,
+                                    reportedUsage: nil
+                                )
+                            }
+                        }
+                        if let published = recovery.publishedLimit {
+                            CloudContextPolicy.recordObservedOutputLimit(
+                                published,
+                                forModelId: providerModelId,
+                                providerId: provider.id
+                            )
+                            knownOutputLimit = min(knownOutputLimit ?? published, published)
+                        }
+                        currentBudget = currentBudget.withMaxTokens(recovery.maxTokens)
+                        // The refused round trip suspended; Stop or deletion
+                        // may have arrived while it was in flight.
+                        try Task.checkCancellation()
+                        try requireLiveConversation()
+                        continue
+                    }
+                    if let recorded = passReceipt.result {
+                        chargeInterruptedRequest(
+                            estimatedPromptTokens: estimatedPromptTokens,
+                            reportedUsage: recorded.usage,
+                            generatedText: recorded.text
+                        )
+                    } else {
+                        // The receipt preserves pre-send/4xx classifications even
+                        // when `CancellationError` swallowed the failure event.
+                        let spent = passReceipt.failure?.spentRequest
+                            ?? passReceipt.spentRequest
+                            ?? CloudTurnFailure.spentRequest(for: error)
+                        if spent {
+                            chargeInterruptedRequest(
+                                estimatedPromptTokens: estimatedPromptTokens,
+                                reportedUsage: nil
+                            )
+                        }
+                    }
+                    throw error
                 }
-                throw error
             }
-            charge(completion, estimatedPromptTokens: estimatedPromptTokens)
-            return completion
+            throw CloudTurnFailure.invalidResponse(
+                "The summarizer pass ended without producing a completion."
+            )
         }
         // One summarizer pass that may replace messages. A summary cut off at
         // the output limit is refused rather than committed: the messages it
