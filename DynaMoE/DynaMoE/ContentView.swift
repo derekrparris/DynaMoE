@@ -249,8 +249,8 @@ struct ContentView: View {
     /// Keyed by `TurnIdentity.agentTurnId` (the operator turn's identity, which
     /// every step of one run shares and every fresh send replaces), NOT by
     /// session UUID: a failed or stopped run's count can never leak into a later
-    /// send, and `pruneLocalTurnState` drops entries no live identity
-    /// references.
+    /// send, and `pruneLocalTurnState` drops entries no live turn record or
+    /// park references (`TurnStore.liveSessionIds`).
     @State private var localPreflightCounts: [UUID: Int] = [:]
     /// The assistant placeholder each in-flight local pre-flight owns, so
     /// cancelling a pre-flight never clears a newer turn's bubble.
@@ -6908,9 +6908,11 @@ struct ContentView: View {
 
     /// Pure body of `renderLocalWeightsPrompt`: renders `historyMessages` for
     /// `session` with the caller's resolved turn settings. Static and
-    /// nonisolated so tests can drive the REAL renderer (including hidden
-    /// `isPromptOnly` relay rows) without a window or a loaded model.
-    nonisolated static func renderLocalWeightsPrompt(
+    /// `@MainActor` (inheriting `ContentView`'s isolation, like the formatters
+    /// and `CompletionEngine.shared` it reads) so tests can drive the REAL
+    /// renderer (including hidden `isPromptOnly` relay rows) without a window
+    /// or a loaded model and without MainActor-isolation warnings.
+    static func renderLocalWeightsPrompt(
         session: ChatSession,
         historyMessages: [ChatMessage],
         sessionMode: AgentMode,
@@ -6929,7 +6931,6 @@ struct ContentView: View {
         nemoChonkEffortLevel: NemoChonkEffort?,
         promptDialect: DeepSeekV41PromptDialect
     ) -> (prompt: String, images: [TurnImage]) {
-        let currentSessionId = session.id
         // The system prompt the turn was admitted with. A fresh send passes
         // the window's own value; a continuation re-rendered after a
         // compaction passes the turn's snapshot, so a profile change in

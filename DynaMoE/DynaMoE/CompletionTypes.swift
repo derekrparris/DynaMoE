@@ -373,15 +373,28 @@ internal struct TurnFailure: Sendable {
                 tokensGenerated: 0
             )
         }
-        let promptLength: (prompt: Int, limit: Int)? = {
-            if case let .promptTooLong(p, l)? = error as? DeepSeekV41TurnError { return (p, l) }
-            if case let .promptTooLong(p, l)? = error as? NemoChonkTurnError { return (p, l) }
-            if case let .promptTooLong(p, l)? = error as? Inkling2TurnError { return (p, l) }
+        // DeepSeek's runner refuses `prompt > limit - 2` (it reserves one
+        // position past the prompt so the decode loop can generate at least
+        // one token: `cap = limit - prompt - 1`). Name that reserved position
+        // in the refusal so `prompt = limit - 1` does not read as "needs
+        // fewer positions than provisioned". NemoChonk and Inkling refuse
+        // `prompt > limit` in their runners (their launch preflight reserves
+        // the last position, not the runner itself).
+        let promptLength: (prompt: Int, limit: Int, reservesLastPosition: Bool)? = {
+            if case let .promptTooLong(p, l)? = error as? DeepSeekV41TurnError {
+                return (p, l, true)
+            }
+            if case let .promptTooLong(p, l)? = error as? NemoChonkTurnError { return (p, l, false) }
+            if case let .promptTooLong(p, l)? = error as? Inkling2TurnError { return (p, l, false) }
             return nil
         }()
         if let promptLength {
+            let reservationClause = promptLength.reservesLastPosition
+                ? " and one position is reserved past the prompt for the first sampled token"
+                : ""
             let message = "⚠️ \(familyLabel) needs \(promptLength.prompt) positions for this prompt "
-                + "but its cache was provisioned for \(promptLength.limit) positions."
+                + "but its cache was provisioned for \(promptLength.limit) positions"
+                + "\(reservationClause)."
                 + CompletionLaunchError.localPromptTooLongRemedy()
             return TurnFailure(
                 kind: .promptTooLong, message: message, cancelled: false, tokensGenerated: 0

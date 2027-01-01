@@ -3756,7 +3756,7 @@ tree: **76 test classes + the 2 targeted `DynaMoETests` Gemma cases, 1,089 passe
   are stored in a hidden `isPromptOnly` user row that `renderLocalWeightsPrompt` renders into the base prompt,
   and were also recorded in `localTurnRelayReports`. `LocalPromptContinuation.reportsNotAlreadyPresent` now
   checks BOTH the rendered base prompt and the step's continuation suffix before re-attaching recorded
-  reports. `ContentView.renderLocalWeightsPrompt` delegates to a pure `nonisolated static` body and
+  reports. `ContentView.renderLocalWeightsPrompt` delegates to a pure `@MainActor static` body and
   `ContentView.rebuiltLocalPreflightPrompt` is the single rebuild composition `handleLocalContextPreflight`
   calls, so tests drive the real renderer and rebuild rule rather than a mock. `localPreflightSnapshot`
   also excludes `isPromptOnly` rows from the compaction cut (they are carried forward verbatim by
@@ -3793,7 +3793,9 @@ tree: **76 test classes + the 2 targeted `DynaMoETests` Gemma cases, 1,089 passe
 
 **Verification (round 6).** `xcodebuild build-for-testing` (arm64, `-parallel-testing-enabled NO`,
 `-derivedDataPath /tmp/dd_pr155_rev6_clean`) → `** TEST BUILD SUCCEEDED **`, 0 errors, 1,623 `: warning:`
-lines (incremental build; no warnings in any new or modified helper, and no new warning category).
+lines (incremental build; 1,622 strict `file:line:col: warning:` lines). Note: round 6's `nonisolated`
+renderer did add 33 warnings inside `renderLocalWeightsPrompt` (32 actor-isolation + 1 unused
+`currentSessionId`), which the seventh review caught and round 7 removed — see below.
 `Tools/plan_lint.py`: **0 findings** on both plans. `test-without-building` with three-part
 `-only-testing:DynaMoETests/<Class>` identifiers (and three-part `Class/case` for the live cases),
 `-parallel-testing-enabled NO`, per-case lines and `Selected tests` summaries both checked:
@@ -3807,6 +3809,42 @@ afterwards). `testTheServerAdvertisesWhatTheLoadedCheckpointCanDo` printed
 `"id":"DeepSeek-V4.1-Flash-1017"`, `"context_length":1048576`, `"max_prompt_tokens":262144`,
 `"vision_max_prompt_tokens":262144`.
 
+
+### PR #155 seventh review pass (at `ff4b5fd` review)
+
+`DynaMoETests/PR155Round7ReviewTests.swift` (2 classes, 3 cases) pins the seventh round's fixes:
+
+- **`renderLocalWeightsPrompt` is `@MainActor` again — zero new warnings.** Round 6's `nonisolated static`
+  body produced 33 new compiler warnings (24 `[#ActorIsolatedCall]`, 8 MainActor-isolation warnings on
+  `CompletionEngine.shared` / `isNanbeige43Model`, and 1 `[#NoUsage]` on the unused `currentSessionId`).
+  Dropping `nonisolated` (both production callers and the tests are already `@MainActor`) and deleting
+  `let currentSessionId = session.id` removes all 33 without changing a single rendered byte. The
+  `localPreflightCounts` doc comment now also states the real pruning rule (`TurnStore.liveSessionIds`,
+  i.e. live turn records or parks, not `identities`).
+  (`RenderLocalWeightsPromptIsolationRound7Tests.testMainActorStaticRendererStillRendersRealPromptAndRebuild`.)
+- **DeepSeek runner `promptTooLong` explains the reserved position.** `TurnFailure.fromRunnerError` now
+  appends " and one position is reserved past the prompt for the first sampled token" for
+  `DeepSeekV41TurnError.promptTooLong` (whose runner refuses `prompt > limit - 2`), so a boundary refusal
+  at `prompt = limit - 1` no longer reads as "needs fewer positions than provisioned". NemoChonk and
+  Inkling 2 runner refusals are unchanged because their runners accept `prompt == limit` (their launch
+  preflight, not the runner, reserves the last position). Wire mapping (`400` + `context_length_exceeded`)
+  and persistent transcript trace are unchanged.
+  (`DeepSeekRunnerRefusalMessageRound7Tests.testDeepSeekBoundaryRefusalExplainsReservedPosition` and
+  `testOtherFamilyRunnerRefusalsDoNotClaimAReservedPosition`.)
+
+**Verification (round 7).** `xcodebuild build-for-testing` (arm64, `-parallel-testing-enabled NO`,
+`-derivedDataPath /tmp/dd_pr155_rev6_clean`) → `** TEST BUILD SUCCEEDED **`, 0 errors, **1,589 strict
+`file:line:col: warning:` lines** (1,590 `: warning:` substring lines). Normalized `(file, message)`
+comparison: **+0 / −33 vs `ff4b5fd`** (1,622 strict) and **+0 / −0 vs `8a6259a`** (1,589 strict).
+Zero warnings in `renderLocalWeightsPrompt` or the new test file. `Tools/plan_lint.py`: **0 findings** on both plans.
+`test-without-building` with three-part `-only-testing:DynaMoETests/<Class>` identifiers (and
+`Class/case` for targeted and live cases), `-parallel-testing-enabled NO`, per-case lines and
+`Selected tests` summaries both checked: **96 test classes with executed cases / 1,213 unique cases —
+1,200 passed, 13 skipped (opt-in real-checkpoint / live-cloud gates in `CloudAgentBackendLogicTests`,
+`NemoChonkEngineTests` and `NemoChonkToolTurnTests`), 0 failures**. That includes all 35 PR #155 review
+test classes (96 cases, all passed) and 3 live `DeepSeekV41PublishedTurnTests` route cases run with
+`/tmp/dynamoe_dsv41_real_turn` against the real DeepSeek V4.1 checkpoint (all 3 passed, marker removed
+afterwards).
 
 ## 5. Verification commands
 
