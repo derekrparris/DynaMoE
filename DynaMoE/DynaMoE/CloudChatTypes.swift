@@ -896,7 +896,8 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
     }
 
     /// Records the untruncated redacted error body for parser callers. Pass
-    /// nil to clear it (e.g. when a later attempt succeeds).
+    /// nil to clear it (e.g. when a later attempt succeeds). Call after
+    /// `record(failure:)` so the failure does not clear it again.
     func record(errorBody body: String?) {
         lock.lock()
         lastErrorBody = body
@@ -927,11 +928,14 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
     }
 
     /// Records a classified failure. `spentRequest` is the same distinction
-    /// the event carries, so the receipt and the event cannot disagree.
+    /// the event carries, so the receipt and the event cannot disagree. A
+    /// stale error body from an earlier attempt is cleared; an HTTP failure's
+    /// body is recorded AFTER this call via `record(errorBody:)`.
     func record(failure: CloudTurnFailure) {
         lock.lock()
         spent = failure.spentRequest
         terminalFailure = failure
+        lastErrorBody = nil
         lock.unlock()
     }
 

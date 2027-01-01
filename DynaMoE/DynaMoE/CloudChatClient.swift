@@ -865,8 +865,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             // Keep the untruncated redacted body on the receipt
                             // for refusal parsers (max_tokens caps, etc.); the
                             // failure itself carries only the 240-char summary.
-                            receipt?.record(errorBody: CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey))
                             receipt?.record(failure: failure)
+                            receipt?.record(errorBody: CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey))
                             continuation.yield(.failed(failure))
                             continuation.finish()
                             return
@@ -1389,19 +1389,48 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         if CloudTurnFailure.indicatesOutputBudgetRejection(lower) { return false }
         let slices = samplingFieldSlices(in: body, field: field)
         if slices.isEmpty {
-            // JSON envelope where `param` names the field and `message` only
-            // says "Invalid value" / "Unsupported value".
-            guard lower.contains(field.lowercased()),
-                  lower.contains("unsupported_value") || lower.contains("invalid value") || lower.contains("unsupported value")
-            else { return false }
-            return true
+            // JSON envelope where `param`/`loc` names the field and `message`
+            // names only the fixed value (`only 1 is allowed`) or a generic
+            // value complaint (`Invalid value` / `Unsupported value`).
+            guard lower.contains(field.lowercased()) else { return false }
+            if lower.contains("unsupported_value")
+                || lower.contains("invalid value")
+                || lower.contains("unsupported value") {
+                return true
+            }
+            let message = CloudReasoningProbe.messageText(from: body)
+            let fallbackMarkers = [
+                "only", "must", "should", "required", "fixed", "invalid", "unsupported"
+            ]
+            return fallbackMarkers.contains { message.contains($0) }
         }
         let markers = [
             "unsupported_value", "unsupported value", "invalid value", "invalid ",
-            "fixed", "must be", "only", "not support", "unsupported",
-            "equal to", "allowed", "permitted", "between", "range"
+            "fixed", "must be", "must equal", "should equal", "required",
+            "only", "not support", "unsupported", "equal to", "allowed",
+            "permitted", "between", "range", "cannot be changed"
         ]
-        return slices.contains { slice in markers.contains { slice.contains($0) } }
+        if slices.contains(where: { slice in markers.contains { slice.contains($0) } }) {
+            return true
+        }
+        // The body already names the field and states a fixed value the
+        // extractor can read (`temperature must equal 1`, `top_p must equal
+        // 0.95`): share the extractor instead of maintaining a second list.
+        return samplingRetryValue(for: body, field: field, excluding: sentValue) != nil
+    }
+
+    /// Whether a JSON envelope names `field` in `param`/`loc` (or anywhere in
+    /// a flat body) when the message text does not mention it.
+    private nonisolated static func samplingFieldNamedOutsideMessage(
+        in body: String,
+        field: String
+    ) -> Bool {
+        let fieldLower = field.lowercased()
+        if let envelope = CloudReasoningProbe.errorEnvelope(from: body) {
+            return envelope.locations.contains { $0.lowercased().contains(fieldLower) }
+                || envelope.message.lowercased().contains(fieldLower)
+        }
+        return body.lowercased().contains(fieldLower)
     }
 
     /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
@@ -1417,7 +1446,21 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         field: String,
         excluding sentValue: Double? = nil
     ) -> Double? {
-        let slices = samplingFieldSlices(in: body, field: field)
+        var slices = samplingFieldSlices(in: body, field: field)
+        if slices.isEmpty,
+           samplingFieldNamedOutsideMessage(in: body, field: field) {
+            // Envelope where `param`/`loc` names the field and the message
+            // only states the fixed value (`only 1 is allowed`). Read the
+            // whole message only when it does not mention a DIFFERENT sampling
+            // field, whose clause would own it.
+            let message = CloudReasoningProbe.messageText(from: body)
+            let namesOtherField = samplingFieldNames.contains {
+                $0 != field.lowercased() && message.contains($0)
+            }
+            if !namesOtherField, !message.isEmpty {
+                slices = [message]
+            }
+        }
         let number = #"(\d+(?:\.\d+)?)(?![\d.])"#
         let patterns = [
             #"fixed\s+(?:at|to)\s*[`"']?"# + number,

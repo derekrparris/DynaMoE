@@ -2363,9 +2363,10 @@ public nonisolated struct CloudSummarizerRunState: Equatable, Sendable {
 /// - an unexpectedly billed refused attempt IS settled before retrying;
 /// - a provider-named cap is persisted and tightens `state.knownOutputLimit`
 ///   so later passes in the same compaction are bounded by it;
-/// - an unnamed cap that succeeds tightens the run-local
-///   `state.knownOutputLimit` (without persisting it) so later passes skip
-///   the same refusal ladder;
+/// - an unnamed cap tightens the run-local `state.knownOutputLimit`
+///   (without persisting it) once the smaller budget gets past the budget
+///   gate -- on success or on a subsequent non-budget failure -- so later
+///   passes skip the same refusal ladder;
 /// - cancellation and conversation liveness are checked before the first send
 ///   and again after the refused round trip before retrying.
 public nonisolated enum CloudSummarizerAttemptRunner {
@@ -2425,8 +2426,9 @@ public nonisolated enum CloudSummarizerAttemptRunner {
         }
 
         var currentBudget = initialBudget
-        // Set after an unnamed refusal so a SUCCESSFUL retry can remember the
-        // cap run-locally without persisting a number the provider never named.
+        // Set after an unnamed refusal so the retry budget can be remembered
+        // run-locally (on success or on a non-budget failure) without
+        // persisting a number the provider never named.
         var pendingUnnamedLimit: Int?
         // Up to 3 lower-budget retries (4 attempts total): enough for an
         // unnamed 65,536 budget to halve 65,536 → 32,768 → 16,384 → 8,192 on
@@ -2443,20 +2445,25 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                 return completion
             } catch {
                 var recovery: (maxTokens: Int, publishedLimit: Int?)?
-                if attempt < maxBudgetRetries,
-                   let failure = error as? CloudTurnFailure,
-                   case .httpStatus(let code, let summary) = failure,
-                   code == 400 || code == 422 {
+                let parserBody: String? = {
+                    guard let failure = error as? CloudTurnFailure,
+                          case .httpStatus(let code, let summary) = failure,
+                          code == 400 || code == 422 else { return nil }
                     // Parse the untruncated redacted body from the receipt:
                     // `summary` is capped at 240 characters for display, and
                     // a provider-named cap past that cut would be lost.
-                    let parserBody = passReceipt.errorBody ?? summary
-                    recovery = CloudContextPolicy.summaryBudgetRecovery(
+                    return passReceipt.errorBody ?? summary
+                }()
+                let budgetRecovery = parserBody.flatMap {
+                    CloudContextPolicy.summaryBudgetRecovery(
                         afterRejectionOf: currentBudget.maxTokens,
                         window: window,
                         outputLimit: state.knownOutputLimit,
-                        body: parserBody
+                        body: $0
                     )
+                }
+                if attempt < maxBudgetRetries {
+                    recovery = budgetRecovery
                 }
                 if let recovery {
                     if passReceipt.spentRequest == true || passReceipt.result != nil {
@@ -2478,6 +2485,14 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                         throw CloudCompactionFailure.conversationUnavailable
                     }
                     continue
+                }
+                // A retry at an unnamed smaller budget that fails for a reason
+                // other than another budget rejection proves the smaller budget
+                // itself was accepted; remember it run-locally so a later pass
+                // of this compaction does not repeat the refusal ladder from
+                // the rejected ceiling.
+                if budgetRecovery == nil, let pending = pendingUnnamedLimit {
+                    state.knownOutputLimit = min(state.knownOutputLimit ?? pending, pending)
                 }
                 if let recorded = passReceipt.result {
                     chargeInterrupted(

@@ -551,7 +551,14 @@ final class CloudReasoningLogicTests: XCTestCase {
             ("high", "reasoning_effort should be one of: none, minimal, low, medium, high"),
             ("high", "reasoning_effort: only 'low' and 'medium' are supported"),
             ("high", "Unsupported reasoning effort: high. Supported values are: xhigh, medium, low."),
-            ("high", #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#)
+            ("high", #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#),
+            ("high", "'high' is not a valid reasoning effort"),
+            ("high", "high is not a valid reasoning_effort"),
+            ("high", "Unsupported reasoning effort: high"),
+            ("high", "Unsupported reasoning effort high"),
+            ("high", "Invalid effort value 'high' for reasoning_effort"),
+            ("none", #"{"error":{"message":"GLM-5.3 is a thinking-only model; disabling thinking is not supported.","param":"reasoning_effort","code":"invalid_request_error"}}"#),
+            ("high", "reasoning_effort 'high' is not a valid value. Supported values are: low, medium.")
         ]
         for (sent, body) in valueBodies {
             XCTAssertTrue(CloudReasoningProbe.namesReasoningEffortField(body), body)
@@ -2149,6 +2156,39 @@ final class CloudReasoningTransportTests: XCTestCase {
         )
     }
 
+    func testValueRefusalsWithoutListNeverLatchAndListedValueRetries() async {
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "'high' is not a valid reasoning effort",
+            expectedRetryEffort: nil
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "high is not a valid reasoning_effort",
+            expectedRetryEffort: nil
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "Unsupported reasoning effort: high",
+            expectedRetryEffort: nil
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "Invalid effort value 'high' for reasoning_effort",
+            expectedRetryEffort: nil
+        )
+        await runRefusalScenario(
+            sentEffort: "none",
+            refusalBody: #"{"error":{"message":"GLM-5.3 is a thinking-only model; disabling thinking is not supported.","param":"reasoning_effort","code":"invalid_request_error"}}"#,
+            expectedRetryEffort: nil
+        )
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort 'high' is not a valid value. Supported values are: low, medium.",
+            expectedRetryEffort: "low"
+        )
+    }
+
     func testListPhrasingsAreValueRefusalsAndRetryWithListedRungWithoutLatching() async {
         await runRefusalScenario(
             sentEffort: "high",
@@ -2231,6 +2271,85 @@ final class CloudReasoningTransportTests: XCTestCase {
         XCTAssertFalse(options.contains("reasoning_effort"))
         XCTAssertFalse(options.contains(CloudReasoningProbe.sentinel))
         XCTAssertFalse(options.contains("minimal"))
+    }
+
+    func testSamplingEqualRequiredAndParamOnlyRefusalsRecoverWithFixedValue() async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        let cases: [(name: String, field: String, body: String, expectedRetry: Double?)] = [
+            (
+                "temperature must equal 1",
+                "temperature",
+                #"{"error":{"message":"temperature must equal 1","param":"temperature","code":"invalid_value"}}"#,
+                1
+            ),
+            (
+                "temperature=1 is required",
+                "temperature",
+                #"{"error":{"message":"temperature=1 is required","param":"temperature","code":"invalid_value"}}"#,
+                1
+            ),
+            (
+                "temperature: 1 is required",
+                "temperature",
+                #"{"error":{"message":"temperature: 1 is required","param":"temperature","code":"invalid_value"}}"#,
+                1
+            ),
+            (
+                "top_p must equal 0.95",
+                "top_p",
+                #"{"error":{"message":"top_p must equal 0.95","param":"top_p","code":"invalid_value"}}"#,
+                0.95
+            ),
+            (
+                "param-only only 1 is allowed",
+                "temperature",
+                #"{"error":{"message":"only 1 is allowed","param":"temperature","code":"invalid_value"}}"#,
+                1
+            ),
+            (
+                "required to be 1 omits",
+                "temperature",
+                #"{"error":{"message":"temperature is required to be 1","param":"temperature","code":"invalid_value"}}"#,
+                nil
+            )
+        ]
+        for item in cases {
+            CloudStubURLProtocol.requestBodies = []
+            CloudStubURLProtocol.responses = [(400, Data(item.body.utf8)), (200, ok)]
+            let host = "sampling-equal-\(UUID().uuidString).test"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, reasoningMemory: memory)
+            let events = await collectSamplingTurn(
+                service,
+                temperature: 0.6,
+                topP: 0.9,
+                presencePenalty: 0.5
+            )
+            guard case .finished? = events.last else {
+                XCTFail("\(item.name): expected retry to finish, got \(String(describing: events.last))")
+                continue
+            }
+            XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, item.name)
+            XCTAssertEqual(sentField(item.field, 0) as? Double, item.field == "top_p" ? 0.9 : 0.6, item.name)
+            if let expected = item.expectedRetry {
+                XCTAssertEqual(sentField(item.field, 1) as? Double, expected, item.name)
+            } else {
+                XCTAssertNil(sentField(item.field, 1), "\(item.name): omits the field")
+            }
+            if item.field != "temperature" {
+                XCTAssertEqual(sentField("temperature", 1) as? Double, 0.6, item.name)
+            }
+            if item.field != "top_p" {
+                XCTAssertEqual(sentField("top_p", 1) as? Double, 0.9, item.name)
+            }
+            XCTAssertEqual(sentField("presence_penalty", 1) as? Double, 0.5, item.name)
+            XCTAssertTrue(
+                memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+                item.name
+            )
+            memory.reset()
+        }
     }
 
     func testMoonshotTemperatureTopPAndPresencePenaltyRefusalsAllRecoverInOneTurn() async throws {

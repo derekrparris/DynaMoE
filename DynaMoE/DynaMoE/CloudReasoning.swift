@@ -448,7 +448,7 @@ nonisolated public enum CloudReasoningProbe {
             #"reasoning[_ -]?effort['"`]?\s*=\s*['"`]?([a-z][a-z0-9_-]*)"#,
             #"reasoning[_ -]?effort['"`]?\s*:\s*['"`]([a-z][a-z0-9_-]*)['"`]"#,
             #"does\s+not\s+support\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
-            #"['"`]([a-z][a-z0-9_-]*)['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#,
+            #"['"`]([a-z][a-z0-9_-]*)['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+(?:a\s+)?valid|invalid|not\s+allowed)"#,
             #"unexpected\s+reasoning\s+effort\s+['"`]?([a-z][a-z0-9_-]*)"#,
             #"reasoning[_ -]?effort['"`]?\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
             #"(?:for|on)\s+reasoning[_ -]?effort\s*:?\s*['"`]([a-z][a-z0-9_-]*)['"`]"#
@@ -564,9 +564,11 @@ nonisolated public enum CloudReasoningProbe {
     /// literal errors, `must be one of` / `must be <effort> or <effort>`,
     /// `expected one of` / `expected:`, `only supports` / `only allows` /
     /// `only accepts`, `unexpected reasoning effort`, `not a valid
-    /// value/choice/option`, value-as-subject `'<value>' is not supported` /
-    /// `is invalid`, `does not support '<value>'`, and thinking-only /
-    /// disabling-thinking refusals naming `reasoning_effort` or `none`. A
+    /// value/choice/option` and `not a valid <field>` / `invalid <field>` /
+    /// `unsupported <field>` / `invalid effort value`, value-as-subject
+    /// `'<value>' is not supported` / `is invalid`, `does not support
+    /// '<value>'`, and thinking-only / disabling-thinking refusals (naming
+    /// the field anywhere, including `error.param` / `detail[].loc`). A
     /// body whose accepted-value list parses (`acceptedEfforts`) is a value
     /// complaint by construction -- explicit field wording still wins first.
     public static func refusalIsAboutTheValue(_ body: String) -> Bool {
@@ -607,11 +609,14 @@ nonisolated public enum CloudReasoningProbe {
             return true
         }
 
-        for spelling in fieldSpellings where message.contains("invalid " + spelling) {
+        for spelling in fieldSpellings where message.contains("invalid " + spelling)
+            || message.contains("unsupported " + spelling) {
             return true
         }
         if message.contains("input should be")
             || message.contains("unexpected reasoning effort")
+            || message.contains("invalid effort value")
+            || message.contains("unsupported effort value")
             || message.contains("not a valid value")
             || message.contains("not a valid choice")
             || message.contains("not a valid option") {
@@ -625,8 +630,8 @@ nonisolated public enum CloudReasoningProbe {
             #"expected\s+['"`]?"# + effortWords + #"\b"#,
             #"only\s+(?:supports?|allows?|accepts?)\s+['"`]?"# + effortWords + #"\b"#,
             #"only\s+['"`]"# + effortWords + #"['"`]\s+is\s+(?:supported|allowed)"#,
-            #"['"`]?"# + effortWords + #"['"`]?\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)\b"#,
-            #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid)\b"#
+            #"['"`]?"# + effortWords + #"['"`]?\s+is\s+(?:not\s+supported|unsupported|not\s+(?:a\s+)?valid|invalid|not\s+allowed)\b"#,
+            #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+(?:a\s+)?valid|invalid)\b"#
         ]
         for pattern in valuePatterns {
             if message.range(of: pattern, options: .regularExpression) != nil { return true }
@@ -644,9 +649,7 @@ nonisolated public enum CloudReasoningProbe {
             }
         }
 
-        let mentionsNoneOrEffort = message.contains("none") || fieldRange(in: message) != nil
-        if mentionsNoneOrEffort,
-           message.contains("thinking-only")
+        if message.contains("thinking-only")
             || message.contains("thinking only")
             || message.contains("cannot be disabled")
             || message.contains("can't be disabled")

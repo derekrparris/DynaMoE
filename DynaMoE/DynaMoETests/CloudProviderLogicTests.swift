@@ -1303,11 +1303,16 @@ final class CloudTurnFailureTests: XCTestCase {
         XCTAssertNil(receipt.errorBody)
         let longBody = String(repeating: "x", count: 500) + " max_tokens limit 8192"
         let summary = String(longBody.prefix(240))
-        receipt.record(errorBody: longBody)
         receipt.record(failure: .httpStatus(code: 400, summary: summary))
+        receipt.record(errorBody: longBody)
         XCTAssertEqual(receipt.errorBody, longBody, "receipt keeps the untruncated body beside the 240-char summary")
         XCTAssertEqual(receipt.failure?.errorDescription, "The provider returned HTTP 400: \(summary)")
 
+        receipt.record(failure: .transport("connection dropped", billed: false))
+        XCTAssertNil(receipt.errorBody, "a later failure clears the stale error body")
+
+        receipt.record(failure: .httpStatus(code: 400, summary: summary))
+        receipt.record(errorBody: longBody)
         receipt.record(result: CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil))
         XCTAssertNil(receipt.errorBody, "a later successful result clears the stale error body")
         XCTAssertNil(receipt.failure)
@@ -7045,6 +7050,45 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
         // All 4 attempts were unexpectedly billed: 4 * 1,000 estimated prompt tokens.
         XCTAssertEqual(state.totals.promptTokens, 4_000)
         XCTAssertTrue(state.totals.wasEstimated)
+    }
+
+    func testUnnamedSmallerBudgetIsRememberedWhenNonBudgetFailureFollows() async throws {
+        var state = CloudSummarizerRunState(knownOutputLimit: nil)
+        var budgets: [Int] = []
+        do {
+            _ = try await CloudSummarizerAttemptRunner.run(
+                initialBudget: CloudSummarizerBudget(window: 1_000_000),
+                window: 1_000_000,
+                estimatedPromptTokens: 1_000,
+                pricing: nil,
+                state: &state,
+                isConversationLive: { true },
+                persistOutputLimit: { _ in
+                    XCTFail("an unnamed cap is never persisted")
+                },
+                complete: { budget, receipt in
+                    budgets.append(budget.maxTokens)
+                    if budgets.count == 1 {
+                        receipt.record(spent: false)
+                        throw CloudTurnFailure.httpStatus(
+                            code: 400,
+                            summary: "max_tokens is too large for this model"
+                        )
+                    }
+                    receipt.record(spent: true)
+                    throw CloudTurnFailure.httpStatus(code: 500, summary: "boom")
+                }
+            )
+            XCTFail("expected the 5xx to propagate")
+        } catch {
+            // Expected.
+        }
+        XCTAssertEqual(budgets, [65_536, 32_768])
+        XCTAssertEqual(
+            state.knownOutputLimit,
+            32_768,
+            "the smaller budget was accepted past the budget gate, so later passes start there"
+        )
     }
 
     func testVerboseMaxTokensRefusalPastDisplaySummaryLimitRetriesNamedCapEndToEnd() async throws {
