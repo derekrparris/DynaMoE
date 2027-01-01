@@ -379,6 +379,12 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
         XCTAssertEqual(CloudReasoningProbe.summarizerEffort(fromOptions: ["max"]), "max")
         XCTAssertEqual(CloudReasoningProbe.summarizerEffort(fromOptions: ["medium", "xhigh"]), "medium")
+        XCTAssertEqual(
+            CloudReasoningProbe.summarizerEffort(fromOptions: ["minimal", "medium", "high"]),
+            "medium",
+            "medium is preferred over minimal so providers whose global enum omits minimal are not 400'd"
+        )
+        XCTAssertEqual(CloudReasoningProbe.summarizerEffort(fromOptions: ["minimal", "high"]), "minimal")
         XCTAssertEqual(CloudReasoningProbe.summarizerEffort(fromOptions: ["high", "max"]), "high")
         XCTAssertNil(CloudReasoningProbe.summarizerEffort(fromOptions: []))
 
@@ -507,15 +513,99 @@ final class CloudReasoningLogicTests: XCTestCase {
             ),
             "dropping the subject leaves one value, which is not a set"
         )
-        // Recorded as a decision rather than a surprise: a BARE adjective after
-        // the subject with only one value left is too weak to drop it, so the
-        // rejected value can survive in that one shape.
-        XCTAssertEqual(
+        // A rejected value is NEVER offered back, even when dropping it leaves
+        // only one value: `ladder` needs two known values for a menu (so nil),
+        // while `acceptedEfforts` can still use the one supported rung.
+        XCTAssertNil(
             CloudReasoningProbe.ladder(
                 fromRefusalBody: "Invalid value for reasoning_effort: 'high'. Supported: medium."
-            ),
-            ["medium", "high"]
+            )
         )
+        XCTAssertEqual(
+            CloudReasoningProbe.acceptedEfforts(
+                fromRefusalBody: "Invalid value for reasoning_effort: 'high'. Supported: medium."
+            ),
+            ["medium"]
+        )
+    }
+
+    func testValueRefusalClassificationCoversRealProviderShapesAndNeverConfusesFieldRefusals() {
+        let valueBodies: [(String, String)] = [
+            ("low", "3 request validation errors: Input should be 'medium', 'high' or 'max', field: 'reasoning_effort.literal['medium','high','max']', value: 'low'; Input should be a valid integer, field: 'reasoning_effort.int', value: 'low'"),
+            ("minimal", "Input should be 'low', 'medium', 'high', 'xhigh', 'max', 'none' or 'adaptive', field: 'reasoning_effort.literal[...]', value: 'minimal'"),
+            ("none", "GLM-5.3 is a thinking-only model; disabling thinking (reasoning_effort='none') is not supported."),
+            ("high", "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low."),
+            ("high", "reasoning_effort must be one of low, medium, high"),
+            ("high", "reasoning_effort must be low or high"),
+            ("high", #"{"error":{"message":"reasoning_effort 'high' is not supported for this model","param":"reasoning_effort","code":"invalid_request_error"}}"#),
+            ("high", "reasoning_effort 'none' is not supported. Use 'low' for the least reasoning."),
+            ("high", "reasoning_effort does not support 'high' (use low or medium)"),
+            ("high", "reasoning_effort expected one of: low, medium"),
+            ("high", "reasoning_effort only supports low and medium"),
+            ("high", "reasoning_effort 'high' is not a valid value"),
+            ("high", #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#)
+        ]
+        for (sent, body) in valueBodies {
+            XCTAssertTrue(CloudReasoningProbe.namesReasoningEffortField(body), body)
+            XCTAssertTrue(CloudReasoningProbe.refusalIsAboutTheValue(body), "should be value-level: \(body)")
+            XCTAssertFalse(OpenAICloudChatService.recordsReasoningRefusal(body: body), "must never latch: \(body)")
+            XCTAssertTrue(OpenAICloudChatService.shouldRetryWithoutReasoningEffort(status: 400, body: body), body)
+            _ = sent
+        }
+
+        let fieldBodies = [
+            "reasoning_effort is not supported for this model",
+            "this model does not support reasoning_effort",
+            #"{"error":{"message":"reasoning_effort is not supported for this model","param":"reasoning_effort","code":"unsupported_value"}}"#,
+            #"{"error":{"message":"Unsupported parameter: reasoning_effort","param":"reasoning_effort","code":"unsupported_parameter"}}"#,
+            #"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort","code":"invalid_request_error"}}"#
+        ]
+        for body in fieldBodies {
+            XCTAssertFalse(CloudReasoningProbe.refusalIsAboutTheValue(body), "should be field-level: \(body)")
+            XCTAssertTrue(OpenAICloudChatService.recordsReasoningRefusal(body: body), body)
+            XCTAssertNil(CloudReasoningProbe.acceptedEfforts(fromRefusalBody: body), body)
+        }
+    }
+
+    func testAcceptedEffortsAndLadderNeverReadTrailersOrRejectedValues() throws {
+        let union = "3 request validation errors: Input should be 'medium', 'high' or 'max', field: 'reasoning_effort.literal['medium','high','max']', value: 'low'; Input should be a valid integer, field: 'reasoning_effort.int', value: 'low'"
+        XCTAssertEqual(CloudReasoningProbe.ladder(fromRefusalBody: union), ["medium", "high", "max"])
+        XCTAssertEqual(CloudReasoningProbe.acceptedEfforts(fromRefusalBody: union), ["medium", "high", "max"])
+
+        let minimal = "Input should be 'low', 'medium', 'high', 'xhigh', 'max', 'none' or 'adaptive', field: 'reasoning_effort.literal[...]', value: 'minimal'"
+        let minimalLadder = try XCTUnwrap(CloudReasoningProbe.ladder(fromRefusalBody: minimal))
+        XCTAssertFalse(minimalLadder.contains("reasoning_effort"))
+        XCTAssertFalse(minimalLadder.contains("minimal"))
+        XCTAssertTrue(minimalLadder.contains("low"))
+        XCTAssertEqual(CloudReasoningProbe.acceptedEfforts(fromRefusalBody: minimal)?.contains("minimal"), false)
+
+        XCTAssertEqual(
+            CloudReasoningProbe.acceptedEfforts(fromRefusalBody: "reasoning_effort does not support 'high' (use low or medium)"),
+            ["low", "medium"]
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(fromRefusalBody: "reasoning_effort does not support 'high' (use low or medium)"),
+            ["low", "medium"]
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.acceptedEfforts(fromRefusalBody: "reasoning_effort 'none' is not supported. Use 'low' for the least reasoning."),
+            ["low"]
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.acceptedEfforts(fromRefusalBody: "Only 'low' is supported for reasoning_effort"),
+            ["low"]
+        )
+        XCTAssertNil(
+            CloudReasoningProbe.acceptedEfforts(fromRefusalBody: "Input should be 'low'"),
+            "a body that never names the field is not read as a reasoning_effort list"
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.acceptedEfforts(fromRefusalBody: "reasoning_effort Input should be 'low'"),
+            ["low"]
+        )
+        let pydantic = #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#
+        XCTAssertEqual(CloudReasoningProbe.acceptedEfforts(fromRefusalBody: pydantic), ["low", "medium"])
+        XCTAssertEqual(CloudReasoningProbe.ladder(fromRefusalBody: pydantic), ["low", "medium"])
     }
 
     func testReasoningRefusalIsNotRetriedAsACacheKeyProblem() {
@@ -1877,6 +1967,319 @@ final class CloudReasoningTransportTests: XCTestCase {
         XCTAssertNil(
             OpenAICloudChatService.temperatureRetryValue(for: "temperature must be between 0 and 2")
         )
+        XCTAssertNil(
+            OpenAICloudChatService.temperatureRetryValue(for: "temperature must be 1.5 or less"),
+            "1.5 must never match as 1"
+        )
+        XCTAssertNil(
+            OpenAICloudChatService.temperatureRetryValue(for: "temperature is fixed at 1.5")
+        )
+        XCTAssertNil(
+            OpenAICloudChatService.temperatureRetryValue(for: "temperature must be 1.2 or higher")
+        )
+        XCTAssertNil(
+            OpenAICloudChatService.temperatureRetryValue(for: "invalid value for temperature: top_p must be 1"),
+            "a fixed value for top_p is not a fixed value for temperature"
+        )
+    }
+
+    private func runRefusalScenario(
+        sentEffort: String,
+        refusalStatus: Int = 400,
+        refusalBody: String,
+        expectedRetryEffort: String?,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.responses = [
+            (refusalStatus, Data(refusalBody.utf8)),
+            (200, ok)
+        ]
+        let host = "reasoning-shape-\(UUID().uuidString).test"
+        let providerId = "reasoning-shape-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+
+        let events = await collect(service, reasoningEffort: sentEffort)
+        guard case .finished? = events.last else {
+            return XCTFail("expected retry to finish for \(refusalBody), got \(String(describing: events.last))", file: file, line: line)
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, file: file, line: line)
+        XCTAssertEqual(sentField("reasoning_effort", 0) as? String, sentEffort, file: file, line: line)
+        XCTAssertEqual(sentField("reasoning_effort", 1) as? String, expectedRetryEffort, file: file, line: line)
+        XCTAssertTrue(
+            memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+            "value refusal must never set process latch: \(refusalBody)",
+            file: file,
+            line: line
+        )
+        XCTAssertFalse(
+            CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+            "value refusal must never write durable refusal: \(refusalBody)",
+            file: file,
+            line: line
+        )
+    }
+
+    func testFireworksQwenAndPydanticValueRefusalsRetrySupportedRungWithoutLatching() async {
+        // (a) Verbatim Fireworks gpt-oss-120b minimal literal 400.
+        await runRefusalScenario(
+            sentEffort: "minimal",
+            refusalBody: #"{"error":{"message":"Input should be 'low', 'medium', 'high', 'xhigh', 'max', 'none' or 'adaptive', field: 'reasoning_effort.literal['low','medium','high','xhigh','max','none','adaptive']', value: 'minimal'; Input should be a valid integer, field: 'reasoning_effort.int', value: 'minimal'","type":"invalid_request_error","param":"reasoning_effort","code":"invalid_value"}}"#,
+            expectedRetryEffort: "low"
+        )
+        // (b) Fireworks union literal list ['medium','high','max'] with sent 'low'.
+        await runRefusalScenario(
+            sentEffort: "low",
+            refusalBody: "3 request validation errors: Input should be 'medium', 'high' or 'max', field: 'reasoning_effort.literal['medium','high','max']', value: 'low'; Input should be a valid integer, field: 'reasoning_effort.int', value: 'low'; Input should be a valid boolean, field: 'reasoning_effort.bool', value: 'low'",
+            expectedRetryEffort: "medium"
+        )
+        // (c) Verbatim Fireworks glm-5p3-flash thinking-only refusal (no ladder named -> omit without latching).
+        await runRefusalScenario(
+            sentEffort: "none",
+            refusalBody: #"{"error":{"message":"GLM-5.3 is a thinking-only model; disabling thinking (reasoning_effort='none') is not supported.","param":"reasoning_effort","code":"unsupported_value"}}"#,
+            expectedRetryEffort: nil
+        )
+        // (d) Qwen template message.
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.",
+            expectedRetryEffort: "low"
+        )
+        // (e) must be one of.
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: "reasoning_effort must be one of low, medium, high",
+            expectedRetryEffort: "low"
+        )
+        // (e2) must be low or high (no "one of").
+        await runRefusalScenario(
+            sentEffort: "max",
+            refusalBody: "reasoning_effort must be low or high",
+            expectedRetryEffort: "low"
+        )
+        // (f) '<value>' is not supported with invalid_request_error code.
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalBody: #"{"error":{"message":"reasoning_effort 'high' is not supported for this model","param":"reasoning_effort","code":"invalid_request_error"}}"#,
+            expectedRetryEffort: nil
+        )
+        // (h) Pydantic 422 detail array.
+        await runRefusalScenario(
+            sentEffort: "high",
+            refusalStatus: 422,
+            refusalBody: #"{"detail":[{"type":"literal_error","loc":["body","reasoning_effort"],"msg":"Input should be 'low', 'medium' or 'high'","input":"high"}]}"#,
+            expectedRetryEffort: "low"
+        )
+        // Extra: 'none' is not supported. Use 'low' ...
+        await runRefusalScenario(
+            sentEffort: "none",
+            refusalBody: "reasoning_effort 'none' is not supported. Use 'low' for the least reasoning.",
+            expectedRetryEffort: "low"
+        )
+    }
+
+    func testFieldRefusalWithUnsupportedValueCodeStillLatchesAndOmitsField() async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":{"message":"reasoning_effort is not supported for this model","param":"reasoning_effort","code":"unsupported_value"}}"#.utf8)),
+            (200, ok)
+        ]
+        let host = "field-unsupported-value-\(UUID().uuidString).test"
+        let providerId = "field-unsupported-value-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+        let events = await collect(service, reasoningEffort: "low")
+        guard case .finished? = events.last else {
+            return XCTFail("expected field-refusal retry to finish")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2)
+        XCTAssertNil(sentField("reasoning_effort", 1))
+        XCTAssertFalse(memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"))
+        XCTAssertTrue(CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"))
+    }
+
+    func testProbeOnFireworksSentinelLiteralRefusalReturnsCleanLadderAndNeverRefusal() async {
+        let sentinelBody = #"{"error":{"message":"Input should be 'low', 'medium', 'high', 'xhigh', 'max', 'none' or 'adaptive', field: 'reasoning_effort.literal['low','medium','high','xhigh','max','none','adaptive']', value: '__dynamoe_probe__'; Input should be a valid integer, field: 'reasoning_effort.int', value: '__dynamoe_probe__'","type":"invalid_request_error","param":"reasoning_effort","code":"invalid_value"}}"#
+        CloudStubURLProtocol.responses = [(400, Data(sentinelBody.utf8))]
+        let outcome = await makeService(
+            host: "probe-fireworks-sentinel.test",
+            reasoningMemory: CloudReasoningMemory()
+        ).probeReasoningLadder(model: "m")
+        guard case .ladder(let options) = outcome else {
+            return XCTFail("expected clean ladder from Fireworks sentinel refusal, got \(outcome)")
+        }
+        XCTAssertEqual(options, ["none", "low", "medium", "high", "xhigh", "max", "adaptive"])
+        XCTAssertFalse(options.contains("reasoning_effort"))
+        XCTAssertFalse(options.contains(CloudReasoningProbe.sentinel))
+        XCTAssertFalse(options.contains("minimal"))
+    }
+
+    func testMoonshotTemperatureTopPAndPresencePenaltyRefusalsAllRecoverInOneTurn() async throws {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        let host = "moonshot-sampling-\(UUID().uuidString).test"
+        let providerId = "moonshot-sampling-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let cacheMemory = CloudCacheHintMemory()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudStubURLProtocol.self]
+        let base = "https://\(host)/openai/v1"
+        let service = OpenAICloudChatService(
+            chatURL: URL(string: "\(base)/chat/completions")!,
+            modelsURL: URL(string: "\(base)/models")!,
+            apiKey: "sk-test",
+            requestTimeout: 5,
+            session: URLSession(configuration: configuration),
+            cacheHints: .openAI,
+            cacheHintMemory: cacheMemory,
+            reasoningMemory: memory,
+            providerId: providerId
+        )
+        defer {
+            memory.reset()
+            cacheMemory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+
+        // Full Moonshot sequence: temperature -> top_p -> presence_penalty -> 200.
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":{"message":"invalid temperature: only 1 is allowed for this model","type":"invalid_request_error"}}"#.utf8)),
+            (400, Data(#"{"error":{"message":"invalid top_p: only 0.95 is allowed for this model","type":"invalid_request_error"}}"#.utf8)),
+            (400, Data(#"{"error":{"message":"invalid presence_penalty: only 0 is allowed for this model","type":"invalid_request_error"}}"#.utf8)),
+            (200, ok)
+        ]
+        var events: [CloudTurnEvent] = []
+        for await event in service.streamTurn(
+            model: "kimi-k3.1-pro",
+            messages: [CloudChatMessage(role: "user", content: "hi")],
+            params: CloudChatGenerationParams(
+                temperature: 0.7,
+                topP: 0.9,
+                presencePenalty: 0.5,
+                maxTokens: 1024,
+                sessionKey: "abc123",
+                reasoningEffort: "low"
+            ),
+            tools: nil,
+            receipt: nil
+        ) {
+            events.append(event)
+        }
+        guard case .finished? = events.last else {
+            return XCTFail("expected Moonshot sampling sequence to recover, got \(String(describing: events.last))")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 4)
+        XCTAssertEqual(sentField("temperature", 0) as? Double, 0.7)
+        XCTAssertEqual(sentField("top_p", 0) as? Double, 0.9)
+        XCTAssertEqual(sentField("presence_penalty", 0) as? Double, 0.5)
+
+        XCTAssertEqual(sentField("temperature", 1) as? Double, 1)
+        XCTAssertEqual(sentField("top_p", 1) as? Double, 0.9)
+
+        XCTAssertEqual(sentField("temperature", 2) as? Double, 1)
+        XCTAssertEqual(sentField("top_p", 2) as? Double, 0.95)
+        XCTAssertEqual(sentField("presence_penalty", 2) as? Double, 0.5)
+
+        XCTAssertEqual(sentField("temperature", 3) as? Double, 1)
+        XCTAssertEqual(sentField("top_p", 3) as? Double, 0.95)
+        XCTAssertEqual(sentField("presence_penalty", 3) as? Double, 0)
+
+        for index in 1...3 {
+            XCTAssertEqual(sentField("reasoning_effort", index) as? String, "low")
+            XCTAssertNotNil(sentField("prompt_cache_key", index))
+        }
+        XCTAssertTrue(memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "kimi-k3.1-pro"))
+        XCTAssertTrue(cacheMemory.acceptsPromptCacheKey(endpoint: endpoint(host: host), model: "kimi-k3.1-pro"))
+        XCTAssertFalse(CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("kimi-k3.1-pro"))
+
+        // Non-fixed top_p refusal omits top_p on retry.
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":{"message":"Unsupported value: top_p 0.9 is not supported for this model.","param":"top_p","code":"unsupported_value"}}"#.utf8)),
+            (200, ok)
+        ]
+        var secondEvents: [CloudTurnEvent] = []
+        for await event in service.streamTurn(
+            model: "other-model",
+            messages: [CloudChatMessage(role: "user", content: "hi")],
+            params: CloudChatGenerationParams(temperature: 0.7, topP: 0.9, presencePenalty: 0.2),
+            tools: nil,
+            receipt: nil
+        ) {
+            secondEvents.append(event)
+        }
+        guard case .finished? = secondEvents.last else {
+            return XCTFail("expected top_p omit retry to finish")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2)
+        XCTAssertEqual(sentField("top_p", 1) as? Double, nil)
+        XCTAssertEqual(sentField("temperature", 1) as? Double, 0.7)
+        XCTAssertEqual(sentField("presence_penalty", 1) as? Double, 0.2)
+    }
+
+    func testRetryLoopHandlesMoreThanEightCombinedRefusalsWithoutHardcodedCap() async throws {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        let host = "many-refusals-\(UUID().uuidString).test"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudStubURLProtocol.self]
+        let base = "https://\(host)/openai/v1"
+        let service = OpenAICloudChatService(
+            chatURL: URL(string: "\(base)/chat/completions")!,
+            modelsURL: URL(string: "\(base)/models")!,
+            apiKey: "sk-test",
+            requestTimeout: 5,
+            session: URLSession(configuration: configuration),
+            cacheHints: .openAI,
+            cacheHintMemory: CloudCacheHintMemory(),
+            reasoningMemory: CloudReasoningMemory(),
+            providerId: nil
+        )
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"stream_options include_usage is unsupported"}"#.utf8)),
+            (400, Data(#"{"error":"x-session-affinity header is not supported"}"#.utf8)),
+            (400, Data(#"{"error":"x-session-id header is not supported"}"#.utf8)),
+            (400, Data(#"{"error":"invalid temperature: only 1 is allowed for this model"}"#.utf8)),
+            (400, Data(#"{"error":"invalid top_p: only 0.95 is allowed for this model"}"#.utf8)),
+            (400, Data(#"{"error":"invalid presence_penalty: only 0 is allowed for this model"}"#.utf8)),
+            (400, Data(#"{"error":"Unsupported value: 'high' for reasoning_effort. Supported values are: low, medium."}"#.utf8)),
+            (400, Data(#"{"error":"reasoning_effort is not supported for this model"}"#.utf8)),
+            (400, Data(#"{"error":"prompt_cache_key is not supported"}"#.utf8)),
+            (200, ok)
+        ]
+        var events: [CloudTurnEvent] = []
+        for await event in service.streamTurn(
+            model: "m",
+            messages: [CloudChatMessage(role: "user", content: "hi")],
+            params: CloudChatGenerationParams(
+                temperature: 0.7,
+                topP: 0.9,
+                presencePenalty: 0.5,
+                sessionKey: "abc123",
+                reasoningEffort: "high"
+            ),
+            tools: nil,
+            receipt: nil
+        ) {
+            events.append(event)
+        }
+        guard case .finished? = events.last else {
+            return XCTFail("expected all 9 one-shot refusals to be retried, got \(String(describing: events.last))")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 10)
     }
 
     func testChatTurnTemperatureRefusalRetriesWithFixedOneWithoutLatchingAnything() async throws {

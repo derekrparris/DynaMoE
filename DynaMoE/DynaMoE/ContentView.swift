@@ -5800,8 +5800,8 @@ struct ContentView: View {
             )
         }
         // Runs one summarizer pass through `CloudSummarizerAttemptRunner` (a
-        // fresh receipt per attempt, one lower-budget retry on a `max_tokens`
-        // 400/422, billing settled per attempt). The effort is chosen from the
+        // fresh receipt per attempt, up to three lower-budget retries on a
+        // `max_tokens` 400/422, billing settled per attempt). The effort is chosen from the
         // model's resolved ladder (`low` when offered, never a value outside
         // the ladder) and re-resolved per pass so a refusal learned mid-run is
         // respected; `.noControl` / `.unknown` omit the field.
@@ -9877,7 +9877,7 @@ toolSet: toolSet
                    code == 400 || code == 422,
                    let recovery = CloudContextPolicy.replyBudgetRecovery(
                        afterRejectionOf: activeBudget,
-                       body: summary
+                       body: stepReceipt.errorBody ?? summary
                    ) {
                     didRetryWithSmallerOutputBudget = true
                     let previousBudget = activeBudget.effective

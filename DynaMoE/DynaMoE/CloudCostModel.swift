@@ -1471,11 +1471,13 @@ public nonisolated enum CloudContextPolicy {
     /// chunk (with a reasoning-aware floor and ceiling) rather than from the
     /// user's Max Output Tokens setting, so they cannot borrow
     /// `replyBudgetRecovery`'s 20%-of-window ceiling. The retry instead lowers
-    /// to the cap the provider named, or halves the current budget (capped at
-    /// `minimumSummaryResponseTokens` on the first step: `min(current/2, floor)`)
-    /// when no number was named, and keeps
-    /// the result inside the window's quarter-window share and any known
-    /// output limit. `publishedLimit` is the cap the provider named, for
+    /// to the cap the provider named, or halves the current budget
+    /// (`max(1, current/2)`) when no number was named, and keeps the result
+    /// inside the window's quarter-window share and any known output limit.
+    /// Halving (rather than jumping straight to the 16,384 reasoning floor)
+    /// lets bounded retries walk 65,536 → 32,768 → 16,384 → 8,192 on gateways
+    /// that cap `max_tokens` below 16,384 without naming a number.
+    /// `publishedLimit` is the cap the provider named, for
     /// `recordObservedOutputLimit`.
     public static func summaryBudgetRecovery(
         afterRejectionOf currentMaxTokens: Int,
@@ -1488,7 +1490,7 @@ public nonisolated enum CloudContextPolicy {
         let named = publishedOutputLimit(in: body).flatMap {
             $0 < currentMaxTokens ? $0 : nil
         }
-        let fallback = max(1, min(currentMaxTokens / 2, minimumSummaryResponseTokens))
+        let fallback = max(1, currentMaxTokens / 2)
         var requested = min(named ?? fallback, currentMaxTokens - 1)
         if let window, window >= minimumPlausibleWindow {
             let room = Double(window) * 0.25
@@ -1525,8 +1527,14 @@ public nonisolated enum CloudContextPolicy {
         let patterns = [
             #"(?:max_tokens|max_completion_tokens)[^\n]{0,80}>\s*(\d[\d,]*)"#,
             #"(?:at most|up to|cannot exceed|not exceed|exceed(?:s|ing)?|less than(?: or equal to)?|<=|≤)\s*(\d[\d,]*)"#,
-            #"(?:valid range[^0-9]{0,40}?\[\s*\d[\d,]*\s*,\s*)(\d[\d,]*)"#,
+            #"exceed(?:s|ing)?\s+(?:the\s+)?(?:limit|maximum|max)(?:\s+of)?\s+(\d[\d,]*)"#,
+            #"(?:valid\s+)?range[^0-9]{0,40}?\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#,
+            #"between\s+\d[\d,]*\s+and\s+(\d[\d,]*)"#,
             #"(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output\s+)?tokens?[^0-9]{0,40}?(\d[\d,]*)"#,
+            #"(?:maximum|max)\s+of\s+(\d[\d,]*)\s*(?:output\s+)?tokens?"#,
+            #"(?:maximum|max)\s+(?:allowed|supported|permitted)\s+(?:is\s+|:?\s*)(\d[\d,]*)"#,
+            #"supports\s+(?:up\s+to\s+|a\s+maximum\s+of\s+)?(\d[\d,]*)\s+output\s+tokens?"#,
+            #"maximum\s*:\s*(\d[\d,]*)"#,
             #"(?:output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)[^0-9]{0,40}?(\d[\d,]*)"#
         ]
         let range = NSRange(summary.startIndex..., in: summary)
@@ -2343,8 +2351,8 @@ public nonisolated struct CloudSummarizerRunState: Equatable, Sendable {
     }
 }
 
-/// Runs one summarizer pass with at most ONE lower-budget retry on a
-/// `max_tokens` 400/422 refusal.
+/// Runs one summarizer pass with up to three lower-budget retries on a
+/// `max_tokens` 400/422 refusal (four attempts total).
 ///
 /// Extracted from `ContentView.compactCloudHistory` so the receipt and billing
 /// interaction is pinned by tests rather than living in an unreachable local
@@ -2414,7 +2422,11 @@ public nonisolated enum CloudSummarizerAttemptRunner {
         }
 
         var currentBudget = initialBudget
-        for attempt in 0..<2 {
+        // Up to 3 lower-budget retries (4 attempts total): enough for an
+        // unnamed 65,536 budget to halve 65,536 → 32,768 → 16,384 → 8,192 on
+        // gateways capped at 8k, without looping on a persistent refusal.
+        let maxBudgetRetries = 3
+        for attempt in 0...maxBudgetRetries {
             let passReceipt = CloudTurnReceipt()
             do {
                 let completion = try await complete(currentBudget, passReceipt)
@@ -2422,15 +2434,19 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                 return completion
             } catch {
                 var recovery: (maxTokens: Int, publishedLimit: Int?)?
-                if attempt == 0,
+                if attempt < maxBudgetRetries,
                    let failure = error as? CloudTurnFailure,
                    case .httpStatus(let code, let summary) = failure,
                    code == 400 || code == 422 {
+                    // Parse the untruncated redacted body from the receipt:
+                    // `summary` is capped at 240 characters for display, and
+                    // a provider-named cap past that cut would be lost.
+                    let parserBody = passReceipt.errorBody ?? summary
                     recovery = CloudContextPolicy.summaryBudgetRecovery(
                         afterRejectionOf: currentBudget.maxTokens,
                         window: window,
                         outputLimit: state.knownOutputLimit,
-                        body: summary
+                        body: parserBody
                     )
                 }
                 if let recovery {

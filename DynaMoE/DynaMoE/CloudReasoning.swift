@@ -171,9 +171,16 @@ nonisolated public enum CloudReasoningProbe {
 
     /// Whether a body is talking about the field at all. Every spelling a
     /// provider has been seen to use: `reasoning_effort`, "reasoning effort",
-    /// and the hyphenated/camel forms a JSON-schema validator prints.
+    /// and the hyphenated/camel forms a JSON-schema validator prints. JSON
+    /// envelopes that name the field only in `error.param` or Pydantic's
+    /// `detail[].loc` count too.
     public static func namesReasoningEffortField(_ body: String) -> Bool {
-        fieldRange(in: body.lowercased()) != nil
+        let lower = body.lowercased()
+        if fieldRange(in: lower) != nil { return true }
+        guard let envelope = errorEnvelope(from: body) else { return false }
+        return envelope.locations.contains { location in
+            fieldRange(in: location.lowercased()) != nil
+        }
     }
 
     /// Every spelling of the field name. None is a substring of another, so the
@@ -199,177 +206,429 @@ nonisolated public enum CloudReasoningProbe {
         return earliest
     }
 
-    /// Phrases that introduce the LIST of accepted values, checked on the words
-    /// that follow the subject rather than on the whole body: `"must be one of
-    /// 'minimal' or 'max'"` announces its list BEFORE the first value, so its
-    /// first value is an option and must survive.
-    static let listIntroducingPhrases = [
-        "supported values", "supported options", "valid values", "allowed values",
-        "accepted values", "available values", "possible values", "values are",
-        "options are", "choose from", "must be one of", "should be one of",
-        "is one of", "use one of", "here are"
+    /// The human-readable parts of an error body, separated from JSON
+    /// housekeeping (`param`, `code`, `loc`, `type`) so parsers never read
+    /// envelope keys or `reasoning_effort.int` trailers as effort values.
+    struct ErrorEnvelope {
+        var message: String
+        var code: String?
+        var locations: [String]
+        var inputs: [String]
+    }
+
+    static func errorEnvelope(from body: String) -> ErrorEnvelope? {
+        guard let data = body.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        var messages: [String] = []
+        var codes: [String] = []
+        var locations: [String] = []
+        var inputs: [String] = []
+        if let error = object["error"] as? [String: Any] {
+            if let message = error["message"] as? String { messages.append(message) }
+            if let code = error["code"] as? String { codes.append(code.lowercased()) }
+            if let param = error["param"] as? String { locations.append(param) }
+        } else if let error = object["error"] as? String {
+            messages.append(error)
+        }
+        if let message = object["message"] as? String { messages.append(message) }
+        if let code = object["code"] as? String { codes.append(code.lowercased()) }
+        if let param = object["param"] as? String { locations.append(param) }
+        if let detail = object["detail"] as? [[String: Any]] {
+            for item in detail {
+                if let msg = item["msg"] as? String { messages.append(msg) }
+                if let type = item["type"] as? String { codes.append(type.lowercased()) }
+                if let loc = item["loc"] as? [Any] {
+                    locations.append(loc.map { String(describing: $0) }.joined(separator: "."))
+                } else if let loc = item["loc"] as? String {
+                    locations.append(loc)
+                }
+                if let input = item["input"] as? String { inputs.append(input.lowercased()) }
+            }
+        } else if let detail = object["detail"] as? String {
+            messages.append(detail)
+        }
+        guard !messages.isEmpty || !locations.isEmpty || !codes.isEmpty else { return nil }
+        return ErrorEnvelope(
+            message: messages.joined(separator: "; "),
+            code: codes.first,
+            locations: locations,
+            inputs: inputs
+        )
+    }
+
+    /// The text refusal parsers read: JSON message strings when the body is a
+    /// JSON envelope, otherwise the body itself.
+    static func messageText(from body: String) -> String {
+        if let envelope = errorEnvelope(from: body), !envelope.message.isEmpty {
+            return envelope.message.lowercased()
+        }
+        return body.lowercased()
+    }
+
+    /// Words that are never effort values even when they appear inside a list
+    /// segment (type names from Pydantic union errors, field spellings, JSON
+    /// keys, and prose connectives).
+    static let nonEffortTokens: Set<String> = [
+        "or", "and", "must", "be", "is", "are", "was", "not", "one", "of",
+        "the", "a", "an", "for", "this", "that", "model", "reasoning",
+        "effort", "supported", "support", "supports", "valid", "values",
+        "value", "allowed", "allow", "allows", "choices", "choice", "options",
+        "option", "invalid", "unsupported", "unknown", "only", "accepts",
+        "accept", "accepted", "expects", "expected", "parameter", "param",
+        "field", "please", "use", "set", "to", "in", "range", "between",
+        "level", "levels", "type", "types", "code", "error", "message",
+        "request", "response", "status", "literal", "int", "integer", "bool",
+        "boolean", "string", "str", "float", "number", "input", "should",
+        "input_value", "default", "with", "on", "at", "by", "as", "from",
+        "into", "than", "less", "greater", "equal", "permitted", "enable",
+        "enabled", "disable", "disabled", "thinking", "least", "most",
+        "does", "do", "did", "cannot", "may", "might", "would", "could"
     ]
 
-    /// The bare adjectives. On their own they introduce a list only when MORE
-    /// than one value follows, because "supported on this endpoint" written
-    /// after a legitimate first value says nothing about that value.
-    static let listIntroducingWords = [
-        "supported", "supports", "valid", "allowed", "accepted", "acceptable",
-        "available", "possible", "choose", "options", "values"
+    static func isExcludedToken(_ word: String) -> Bool {
+        word.isEmpty
+            || word == sentinel
+            || nonEffortTokens.contains(word)
+            || fieldSpellings.contains(word)
+            || word.hasPrefix("reasoning_effort")
+            || word.hasPrefix("reasoning-effort")
+    }
+
+    /// Boundaries that end an announced list: sentence/segment punctuation or
+    /// a validator trailer (`field:`, `value:`, `input_value:`, `param`, `code`).
+    static func cuttingAtBoundary(_ text: String) -> String {
+        let lower = text.lowercased()
+        var end = lower.endIndex
+        for marker in [
+            "field:", "field =", "value:", "value =", "input_value", "input value",
+            "param:", "\"param\"", "\"code\"", "code:", ";", "\n"
+        ] {
+            if let range = lower.range(of: marker), range.lowerBound < end {
+                end = range.lowerBound
+            }
+        }
+        // A period ends the list unless it is a decimal point between digits.
+        var index = lower.startIndex
+        while index < lower.endIndex && index < end {
+            if lower[index] == "." {
+                let next = lower.index(after: index)
+                let prevIsDigit = index > lower.startIndex && lower[lower.index(before: index)].isNumber
+                let nextIsDigit = next < lower.endIndex && lower[next].isNumber
+                if !(prevIsDigit && nextIsDigit) {
+                    end = index
+                    break
+                }
+            }
+            index = lower.index(after: index)
+        }
+        return String(lower[..<end])
+    }
+
+    /// Phrases that introduce the LIST of accepted values. Matched with word
+    /// boundaries (`\buse\b` never matches `because`, `\ballowed\b` never
+    /// matches `disallowed`). Longest phrases are preferred at one position.
+    static let listMarkers = [
+        "supported values are", "supported values", "valid values are", "valid values",
+        "allowed values are", "allowed values", "accepted values are", "accepted values",
+        "available values are", "available values", "supported types are", "supported types",
+        "must be one of", "should be one of", "expected one of", "must be", "should be",
+        "input should be", "choose from", "use one of", "use", "expected:", "expected",
+        "allowed:", "allowed", "supported:", "options are", "options:", "options",
+        "one of", "only supports", "only support", "only allows", "only allow",
+        "accepts", "values are", "here are"
     ]
 
-    static func announcesList(_ tail: String, withValuesFollowing count: Int) -> Bool {
-        if listIntroducingPhrases.contains(where: { tail.contains($0) }) { return count >= 1 }
-        return count >= 2 && listIntroducingWords.contains(where: { tail.contains($0) })
+    static func markerRegex(_ marker: String) -> NSRegularExpression? {
+        let escaped = NSRegularExpression.escapedPattern(for: marker)
+            .replacingOccurrences(of: " ", with: #"\s+"#)
+        let trailingBoundary = marker.last?.isLetter == true ? #"\b"# : ""
+        let leadingBoundary = marker.first?.isLetter == true ? #"\b"# : ""
+        return try? NSRegularExpression(pattern: leadingBoundary + escaped + trailingBoundary)
+    }
+
+    /// Candidate list segments in `text`, in textual order: segments after
+    /// list-introducing markers first, then (optionally) bounded tails after
+    /// field mentions. Every segment is cut at sentence/trailer boundaries
+    /// before any token is read.
+    static func listSegments(in text: String, includeFieldTail: Bool) -> [(segment: String, explicit: Bool)] {
+        let lower = text.lowercased()
+        let fullRange = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        var hits: [(range: Range<String.Index>, length: Int)] = []
+        for marker in listMarkers.sorted(by: { $0.count > $1.count }) {
+            guard let regex = markerRegex(marker) else { continue }
+            for match in regex.matches(in: lower, range: fullRange) {
+                guard let range = Range(match.range, in: lower) else { continue }
+                let overlaps = hits.contains {
+                    $0.range.lowerBound <= range.lowerBound && range.upperBound <= $0.range.upperBound
+                }
+                if !overlaps {
+                    hits.append((range, marker.count))
+                }
+            }
+        }
+        hits.sort { lhs, rhs in
+            lhs.range.lowerBound != rhs.range.lowerBound
+                ? lhs.range.lowerBound < rhs.range.lowerBound
+                : lhs.length > rhs.length
+        }
+        var result: [(String, Bool)] = []
+        for hit in hits {
+            let cut = cuttingAtBoundary(String(lower[hit.range.upperBound...]))
+            if !cut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result.append((cut, true))
+            }
+        }
+        if includeFieldTail {
+            // Field-tail segments come after every explicit marker segment.
+            var tails: [(Int, String)] = []
+            for spelling in fieldSpellings {
+                var search = lower.startIndex
+                while search < lower.endIndex,
+                      let found = lower.range(of: spelling, range: search..<lower.endIndex) {
+                    let offset = lower.distance(from: lower.startIndex, to: found.lowerBound)
+                    let cut = cuttingAtBoundary(String(lower[found.upperBound...]))
+                    if !cut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        tails.append((offset, cut))
+                    }
+                    search = found.upperBound
+                }
+            }
+            for (_, cut) in tails.sorted(by: { $0.0 < $1.0 }) {
+                result.append((cut, false))
+            }
+        }
+        return result
+    }
+
+    /// Tokens in one list segment: known canonical words anywhere in the
+    /// segment, unknown words only when single-quoted/backticked (never
+    /// double-quoted JSON envelope strings).
+    static func tokens(in segment: String) -> (all: [String], known: [String]) {
+        let rawPieces = segment.components(
+            separatedBy: CharacterSet(charactersIn: ",|/ \n\t\r:()[]{}<>")
+        )
+        var all: [String] = []
+        var known: [String] = []
+        for piece in rawPieces {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let startsSingle = trimmed.first == "'" || trimmed.first == "`"
+            let word = trimmed
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?"))
+                .lowercased()
+            guard word.count >= 2, word.count <= 24,
+                  word.first?.isLetter == true,
+                  word.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+                  !isExcludedToken(word)
+            else { continue }
+            let isKnown = CloudReasoningVocabulary.canonical.contains(word)
+            if isKnown {
+                if !known.contains(word) { known.append(word) }
+                if !all.contains(word) { all.append(word) }
+            } else if startsSingle {
+                if !all.contains(word) { all.append(word) }
+            }
+        }
+        return (all, known)
+    }
+
+    /// Values the refusal explicitly says were rejected, from every common
+    /// position (`value: 'X'`, `input_value='X'`, `Invalid value: 'X'`,
+    /// `does not support 'X'`, `'X' is not supported`, `Unexpected reasoning
+    /// effort X`, `reasoning_effort='X'`, Pydantic `input`), plus the probe
+    /// sentinel. Never includes a field spelling.
+    static func rejectedValues(message: String, envelope: ErrorEnvelope?) -> Set<String> {
+        var rejected: Set<String> = [sentinel]
+        let sources = [message.lowercased()]
+        let patterns = [
+            #"(?:input_value|value)\s*[:=]\s*['"`]([a-z][a-z0-9_-]*)['"`]"#,
+            #"(?:invalid|unsupported)\s+value\s*:?\s*['"`]([a-z][a-z0-9_-]*)"#,
+            #"reasoning[_ -]?effort['"`]?\s*=\s*['"`]?([a-z][a-z0-9_-]*)"#,
+            #"reasoning[_ -]?effort['"`]?\s*:\s*['"`]([a-z][a-z0-9_-]*)['"`]"#,
+            #"does\s+not\s+support\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
+            #"['"`]([a-z][a-z0-9_-]*)['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#,
+            #"unexpected\s+reasoning\s+effort\s+['"`]?([a-z][a-z0-9_-]*)"#,
+            #"reasoning[_ -]?effort['"`]?\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
+            #"(?:for|on)\s+reasoning[_ -]?effort\s*:?\s*['"`]([a-z][a-z0-9_-]*)['"`]"#
+        ]
+        for source in sources {
+            let nsRange = NSRange(source.startIndex..<source.endIndex, in: source)
+            for pattern in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+                for match in regex.matches(in: source, range: nsRange) where match.numberOfRanges > 1 {
+                    guard let range = Range(match.range(at: 1), in: source) else { continue }
+                    let word = String(source[range]).lowercased()
+                    if !isExcludedToken(word) {
+                        rejected.insert(word)
+                    }
+                }
+            }
+        }
+        if let envelope {
+            for input in envelope.inputs {
+                let word = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !word.isEmpty, !isExcludedToken(word) {
+                    rejected.insert(word)
+                }
+            }
+        }
+        return rejected
     }
 
     /// The ladder a refusal body names, or nil.
     ///
-    /// Only a body that names the field is read, and it must name at least two
-    /// values: one token is as likely to be the model name or a stray word as
-    /// an option, and inventing a ladder sends values the provider rejects.
-    /// Tokens are accepted whether or not this build knows them; ordering
-    /// unknown ones is `CloudReasoningVocabulary.canonicalOrder`'s job.
+    /// Only a body that names the field (in its message, `param`, or
+    /// `detail[].loc`) is read. Candidates come ONLY from announced list
+    /// segments or bounded tails after the field name — never from
+    /// `field:`/`value:` trailers — and never include field spellings, type
+    /// words, the sentinel, or the value the refusal just rejected. Requires
+    /// at least two known canonical values so prose is never mistaken for a
+    /// menu; unknown words are kept only when single-quoted inside that list.
     public static func ladder(fromRefusalBody body: String) -> [String]? {
-        let lower = body.lowercased()
-        guard let field = fieldRange(in: lower) else { return nil }
-        let tail = String(lower[field.upperBound...])
-        let separators = CharacterSet(charactersIn: ",|/ \n\t\r;:")
-            .union(.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-_\"'`")))
-        let rawTokens = tail.components(separatedBy: separators)
-        let noise: Set<String> = [
-            "or", "and", "must", "be", "is", "are", "was", "not", "one", "of",
-            "the", "a", "an", "for", "this", "that", "model", "reasoning",
-            "effort", "supported", "support", "supports", "valid", "values",
-            "value", "allowed", "choices", "choice", "options", "option",
-            "invalid", "unsupported", "unknown", "only", "accepts", "accepted",
-            "expects", "expected", "parameter", "field", "please", "use", "set",
-            "to", "in", "range", "between", "level", "levels", "type",
-            // JSON envelope keys. A raw error body is what this parser is fed,
-            // and an envelope names its shape beside the message: without these
-            // `{"code":"invalid_request", …}` offered its own housekeeping words
-            // as effort values.
-            "param", "code", "error", "message", "request", "response", "status"
-        ]
-        // A provider's own message quotes a value with a single quote or a
-        // backtick; a raw JSON body quotes EVERY string the same way, including
-        // the envelope's `"type"`/`"code"`. Double quotes therefore do not count
-        // as quoting, so `invalid_request_error` is not offered as an effort
-        // level. The cost is that an UNKNOWN value the provider wrapped in
-        // double quotes is missed, which is the conservative direction: known
-        // values never needed the marker, and the probe, the override and Test
-        // & Sync's re-probe still answer for the rest.
-        var tokens: [String] = []
-        var quoted: Set<String> = []
-        var subject: String?
-        var subjectWasQuoted = false
-        var subjectRawIndex = 0
-        var afterSubject: [String] = []
-        for (index, raw) in rawTokens.enumerated() {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let wasQuoted = trimmed.first.map { $0 == "'" || $0 == "`" } ?? false
-            let word = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`[](){}<>"))
-            guard word.count >= 2, word.count <= 24,
-                  word.first?.isLetter == true,
-                  word.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
-                  !noise.contains(word),
-                  word != sentinel
-            else { continue }
-            // The FIRST non-noise token after the field name is the value the
-            // provider just REJECTED in the shapes that matter ("Invalid value
-            // for reasoning_effort: 'turbo'. Supported values are: low, ...").
-            // Admitting it because it was quoted offered the offending value as
-            // an option, and picking it re-sent what the endpoint had already
-            // refused. A quoted UNKNOWN is therefore admitted only from the
-            // second value onwards, inside the list the provider names; the cost
-            // is that a ladder whose FIRST value this build has never heard of is
-            // missed, which is the conservative direction (the probe, the
-            // override and Test & Sync's re-probe all still answer).
-            if subject == nil {
-                subject = word
-                subjectWasQuoted = wasQuoted
-                subjectRawIndex = index
-            } else {
-                afterSubject.append(word)
-                if wasQuoted { quoted.insert(word) }
+        guard namesReasoningEffortField(body) else { return nil }
+        let envelope = errorEnvelope(from: body)
+        let message = messageText(from: body)
+        let rejected = rejectedValues(message: message, envelope: envelope)
+        for (segment, _) in listSegments(in: message, includeFieldTail: true) {
+            let parsed = tokens(in: segment)
+            let kept = parsed.all.filter { !rejected.contains($0) }
+            let knownCount = kept.filter { CloudReasoningVocabulary.canonical.contains($0) }.count
+            guard knownCount >= 2 else { continue }
+            let ordered = CloudReasoningVocabulary.canonicalOrder(kept)
+            if ordered.count >= 2 { return ordered }
+        }
+        return nil
+    }
+
+    /// Explicit field-level refusal phrasing: the endpoint does not accept the
+    /// `reasoning_effort` parameter itself, regardless of value. Checked
+    /// BEFORE any value heuristic (including `code: "unsupported_value"`,
+    /// which SubQ and gateways also attach to field-level refusals).
+    static func isExplicitFieldRefusal(message: String, code: String?, locations: [String]) -> Bool {
+        let lower = message.lowercased()
+        let hasValueListPhrase = [
+            "input should be", "must be one of", "supported values", "supported types",
+            "invalid value", "unsupported value", "does not support '", "unexpected reasoning effort"
+        ].contains { lower.contains($0) }
+        for spelling in fieldSpellings {
+            let escaped = NSRegularExpression.escapedPattern(for: spelling)
+            // `reasoning_effort is not supported` (optionally quoted field
+            // name). Deliberately does NOT allow `='none'` or `'high'` between
+            // the field and `is not supported`: those are value complaints.
+            let strictPattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:not\s+supported|unsupported|not\s+allowed|not\s+permitted)\b"#
+            if lower.range(of: strictPattern, options: .regularExpression) != nil {
+                return true
             }
-            tokens.append(word)
+            if !hasValueListPhrase {
+                let loosePattern = #"['"`]?\#(escaped)['"`]?\s+(?:is|are)\s+(?:invalid|unrecognized|unknown)\b"#
+                if lower.range(of: loosePattern, options: .regularExpression) != nil {
+                    return true
+                }
+            }
+            let modelRefusesPattern = #"(?:does\s+not\s+support|doesn't\s+support|not\s+support)\s+['"`]?\#(escaped)\b"#
+            if lower.range(of: modelRefusesPattern, options: .regularExpression) != nil {
+                return true
+            }
         }
-        // A QUOTED subject is the rejected value when the words after it
-        // introduce a list: "Invalid value for reasoning_effort: 'high'.
-        // Supported values are: low, medium." used to yield low, medium AND
-        // high -- a KNOWN value the endpoint had just refused, so picking it
-        // re-sent the failed request. The rule is deliberately narrow: the
-        // subject must be quoted and the list must be announced AFTER it.
-        if subjectWasQuoted,
-           announcesList(
-               rawTokens.dropFirst(subjectRawIndex + 1).joined(separator: " "),
-               withValuesFollowing: afterSubject.count
-           ),
-           let subject, tokens.first == subject {
-            tokens.removeFirst()
+        let fieldNamedInMessage = fieldRange(in: lower) != nil
+        let fieldNamedInLocation = locations.contains { fieldRange(in: $0.lowercased()) != nil }
+        if (fieldNamedInMessage || fieldNamedInLocation), !hasValueListPhrase {
+            let fieldPhrases = [
+                "unsupported parameter", "unsupported_parameter",
+                "unrecognized request argument", "unrecognized parameter",
+                "unknown parameter", "unknown field", "unexpected field",
+                "extra fields not permitted", "extra_forbidden",
+                "additional properties", "not a valid parameter",
+                "no such parameter", "parameter is not supported",
+                "field is not supported"
+            ]
+            if fieldPhrases.contains(where: { lower.contains($0) }) {
+                return true
+            }
         }
-        // At least two KNOWN values must be present before any ladder is
-        // believed. Prose after the field name ("reasoning_effort is not
-        // supported for deepseek-v4 flash") is otherwise indistinguishable
-        // from a list, and an invented ladder sends values a provider rejects.
-        // Unknown words are kept only when the provider itself quoted them from
-        // the second value onwards, which is how a value this build has not
-        // heard of is meant to arrive -- and how the one it just refused is kept
-        // out.
-        let known = tokens.filter { CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count }
-        guard known.count >= 2 else { return nil }
-        let kept = tokens.filter {
-            CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count || quoted.contains($0)
+        if code == "unsupported_parameter" || code == "unknown_parameter" {
+            return true
         }
-        let ordered = CloudReasoningVocabulary.canonicalOrder(kept)
-        return ordered.count >= 2 ? ordered : nil
+        return false
     }
 
     /// Whether a body that names the field is talking about the VALUE it was
     /// sent, rather than about the field itself.
     ///
-    /// The probe sends `sentinel`, which no provider accepts, so its own
-    /// value-level answer ("Invalid value for reasoning_effort: …") proves the
-    /// field EXISTS and says nothing about the values it honours. Recording
-    /// that as "this model has no reasoning control" hid a working menu for
-    /// good, and the ack path can make the same mistake: the operator's chosen
-    /// value can itself be the thing an endpoint objects to, and a durable
-    /// model-wide refusal is not what one rejected value means.
-    ///
-    /// The token-budget spellings are here for the same reason from the other
-    /// direction: the probe's deliberately tiny reply budget can be what a
-    /// strict endpoint objects to ("max_tokens must be at least 16 when
-    /// reasoning_effort is set"), so a body naming another field the request
-    /// sent is not a statement that the effort field is unwelcome.
+    /// Value-level refusals prove the parameter exists: they must never write
+    /// `CloudReasoningMemory.declineReasoningEffort` or
+    /// `CloudReasoningPolicy.recordRefusal`. Recognises OpenAI `unsupported
+    /// value` / `unsupported_value`, Pydantic/vLLM/Fireworks `Input should be`
+    /// literal errors, `must be one of` / `must be <effort> or <effort>`,
+    /// `expected one of` / `expected:`, `only supports` / `only allows`,
+    /// `unexpected reasoning effort`, `not a valid value/choice/option`,
+    /// value-as-subject `'<value>' is not supported` / `is invalid`,
+    /// `does not support '<value>'`, and thinking-only / disabling-thinking
+    /// refusals naming `reasoning_effort` or `none`.
     public static func refusalIsAboutTheValue(_ body: String) -> Bool {
-        let lower = body.lowercased()
-        if lower.contains(sentinel) { return true }
-        if lower.contains("invalid value") { return true }
-        // OpenAI-style validators answer `code: "unsupported_value"` with
-        // "Unsupported value: 'high' for reasoning_effort. Supported values
-        // are: ...". That is a value complaint, NOT a refusal of the field:
-        // treating it as a schema refusal latched `reasoning_effort` off and
-        // hid the composer's Reasoning menu across relaunches.
-        if lower.contains("unsupported value") || lower.contains("unsupported_value") {
+        let envelope = errorEnvelope(from: body)
+        let message = messageText(from: body)
+        let lowerBody = body.lowercased()
+        if lowerBody.contains(sentinel) || message.contains(sentinel) { return true }
+        let locations = envelope?.locations ?? []
+        let fieldNamed = fieldRange(in: message) != nil
+            || fieldRange(in: lowerBody) != nil
+            || locations.contains { fieldRange(in: $0.lowercased()) != nil }
+        guard fieldNamed else { return false }
+
+        if isExplicitFieldRefusal(message: message, code: envelope?.code, locations: locations) {
+            return false
+        }
+
+        if message.contains("invalid value") || message.contains("unsupported value") {
             return true
         }
-        // "Invalid reasoning_effort" is the same answer with the word ORDER
-        // flipped: the parameter is recognised and the value is what it
-        // objects to. Checked per spelling so a JSON-schema validator's
-        // hyphenated form counts too.
-        for spelling in fieldSpellings where lower.contains("invalid " + spelling) {
+        // `code: "unsupported_value"` from the parsed envelope (never a bare
+        // substring elsewhere in the JSON that could belong to another
+        // field). When `param` names a different field (`temperature`), the
+        // code is about that field, not `reasoning_effort`.
+        if envelope?.code == "unsupported_value" {
+            let paramNamesOtherField = locations.contains { loc in
+                let l = loc.lowercased()
+                return !l.isEmpty && fieldRange(in: l) == nil
+                    && ["temperature", "top_p", "presence_penalty", "max_tokens"].contains(where: { l.contains($0) })
+            }
+            if !paramNamesOtherField { return true }
+        } else if envelope == nil, lowerBody.contains("unsupported_value") {
             return true
         }
-        // "'reasoning_effort' does not support 'none'" (or "reasoning_effort
-        // does not support none") names the field as the subject and a value
-        // as the object: the field exists, that value is refused. By contrast
-        // "this model does not support reasoning_effort" has the model as the
-        // subject and is a field-level refusal.
-        if let range = lower.range(of: "does not support") {
-            let before = String(lower[..<range.lowerBound])
-            let after = String(lower[range.upperBound...])
-            if namesReasoningEffortField(before) {
+
+        for spelling in fieldSpellings where message.contains("invalid " + spelling) {
+            return true
+        }
+        if message.contains("input should be")
+            || message.contains("unexpected reasoning effort")
+            || message.contains("not a valid value")
+            || message.contains("not a valid choice")
+            || message.contains("not a valid option") {
+            return true
+        }
+
+        let effortWords = #"(?:none|minimal|low|medium|high|xhigh|max|adaptive|off|disabled)"#
+        let valuePatterns = [
+            #"(?:must|should)\s+be\s+(?:one\s+of\s+)?['"`]?"# + effortWords + #"\b"#,
+            #"expected\s*(?:one\s+of\s*:?|:)\s*['"`]?"# + effortWords + #"\b"#,
+            #"expected\s+['"`]?"# + effortWords + #"\b"#,
+            #"only\s+(?:supports?|allows?)\s+['"`]?"# + effortWords + #"\b"#,
+            #"only\s+['"`]"# + effortWords + #"['"`]\s+is\s+(?:supported|allowed)"#,
+            #"['"`]?"# + effortWords + #"['"`]?\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)\b"#,
+            #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s+is\s+(?:not\s+supported|unsupported|not\s+valid|invalid)\b"#
+        ]
+        for pattern in valuePatterns {
+            if message.range(of: pattern, options: .regularExpression) != nil { return true }
+        }
+
+        if let range = message.range(of: "does not support") {
+            let before = String(message[..<range.lowerBound])
+            let after = String(message[range.upperBound...])
+            if fieldRange(in: before) != nil {
                 let valueFollows = CloudReasoningVocabulary.canonical.contains { value in
                     let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: value) + #"\b"#
                     return after.range(of: pattern, options: .regularExpression) != nil
@@ -377,9 +636,21 @@ nonisolated public enum CloudReasoningProbe {
                 if valueFollows { return true }
             }
         }
-        return lower.contains("max_tokens")
-            || lower.contains("max completion tokens")
-            || lower.contains("max_completion_tokens")
+
+        let mentionsNoneOrEffort = message.contains("none") || fieldRange(in: message) != nil
+        if mentionsNoneOrEffort,
+           message.contains("thinking-only")
+            || message.contains("thinking only")
+            || message.contains("cannot be disabled")
+            || message.contains("can't be disabled")
+            || message.contains("disabling thinking")
+            || message.contains("cannot disable thinking") {
+            return true
+        }
+
+        return message.contains("max_tokens")
+            || message.contains("max completion tokens")
+            || message.contains("max_completion_tokens")
     }
 
     /// Picks a `reasoning_effort` value from `options` for a summarizer pass,
@@ -388,14 +659,15 @@ nonisolated public enum CloudReasoningProbe {
     /// Summarization wants the least reasoning that still writes a faithful
     /// digest: reasoning tokens share `max_tokens` with the summary, and
     /// SubQ documents `low` for short answers and extraction. Preference
-    /// order is `low`, then `minimal`, then `medium`, then `high`, then the
+    /// order is `low`, then `medium`, then `minimal` (Fireworks' global enum
+    /// omits `minimal` and 400s on it before mapping), then `high`, then the
     /// first non-`none` option in canonical order (`none` is only used when
     /// it is the ONLY option). Never invents a value outside `options` --
     /// Synthetic's `["low", "medium", "xhigh"]` must never receive `"high"`.
     public static func summarizerEffort(fromOptions options: [String]) -> String? {
         let ordered = CloudReasoningVocabulary.canonicalOrder(options)
         guard !ordered.isEmpty else { return nil }
-        for preferred in ["low", "minimal", "medium", "high"] where ordered.contains(preferred) {
+        for preferred in ["low", "medium", "minimal", "high"] where ordered.contains(preferred) {
             return preferred
         }
         if let nonOff = ordered.first(where: { !CloudReasoningVocabulary.meansOff($0) }) {
@@ -440,91 +712,51 @@ nonisolated public enum CloudReasoningProbe {
     /// rejected `reasoning_effort` value with a supported one.
     ///
     /// Distinct from `ladder(fromRefusalBody:)` (which builds a composer menu
-    /// and therefore demands two known values and reads forward from the
-    /// field name): a retry can use a single named supported value, a list
-    /// that appears BEFORE `param: "reasoning_effort"` in a JSON envelope, or
-    /// a template message like `Unexpected reasoning effort high. Supported
-    /// types are xhigh (default), medium, and low.` where the rejected value
-    /// is unquoted. Returns nil when the body names no accepted values.
+    /// and therefore demands two known values): a retry can use a single
+    /// named supported value (`Input should be 'low'`, `Only 'low' is
+    /// supported`, `Supported values are: max`), a list that appears before
+    /// `param` in a JSON envelope, or a template message like `Unexpected
+    /// reasoning effort high. Supported types are xhigh (default), medium,
+    /// and low.` Candidates are read ONLY from list-introducing segments
+    /// (never `field:`/`value:` trailers), exclude field spellings, type
+    /// words, and the sentinel, and always have the rejected value removed.
+    /// Returns nil when the body names no accepted values.
     public static func acceptedEfforts(fromRefusalBody body: String) -> [String]? {
-        let lower = body.lowercased()
-        let messageText: String
-        if let data = body.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let error = object["error"] as? [String: Any],
-               let message = error["message"] as? String {
-                messageText = message.lowercased()
-            } else if let message = object["message"] as? String {
-                messageText = message.lowercased()
-            } else if let error = object["error"] as? String {
-                messageText = error.lowercased()
-            } else {
-                messageText = lower
-            }
-        } else {
-            messageText = lower
-        }
-
-        let listMarkers = [
-            "supported values are", "supported values", "valid values are", "valid values",
-            "allowed values are", "allowed values", "accepted values are", "accepted values",
-            "supported types are", "supported types", "must be one of", "should be one of",
-            "choose from", "one of"
-        ]
-        var candidates: [String] = []
-        for marker in listMarkers {
-            guard let range = messageText.range(of: marker) else { continue }
-            let tail = String(messageText[range.upperBound...])
-            let listPart: String
-            if let stop = tail.firstIndex(where: { $0 == "." || $0 == ";" }) {
-                listPart = String(tail[..<stop])
-            } else {
-                listPart = tail
-            }
-            let separators = CharacterSet(charactersIn: ",|/ \n\t\r;:")
-                .union(.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-_")))
-            let words = listPart.components(separatedBy: separators).map {
-                $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'`[](){}<>"))
-            }
-            let known = CloudReasoningVocabulary.canonicalOrder(words.filter {
-                CloudReasoningVocabulary.canonical.contains($0)
-            })
-            if !known.isEmpty {
-                candidates = known
-                break
+        guard namesReasoningEffortField(body) else { return nil }
+        let envelope = errorEnvelope(from: body)
+        let message = messageText(from: body)
+        let rejected = rejectedValues(message: message, envelope: envelope)
+        for (segment, explicit) in listSegments(in: message, includeFieldTail: true) {
+            let parsed = tokens(in: segment)
+            let kept = parsed.all.filter { !rejected.contains($0) }
+            let knownKept = kept.filter { CloudReasoningVocabulary.canonical.contains($0) }
+            // An explicitly announced list may name a single supported value
+            // (including an unknown one the provider quoted); an unannounced
+            // field tail still needs at least two known values so prose is
+            // never mistaken for a ladder.
+            if explicit {
+                if !kept.isEmpty, (!knownKept.isEmpty || kept.count == 1) {
+                    return CloudReasoningVocabulary.canonicalOrder(kept)
+                }
+            } else if knownKept.count >= 2 {
+                return CloudReasoningVocabulary.canonicalOrder(kept)
             }
         }
-        if candidates.isEmpty, let parsed = ladder(fromRefusalBody: body) {
-            candidates = parsed
-        }
-        guard !candidates.isEmpty else { return nil }
-
-        // Never offer back the exact value the refusal just rejected.
-        var rejected: String?
-        let rejectedPatterns = [
-            #"(?:invalid|unsupported)\s+value\s*:?\s*['"`]?([a-z][a-z0-9_-]*)"#,
-            #"reasoning[_ -]?effort['"`]?\s*:?\s+['"`]?([a-z][a-z0-9_-]*)"#
-        ]
-        for pattern in rejectedPatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(
-                      in: messageText,
-                      range: NSRange(messageText.startIndex..<messageText.endIndex, in: messageText)
-                  ),
-                  match.numberOfRanges > 1,
-                  let wordRange = Range(match.range(at: 1), in: messageText)
-            else { continue }
-            let word = String(messageText[wordRange])
-            if CloudReasoningVocabulary.canonical.contains(word) {
-                rejected = word
-                break
+        // "Only 'low' is supported" names one value without a list marker.
+        if let regex = try? NSRegularExpression(
+            pattern: #"only\s+['"`]([a-z][a-z0-9_-]*)['"`]\s+is\s+(?:supported|allowed)"#
+        ) {
+            let nsRange = NSRange(message.startIndex..<message.endIndex, in: message)
+            if let match = regex.firstMatch(in: message, range: nsRange),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: message) {
+                let word = String(message[range]).lowercased()
+                if !isExcludedToken(word), !rejected.contains(word) {
+                    return [word]
+                }
             }
         }
-        if let rejected {
-            let filtered = candidates.filter { $0 != rejected }
-            if !filtered.isEmpty { candidates = filtered }
-        }
-        return candidates.isEmpty ? nil : candidates
+        return nil
     }
 
     /// The probe's own request body: one short user turn, one output token,

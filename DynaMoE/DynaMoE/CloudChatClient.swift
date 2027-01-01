@@ -455,7 +455,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         reasoningEffortIsSent: Bool? = nil,
         reasoningEffortOverride: String? = nil,
         temperatureOverride: Double? = nil,
-        omitTemperature: Bool = false
+        omitTemperature: Bool = false,
+        topPOverride: Double? = nil,
+        omitTopP: Bool = false,
+        presencePenaltyOverride: Double? = nil,
+        omitPresencePenalty: Bool = false
     ) throws -> URLRequest {
         let wantsCacheKey = cacheKeyIsSent
             ?? (includeCacheKey && willSendCacheKey(params: params, model: model))
@@ -484,8 +488,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             stream: true,
             streamOptions: includeUsage ? Body.StreamOptions(includeUsage: true) : nil,
             temperature: omitTemperature ? nil : (temperatureOverride ?? params.temperature),
-            topP: params.topP,
-            presencePenalty: params.presencePenalty,
+            topP: omitTopP ? nil : (topPOverride ?? params.topP),
+            presencePenalty: omitPresencePenalty ? nil : (presencePenaltyOverride ?? params.presencePenalty),
             maxTokens: params.maxTokens,
             stop: (params.stop?.isEmpty == false) ? params.stop : nil,
             tools: (tools?.isEmpty == false) ? tools : nil,
@@ -551,6 +555,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var omitTemperature = false
                     var retriedTemperature = false
                     var temperatureRejectionStatus: Int? = nil
+                    var topPOverride: Double? = nil
+                    var omitTopP = false
+                    var retriedTopP = false
+                    var topPRejectionStatus: Int? = nil
+                    var presencePenaltyOverride: Double? = nil
+                    var omitPresencePenalty = false
+                    var retriedPresencePenalty = false
+                    var presencePenaltyRejectionStatus: Int? = nil
                     // Remembered only when the retry WITHOUT the field
                     // succeeds AND the refusal named the field. A 400 is not
                     // proof the field was the reason: an unknown model name, a
@@ -571,12 +583,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var retriedWithoutReasoningEffort = false
                     var reasoningRejectionStatus: Int?
                     var reasoningRejectionBody: String?
-                    // Eight attempts: the initial one plus one per optional
-                    // hint (`stream_options`, `x-session-affinity`,
-                    // `x-session-id`, `prompt_cache_key`, `reasoning_effort`),
-                    // plus one `reasoning_effort` value-swap retry and one
-                    // `temperature` adjustment retry.
-                    for _ in 0..<8 {
+                    // Driven by `while` bounded by the per-flag booleans rather
+                    // than a hardcoded attempt count: every `continue` below
+                    // flips a one-shot flag (or drops a field permanently for
+                    // this turn), so no combination of refusals (`stream_options`,
+                    // `x-session-affinity`, `x-session-id`, `prompt_cache_key`,
+                    // `reasoning_effort` value swap + field drop, `temperature`,
+                    // `top_p`, `presence_penalty`) can exhaust the budget.
+                    while true {
                         // Resolved BEFORE the send and reused by the retry
                         // predicate below: the latch is process-wide, so a
                         // concurrent request declaring this endpoint
@@ -610,7 +624,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 reasoningEffortIsSent: sentReasoningEffort,
                                 reasoningEffortOverride: reasoningEffortOverride,
                                 temperatureOverride: temperatureOverride,
-                                omitTemperature: omitTemperature
+                                omitTemperature: omitTemperature,
+                                topPOverride: topPOverride,
+                                omitTopP: omitTopP,
+                                presencePenaltyOverride: presencePenaltyOverride,
+                                omitPresencePenalty: omitPresencePenalty
                             )
                         } catch {
                             let failure = CloudTurnFailure.transport(
@@ -730,28 +748,78 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 temperatureRejectionStatus = http.statusCode
                                 continue
                             }
+                            // Fixed-sampling recovery for `top_p` and
+                            // `presence_penalty` (Moonshot/Kimi pin `top_p` at
+                            // 0.95 and penalties at 0 right after pinning
+                            // `temperature` at 1). Retries with the named fixed
+                            // value when stated, else omits that field. Never
+                            // latched; `reasoning_effort` and `prompt_cache_key`
+                            // are untouched.
+                            let sentTopP = omitTopP ? nil : (topPOverride ?? params.topP)
+                            if !retriedTopP,
+                               Self.shouldRetryWithAdjustedSampling(
+                                   status: http.statusCode,
+                                   body: body,
+                                   field: "top_p",
+                                   sentValue: sentTopP
+                               ) {
+                                retriedTopP = true
+                                let nextTopP = Self.samplingRetryValue(for: body, field: "top_p")
+                                omitTopP = nextTopP == nil
+                                topPOverride = nextTopP
+                                topPRejectionStatus = http.statusCode
+                                continue
+                            }
+                            let sentPresencePenalty = omitPresencePenalty
+                                ? nil
+                                : (presencePenaltyOverride ?? params.presencePenalty)
+                            if !retriedPresencePenalty,
+                               Self.shouldRetryWithAdjustedSampling(
+                                   status: http.statusCode,
+                                   body: body,
+                                   field: "presence_penalty",
+                                   sentValue: sentPresencePenalty
+                               ) {
+                                retriedPresencePenalty = true
+                                let nextPenalty = Self.samplingRetryValue(for: body, field: "presence_penalty")
+                                omitPresencePenalty = nextPenalty == nil
+                                presencePenaltyOverride = nextPenalty
+                                presencePenaltyRejectionStatus = http.statusCode
+                                continue
+                            }
+                            let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey)
                             if sentReasoningEffort,
-                               Self.shouldRetryWithoutReasoningEffort(status: http.statusCode, body: body) {
-                                let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey)
+                               Self.shouldRetryWithoutReasoningEffort(status: http.statusCode, body: parserBody) {
                                 // A VALUE-level refusal proves the FIELD exists.
                                 // Prefer retrying with a supported rung from the
                                 // ladder the refusal named so a reasoning-first
                                 // model does not fall back to its expensive default
                                 // effort -- and never latch the field off for it.
+                                let sentEffort = reasoningEffortOverride ?? params.reasoningEffort
+                                let normalizedSent = sentEffort.map {
+                                    CloudReasoningVocabulary.normalized($0)
+                                }
                                 if CloudReasoningProbe.refusalIsAboutTheValue(parserBody),
                                    !retriedReasoningEffortValue,
-                                   let accepted = CloudReasoningProbe.acceptedEfforts(fromRefusalBody: parserBody),
-                                   let replacement = CloudReasoningProbe.replacementEffort(
-                                       in: accepted,
-                                       forRejected: reasoningEffortOverride ?? params.reasoningEffort
-                                   ) {
-                                    retriedReasoningEffortValue = true
-                                    reasoningEffortOverride = replacement
-                                    DiagLog.info(
-                                        "CloudReasoning",
-                                        "endpoint=\(self.chatURL.host ?? "provider") refused reasoning_effort value status=\(http.statusCode); retrying with a supported value"
-                                    )
-                                    continue
+                                   let accepted = CloudReasoningProbe.acceptedEfforts(fromRefusalBody: parserBody) {
+                                    // Never offer back the value this request
+                                    // actually sent, even if the parser missed
+                                    // the provider's spelling of the rejection.
+                                    let filtered = accepted.filter {
+                                        CloudReasoningVocabulary.normalized($0) != normalizedSent
+                                    }
+                                    if let replacement = CloudReasoningProbe.replacementEffort(
+                                        in: filtered,
+                                        forRejected: sentEffort
+                                    ) {
+                                        retriedReasoningEffortValue = true
+                                        reasoningEffortOverride = replacement
+                                        DiagLog.info(
+                                            "CloudReasoning",
+                                            "endpoint=\(self.chatURL.host ?? "provider") refused reasoning_effort value status=\(http.statusCode); retrying with a supported value"
+                                        )
+                                        continue
+                                    }
                                 }
                                 includeReasoningEffort = false
                                 reasoningEffortOverride = nil
@@ -783,6 +851,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             if let delay = CloudRetryAfter.seconds(from: http) {
                                 receipt?.record(retryAfterSeconds: delay)
                             }
+                            // Keep the untruncated redacted body on the receipt
+                            // for refusal parsers (max_tokens caps, etc.); the
+                            // failure itself carries only the 240-char summary.
+                            receipt?.record(errorBody: CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey))
                             receipt?.record(failure: failure)
                             continuation.yield(.failed(failure))
                             continuation.finish()
@@ -841,6 +913,18 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             DiagLog.info(
                                 "CloudSampling",
                                 "endpoint=\(self.chatURL.host ?? "provider") refused temperature status=\(temperatureRejectionStatus ?? 0) retry_with_adjusted_temperature_succeeded=true"
+                            )
+                        }
+                        if retriedTopP {
+                            DiagLog.info(
+                                "CloudSampling",
+                                "endpoint=\(self.chatURL.host ?? "provider") refused top_p status=\(topPRejectionStatus ?? 0) retry_with_adjusted_top_p_succeeded=true"
+                            )
+                        }
+                        if retriedPresencePenalty {
+                            DiagLog.info(
+                                "CloudSampling",
+                                "endpoint=\(self.chatURL.host ?? "provider") refused presence_penalty status=\(presencePenaltyRejectionStatus ?? 0) retry_with_adjusted_presence_penalty_succeeded=true"
                             )
                         }
                         if retriedWithoutCacheKey {
@@ -1191,28 +1275,136 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         body: String,
         sentTemperature: Double?
     ) -> Bool {
-        guard status == 400 || status == 422, sentTemperature != nil else { return false }
+        shouldRetryWithAdjustedSampling(
+            status: status,
+            body: body,
+            field: "temperature",
+            sentValue: sentTemperature
+        )
+    }
+
+    /// Sampling field names that bound a field-scoped clause: a phrase after
+    /// `top_p` in `"invalid value for temperature: top_p must be 1"` belongs
+    /// to `top_p`, never to `temperature`.
+    private nonisolated static let samplingFieldNames = [
+        "temperature", "top_p", "presence_penalty", "frequency_penalty",
+        "max_tokens", "max_completion_tokens", "reasoning_effort", "reasoning effort"
+    ]
+
+    /// Slices of the error message starting at each mention of `field` and
+    /// ending at the next sampling-field mention or sentence/segment boundary
+    /// (`.` not between digits, `;`, newline). Scoping to these slices keeps
+    /// `top_p must be 1` inside a temperature error from being read as
+    /// `temperature = 1`.
+    nonisolated static func samplingFieldSlices(in body: String, field: String) -> [String] {
+        let message = CloudReasoningProbe.messageText(from: body)
+        let lower = message.lowercased()
+        let fieldLower = field.lowercased()
+        var slices: [String] = []
+        var search = lower.startIndex
+        while search < lower.endIndex,
+              let found = lower.range(of: fieldLower, range: search..<lower.endIndex) {
+            var end = lower.endIndex
+            // Stop at the next mention of a DIFFERENT sampling field.
+            for other in samplingFieldNames where other != fieldLower {
+                if let nextOther = lower.range(of: other, range: found.upperBound..<lower.endIndex),
+                   nextOther.lowerBound < end {
+                    end = nextOther.lowerBound
+                }
+            }
+            // Stop at `;`, newline, or a non-decimal period.
+            var index = found.upperBound
+            while index < lower.endIndex && index < end {
+                let ch = lower[index]
+                if ch == ";" || ch == "\n" {
+                    end = index
+                    break
+                }
+                if ch == "." {
+                    let next = lower.index(after: index)
+                    let prevDigit = lower[lower.index(before: index)].isNumber
+                    let nextDigit = next < lower.endIndex && lower[next].isNumber
+                    if !(prevDigit && nextDigit) {
+                        end = index
+                        break
+                    }
+                }
+                index = lower.index(after: index)
+            }
+            slices.append(String(lower[found.lowerBound..<end]))
+            search = found.upperBound
+        }
+        return slices
+    }
+
+    /// Whether a 400/422 naming `field` (`temperature`, `top_p`, or
+    /// `presence_penalty`) is worth one retry with an adjusted or omitted
+    /// value. Never latches anything and never touches other fields.
+    nonisolated static func shouldRetryWithAdjustedSampling(
+        status: Int,
+        body: String,
+        field: String,
+        sentValue: Double?
+    ) -> Bool {
+        guard status == 400 || status == 422, sentValue != nil else { return false }
         let lower = body.lowercased()
-        guard lower.contains("temperature") else { return false }
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
+        if CloudTurnFailure.indicatesOutputBudgetRejection(lower) { return false }
+        let slices = samplingFieldSlices(in: body, field: field)
+        if slices.isEmpty {
+            // JSON envelope where `param` names the field and `message` only
+            // says "Invalid value" / "Unsupported value".
+            guard lower.contains(field.lowercased()),
+                  lower.contains("unsupported_value") || lower.contains("invalid value") || lower.contains("unsupported value")
+            else { return false }
+            return true
+        }
         let markers = [
-            "unsupported_value", "unsupported value", "invalid value",
+            "unsupported_value", "unsupported value", "invalid value", "invalid ",
             "fixed", "must be", "only", "not support", "unsupported",
-            "equal to", "allowed", "permitted"
+            "equal to", "allowed", "permitted", "between", "range"
         ]
-        return markers.contains { lower.contains($0) }
+        return slices.contains { slice in markers.contains { slice.contains($0) } }
+    }
+
+    /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
+    /// `fixed at 1`, `must be 0`, `top_p=0.95`), or nil when no fixed value is
+    /// stated (caller then omits the field on its one retry).
+    nonisolated static func samplingRetryValue(for body: String, field: String) -> Double? {
+        let slices = samplingFieldSlices(in: body, field: field)
+        let number = #"(\d+(?:\.\d+)?)(?![\d.])"#
+        let patterns = [
+            #"fixed\s+(?:at|to)\s*[`"']?"# + number,
+            #"must\s+(?:be|equal)\s*(?:equal\s+to\s*)?[`"']?"# + number,
+            #"equal\s+to\s*[`"']?"# + number,
+            #"only\s+(?:supports?\s+|allows?\s+)?[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
+            #"only\s+[`"']?"# + number,
+            NSRegularExpression.escapedPattern(for: field.lowercased()) + #"\s*[=:]\s*[`"']?"# + number
+        ]
+        for slice in slices {
+            let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
+            for pattern in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+                if let match = regex.firstMatch(in: slice, range: nsRange),
+                   match.numberOfRanges > 1,
+                   let range = Range(match.range(at: 1), in: slice),
+                   let value = Double(slice[range]) {
+                    return value
+                }
+            }
+        }
+        return nil
     }
 
     /// The `temperature` to send on that one retry: `1` when the refusal says
     /// temperature is fixed at 1 (or must equal 1), otherwise nil to omit the
-    /// field and let the provider use its own default.
+    /// field and let the provider use its own default. `1.5` / `1.2` never
+    /// match as `1`, and `top_p must be 1` in a temperature error is ignored.
     nonisolated static func temperatureRetryValue(for body: String) -> Double? {
-        let lower = body.lowercased()
-        // `1` (or `1.0`) not followed by another digit, so "must be 10" or
-        // "must be 16" is never misread as "must be 1".
-        let pattern = #"(?:fixed\s+(?:at|to)|must\s+be|must\s+equal|equal\s+to|only\s+(?:supports?\s+)?|temperature\s*[=:]\s*|temperature\s+of\s+)\s*[`"']?1(?:\.0)?[`"']?(?:\s|$|[.,;])"#
-        return lower.range(of: pattern, options: .regularExpression) != nil ? 1 : nil
+        guard let value = samplingRetryValue(for: body, field: "temperature"),
+              value == 1 else { return nil }
+        return 1
     }
 
     /// Whether a body that was already retried WITHOUT `reasoning_effort` is
@@ -1862,7 +2054,8 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
     /// model's ladder via `CloudReasoningPolicy.summarizerReasoningEffort`
     /// (`low` when offered, a ladder-supported rung otherwise, and omitted
     /// for `.noControl` -- including durable refusals -- or `.unknown`).
-    /// Pass `reasoningEffort:` explicitly to override or omit the field.
+    /// Use the sibling overload taking `reasoningEffort:` to pass a specific
+    /// value or `nil` explicitly.
     ///
     /// Temperature is 1 (SubQ Savant rejects any temperature other than 1
     /// with 400 `unsupported_value`, and OpenAI-compatible providers accept

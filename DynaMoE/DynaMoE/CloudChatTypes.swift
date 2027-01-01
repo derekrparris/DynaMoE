@@ -840,8 +840,20 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
     private var terminalResult: CloudTurnResult?
     private var terminalFailure: CloudTurnFailure?
     private var retryAfter: Double?
+    private var lastErrorBody: String?
 
     public init() {}
+
+    /// The untruncated, credential-redacted body of the terminal HTTP error,
+    /// when the failure came from a non-2xx response. `CloudTurnFailure.httpStatus`
+    /// carries only the 240-character display summary for UI and logs; refusal
+    /// parsers (output-cap recovery, reasoning ladders) read this so a cap or
+    /// ladder past character 240 is not cut away. Nil for non-HTTP failures.
+    public var errorBody: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastErrorBody
+    }
 
     /// Whether the request reached the provider's inference path, as far as
     /// the transport could tell. Nil when nothing decided it.
@@ -883,6 +895,14 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Records the untruncated redacted error body for parser callers. Pass
+    /// nil to clear it (e.g. when a later attempt succeeds).
+    func record(errorBody body: String?) {
+        lock.lock()
+        lastErrorBody = body
+        lock.unlock()
+    }
+
     /// Records the transport's current answer. A later attempt or a terminal
     /// event can overwrite it; the last word describes the request the provider
     /// answered.
@@ -902,6 +922,7 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
         spent = true
         terminalResult = result
         terminalFailure = nil
+        lastErrorBody = nil
         lock.unlock()
     }
 
@@ -1150,8 +1171,8 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
         if indicatesContextOverflow(lower), !namesOutputCap, !namesField { return false }
         let overLimitMarkers = [
             "too large", "too long", "too high", "exceed", "greater than",
-            "less than", "at most", "up to", "valid range", "maximum", "max ",
-            "limit", "≤", "<=", ">"
+            "less than", "at most", "up to", "valid range", "range", "between",
+            "maximum", "max ", "limit", "≤", "<=", ">"
         ]
         return overLimitMarkers.contains { lower.contains($0) }
     }
