@@ -7172,6 +7172,72 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
         XCTAssertEqual(secondJSON["max_tokens"] as? Int, 32_768)
     }
 
+    func testMaxTokensCapPastFourKilobytesIsRetainedAndRecoveredEndToEnd() async throws {
+        let padding = String(repeating: "gateway detail ", count: 600)
+        let verboseBody = #"{"error":{"message":"\#(padding)max_tokens is too large: 65536. Maximum allowed is 32768 output tokens."}}"#
+        XCTAssertGreaterThan(verboseBody.count, 8_000)
+
+        let sse = Data("data: {\"choices\":[{\"delta\":{\"content\":\"summary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.responses = [
+            (400, Data(verboseBody.utf8)),
+            (200, sse)
+        ]
+        let host = "summarizer-8k-cap-\(UUID().uuidString).test"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudStubURLProtocol.self]
+        let base = "https://\(host)/v1"
+        let service = OpenAICloudChatService(
+            chatURL: URL(string: "\(base)/chat/completions")!,
+            modelsURL: URL(string: "\(base)/models")!,
+            apiKey: "sk-test-key",
+            requestTimeout: 5,
+            session: URLSession(configuration: configuration),
+            cacheHints: .none,
+            cacheHintMemory: CloudCacheHintMemory(),
+            reasoningMemory: CloudReasoningMemory(),
+            providerId: nil
+        )
+        let client = CloudChatClient(
+            provider: CloudProvider(
+                id: "transport-test",
+                displayName: "Transport Test",
+                openAIBaseURL: URL(string: base)!
+            ),
+            flavor: .openAI,
+            service: service
+        )
+
+        var state = CloudSummarizerRunState(knownOutputLimit: nil)
+        var budgets: [Int] = []
+        var persisted: [Int] = []
+        let completion = try await CloudSummarizerAttemptRunner.run(
+            initialBudget: CloudSummarizerBudget(window: 1_000_000),
+            window: 1_000_000,
+            estimatedPromptTokens: 1_000,
+            pricing: nil,
+            state: &state,
+            isConversationLive: { true },
+            persistOutputLimit: { persisted.append($0) },
+            complete: { budget, receipt in
+                budgets.append(budget.maxTokens)
+                return try await client.completeText(
+                    model: "m",
+                    systemPrompt: "summarize",
+                    userPrompt: "chunk",
+                    budget: budget,
+                    sessionKey: nil,
+                    reasoningEffort: nil,
+                    receipt: receipt
+                )
+            }
+        )
+        XCTAssertEqual(completion.text, "summary")
+        XCTAssertEqual(budgets, [65_536, 32_768], "cap named past 8 KB is still recovered")
+        XCTAssertEqual(persisted, [32_768])
+        XCTAssertEqual(state.knownOutputLimit, 32_768)
+    }
+
     func testEightKiloCappedGatewayWithUnnamedRefusalsRecoversThroughCompleteText() async throws {
         let sse = Data("data: {\"choices\":[{\"delta\":{\"content\":\"digest\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
         CloudStubURLProtocol.requestBodies = []

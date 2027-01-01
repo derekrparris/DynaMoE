@@ -1474,6 +1474,10 @@ public nonisolated enum CloudContextPolicy {
     /// to the cap the provider named, or halves the current budget
     /// (`max(1, current/2)`) when no number was named, and keeps the result
     /// inside the window's quarter-window share and any known output limit.
+    /// When a named cap exceeds that quarter-window room (e.g. a 32,768 cap on
+    /// a 128k window whose quarter share is 32,000), the retry still lowers to
+    /// the room-bounded budget (32,000 — safe and below the cap) while
+    /// `publishedLimit` returns the unclamped named cap for persistence.
     /// Halving (rather than jumping straight to the 16,384 reasoning floor)
     /// lets bounded retries walk 65,536 → 32,768 → 16,384 → 8,192 on gateways
     /// that cap `max_tokens` below 16,384 without naming a number.
@@ -2449,7 +2453,7 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                     guard let failure = error as? CloudTurnFailure,
                           case .httpStatus(let code, let summary) = failure,
                           code == 400 || code == 422 else { return nil }
-                    // Parse the untruncated redacted body from the receipt:
+                    // Parse the full redacted body (up to 64 KB) from the receipt:
                     // `summary` is capped at 240 characters for display, and
                     // a provider-named cap past that cut would be lost.
                     return passReceipt.errorBody ?? summary

@@ -844,8 +844,9 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
 
     public init() {}
 
-    /// The untruncated, credential-redacted body of the terminal HTTP error,
-    /// when the failure came from a non-2xx response. `CloudTurnFailure.httpStatus`
+    /// The credential-redacted body of the terminal HTTP error (retained up
+    /// to 64 KB, never cut to the display summary's 240 characters), when the
+    /// failure came from a non-2xx response. `CloudTurnFailure.httpStatus`
     /// carries only the 240-character display summary for UI and logs; refusal
     /// parsers (output-cap recovery, reasoning ladders) read this so a cap or
     /// ladder past character 240 is not cut away. Nil for non-HTTP failures.
@@ -895,7 +896,7 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Records the untruncated redacted error body for parser callers. Pass
+    /// Records the redacted error body (up to 64 KB) for parser callers. Pass
     /// nil to clear it (e.g. when a later attempt succeeds). Call after
     /// `record(failure:)` so the failure does not clear it again.
     func record(errorBody body: String?) {

@@ -686,7 +686,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             return
                         }
                         guard (200..<300).contains(http.statusCode) else {
-                            let body = await Self.drain(bytes, limit: 4096)
+                            let body = await Self.drain(bytes, limit: Self.errorBodyParseLimit)
                             // The status class is the billing answer this
                             // attempt produced: a 4xx was refused before
                             // inference and is not invoiced, a 5xx was
@@ -1307,33 +1307,61 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// the field, like `Invalid value for temperature: 0.6`, is included)
     /// unless another sampling field was mentioned earlier in the same
     /// sentence (its clause owns that prefix instead), and ends at the next
-    /// sampling-field mention or sentence/segment boundary (`.` not between
-    /// digits, `;`, newline). Scoping to these slices keeps `top_p must be 1`
-    /// inside a temperature error from being read as `temperature = 1`.
+    /// sampling-field mention or segment boundary (`;`, newline, validator
+    /// trailer). A period ends the slice UNLESS the field's own sentence is a
+    /// bare complaint that states no number of its own (`Invalid value for
+    /// temperature. Only 1 is allowed.`, `Invalid temperature value. Must be
+    /// 1.`, `Invalid value for temperature. Expected: 1.`): there the
+    /// following sentences of the same message are included up to the next
+    /// sentence that names a DIFFERENT sampling field or a validator trailer,
+    /// so the fixed value stated in the next sentence is not cut off.
+    /// Scoping keeps `top_p must be 1` inside a temperature error from being
+    /// read as `temperature = 1`.
     nonisolated static func samplingFieldSlices(in body: String, field: String) -> [String] {
         let message = CloudReasoningProbe.messageText(from: body)
         let lower = message.lowercased()
         let fieldLower = field.lowercased()
+        let numberRegex = try? NSRegularExpression(pattern: #"\d"#)
+        func containsDigit(_ text: String) -> Bool {
+            guard let numberRegex else { return false }
+            return numberRegex.firstMatch(
+                in: text,
+                range: NSRange(text.startIndex..<text.endIndex, in: text)
+            ) != nil
+        }
+        func isNonDecimalPeriod(_ text: String, at index: String.Index) -> Bool {
+            guard text[index] == "." else { return false }
+            let next = text.index(after: index)
+            // `..` is a range operator (`0..2`) or ellipsis, never a sentence end.
+            if next < text.endIndex && text[next] == "." { return false }
+            if index > text.startIndex && text[text.index(before: index)] == "." { return false }
+            let prevDigit = index > text.startIndex && text[text.index(before: index)].isNumber
+            let nextDigit = next < text.endIndex && text[next].isNumber
+            return !(prevDigit && nextDigit)
+        }
+        func isValidatorTrailerAtComma(_ text: String, at index: String.Index) -> Bool {
+            guard text[index] == "," else { return false }
+            let rest = String(text[index...])
+            return rest.range(
+                of: #"^,\s*(?:field|input_value|input value|value)\s*[:=]"#,
+                options: .regularExpression
+            ) != nil
+        }
+
         var slices: [String] = []
         var search = lower.startIndex
         while search < lower.endIndex,
               let found = lower.range(of: fieldLower, range: search..<lower.endIndex) {
             // Walk back to the start of this sentence/clause.
-            var sentenceStart = found.lowerBound
             var scan = found.lowerBound
             while scan > lower.startIndex {
                 let prev = lower.index(before: scan)
                 let ch = lower[prev]
                 if ch == ";" || ch == "\n" { break }
-                if ch == "." {
-                    let next = lower.index(after: prev)
-                    let prevDigit = prev > lower.startIndex && lower[lower.index(before: prev)].isNumber
-                    let nextDigit = next < lower.endIndex && lower[next].isNumber
-                    if !(prevDigit && nextDigit) { break }
-                }
+                if isNonDecimalPeriod(lower, at: prev) { break }
                 scan = prev
             }
-            sentenceStart = scan
+            let sentenceStart = scan
             let prefix = String(lower[sentenceStart..<found.lowerBound])
             let prefixNamesOtherField = samplingFieldNames.contains { other in
                 other != fieldLower && prefix.contains(other)
@@ -1348,32 +1376,79 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     end = nextOther.lowerBound
                 }
             }
-            // Stop at `;`, newline, a non-decimal period, or a validator
-            // trailer after a comma (`, field:`, `, input_value:`, `, value:`).
+            // First find the end of the field's own sentence/segment.
+            var ownSentenceEnd = end
             var index = found.upperBound
             while index < lower.endIndex && index < end {
                 let ch = lower[index]
-                if ch == ";" || ch == "\n" {
-                    end = index
+                if ch == ";" || ch == "\n" || isNonDecimalPeriod(lower, at: index)
+                    || isValidatorTrailerAtComma(lower, at: index) {
+                    ownSentenceEnd = index
                     break
                 }
-                if ch == "," {
-                    let rest = String(lower[index...])
-                    if rest.range(of: #"^,\s*(?:field|input_value|input value|value)\s*[:=]"#, options: .regularExpression) != nil {
-                        end = index
-                        break
-                    }
-                }
-                if ch == "." {
-                    let next = lower.index(after: index)
-                    let prevDigit = lower[lower.index(before: index)].isNumber
-                    let nextDigit = next < lower.endIndex && lower[next].isNumber
-                    if !(prevDigit && nextDigit) {
-                        end = index
-                        break
-                    }
-                }
                 index = lower.index(after: index)
+            }
+
+            let ownSentence = String(lower[start..<ownSentenceEnd])
+            // A bare complaint with no number in its own sentence (`Invalid
+            // value for temperature`, `Invalid temperature value`) may state
+            // the fixed value in the next sentence (`Only 1 is allowed.`).
+            // Extend across adjacent sentences that do not name another
+            // sampling field and do not carry validator trailers.
+            let endedAtPeriod = ownSentenceEnd < lower.endIndex
+                && lower[ownSentenceEnd] == "."
+            if !containsDigit(ownSentence), endedAtPeriod {
+                var extendedEnd = ownSentenceEnd
+                var cursor = ownSentenceEnd
+                while cursor < lower.endIndex {
+                    // Advance past the sentence period, closing quotes, and
+                    // whitespace (never across `;` or newlines, which separate
+                    // independent validator segments).
+                    while cursor < lower.endIndex {
+                        let ch = lower[cursor]
+                        if ch == "." || ch.isWhitespace || ch == "\"" || ch == "'" {
+                            cursor = lower.index(after: cursor)
+                        } else {
+                            break
+                        }
+                    }
+                    guard cursor < lower.endIndex else { break }
+                    // Find the end of this next sentence.
+                    var nextEnd = lower.endIndex
+                    var scanNext = cursor
+                    var nextHasOtherField = false
+                    while scanNext < lower.endIndex {
+                        let ch = lower[scanNext]
+                        if ch == ";" || ch == "\n" || isNonDecimalPeriod(lower, at: scanNext)
+                            || isValidatorTrailerAtComma(lower, at: scanNext) {
+                            nextEnd = scanNext
+                            break
+                        }
+                        scanNext = lower.index(after: scanNext)
+                    }
+                    let nextSentence = String(lower[cursor..<nextEnd])
+                    for other in samplingFieldNames where other != fieldLower {
+                        if nextSentence.contains(other) {
+                            nextHasOtherField = true
+                            break
+                        }
+                    }
+                    if nextHasOtherField { break }
+                    // Only fold in a sentence that states a fixed-value or
+                    // bound rule (`Only 1 is allowed`, `Must be 1`,
+                    // `Expected: 1`), never an unrelated trailing sentence.
+                    let ruleMarkers = [
+                        "only", "must", "should", "expected", "fixed", "allow",
+                        "support", "permit", "require", "equal", "cannot", "can't",
+                        "exceed", "at most", "at least", "between", "range"
+                    ]
+                    guard ruleMarkers.contains(where: { nextSentence.contains($0) }) else { break }
+                    extendedEnd = nextEnd
+                    cursor = nextEnd
+                }
+                end = max(ownSentenceEnd, min(extendedEnd, end))
+            } else {
+                end = ownSentenceEnd
             }
             slices.append(String(lower[start..<end]))
             search = found.upperBound
@@ -1410,7 +1485,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             let message = CloudReasoningProbe.messageText(from: body)
             let fallbackMarkers = [
                 "only", "must", "should", "required", "fixed", "invalid", "unsupported",
-                "cannot", "not allowed", "not permitted"
+                "cannot", "not allowed", "not permitted", "expected", "exceed", "at most", "at least"
             ]
             return fallbackMarkers.contains { message.contains($0) }
         }
@@ -1419,7 +1494,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "invalid", "fixed", "must be", "must equal", "should be", "should equal",
             "set to", "required", "only", "not support", "unsupported",
             "equal to", "allowed", "permitted", "between", "range", "cannot be changed",
-            "must not", "should not", "cannot be", "not allowed", "not permitted", "not valid"
+            "must not", "should not", "cannot be", "not allowed", "not permitted", "not valid",
+            "expected", "exceed", "at most", "at least", "cannot", "can't"
         ]
         if slices.contains(where: { slice in markers.contains { slice.contains($0) } }) {
             return true
@@ -1445,11 +1521,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
 
     /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
     /// `fixed at 1`, `must be 0`, `should be 1`, `should equal 0.95`,
+    /// `expected 1`, `expected: 1`, `expected temperature to be 1`,
     /// `must be set to 1`, `top_p=0.95`), or nil when no fixed value is stated
     /// (caller then omits the field on its one retry).
     ///
     /// A bound (`must be 1.5 or less`, `less than or equal to 2`, `greater than
-    /// or equal to 0.5`, `at most 10`, `between 0 and 2`) or a negation
+    /// or equal to 0.5`, `at most 10`, `between 0 and 2`, `cannot exceed 1`,
+    /// `must be 0 to 2`, `must be 0..2`, `must be 0-2`) or a negation
     /// (`must not be 1`) is not a fixed value and yields nil. Negative fixed
     /// values (`presence_penalty must be -1`) are honoured. `excluding` drops
     /// the value the rejected request actually sent: an error echoing it
@@ -1475,7 +1553,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 slices = [message]
             }
         }
-        let number = #"(-?(?:\d+(?:\.\d+)?|\.\d+))(?![\d.])"#
+        let number = #"(?<![\d.])(-?(?:\d+(?:\.\d+)?|\.\d+))(?![\d.])"#
         let escapedField = NSRegularExpression.escapedPattern(for: field.lowercased())
         // A number sitting in the rejected-value position (`Invalid value:
         // 0.6 for temperature`, `temperature: 0.6 is not supported`,
@@ -1483,7 +1561,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         // value to retry with -- even when `sentValue` was nil or differs.
         let rejectedEchoPatterns = [
             #"(?:invalid|unsupported)\s+value\s*:\s*[`"']?"# + number,
+            #"(?:invalid|unsupported)\s+value\s+for\s+"# + escapedField + #"\s*[:=]\s*[`"']?"# + number,
+            #"(?:invalid|unsupported)\s+"# + escapedField + #"\s*[:=]\s*[`"']?"# + number,
             #"input_value\s*[:=]\s*[`"']?"# + number,
+            #"\b(?:got|received)\s*[:=]?\s*[`"']?"# + number,
             escapedField + #"\s*[:=]\s*[`"']?"# + number + #"\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#
         ]
         var echoedValues: [Double] = []
@@ -1506,6 +1587,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             #"only\s+"# + escapedField + #"\s+[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+(?:supports?\s+|allows?\s+)?[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+[`"']?"# + number,
+            #"\bexpected\s+"# + escapedField + #"\s+to\s+be\s*[`"']?"# + number,
+            #"\bexpected\s*(?:to\s+be\s*|:\s*|\s+)[`"']?"# + number,
             escapedField + #"\s*[=:]\s*[`"']?"# + number
         ]
         for slice in slices {
@@ -1550,15 +1633,17 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "greater than or equal to", "at most", "at least", "more than",
             "no more than", "no less than", "fewer than", "under", "over",
             "below", "above", "<", "<=", ">", ">=", "not be", "not equal to",
-            "cannot be", "can't be", "exceed", "exceeds", "cannot exceed"
+            "cannot be", "can't be", "exceed", "exceeds", "cannot exceed",
+            "between"
         ]
         if headBounds.contains(where: { head.hasSuffix($0) }) {
             return true
         }
-        // `between 0 and 2` / `range [0, 2]` / `[0, 2]` for the upper endpoint.
+        // `between 0 and 2` / `range [0, 2]` / `[0, 2]` for either endpoint.
         for pattern in [
             #"between\s+-?(?:\d+(?:\.\d+)?|\.\d+)\s+and\s*$"#,
-            #"(?:range\s*)?\[\s*-?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*$"#
+            #"(?:range\s*)?\[\s*-?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*$"#,
+            #"(?:range\s*)?\[\s*$"#
         ] where head.range(of: pattern, options: .regularExpression) != nil {
             return true
         }
@@ -1568,7 +1653,21 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "or equal", "or below", "or above", "or under", "or over",
             "at most", "at least", "maximum", "minimum", "max", "min"
         ]
-        return tailBounds.contains { tail.hasPrefix($0) }
+        if tailBounds.contains(where: { tail.hasPrefix($0) }) {
+            return true
+        }
+        // Range tails after the lower endpoint: `0 to 2`, `0..2`, `0-2`,
+        // `0 - 2`, `0 < temperature < 2`, `0 <= x <= 2`.
+        let rangeTailPatterns = [
+            #"^to\s+-?(?:\d|\.\d)"#,
+            #"^\.\.\s*-?(?:\d|\.\d)"#,
+            #"^-\s*(?:\d|\.\d)"#,
+            #"^<\s*"#,
+            #"^<=\s*"#
+        ]
+        return rangeTailPatterns.contains {
+            tail.range(of: $0, options: .regularExpression) != nil
+        }
     }
 
     /// The `temperature` to send on that one retry: any fixed value the
@@ -1891,7 +1990,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 bytes.task.cancel()
                 return .accepted
             }
-            let body = await Self.drain(bytes, limit: 4096)
+            let body = await Self.drain(bytes, limit: Self.errorBodyParseLimit)
             // A cancelled pass has a PARTIAL body: a ladder cut in half would
             // read as absent (or worse, as a shorter set), and the caller's
             // loop is already stopping.
@@ -1902,7 +2001,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 // capped at 240 characters, and a verbose gateway error whose
                 // ladder sits past that cap used to be recorded as a refusal
                 // for a model that had just named its menu. `drain` keeps up to
-                // 4 KB and consumes the rest to return the connection.
+                // `errorBodyParseLimit` (64 KB) and consumes the rest to return
+                // the connection.
                 let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: apiKey)
                 if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: parserBody) {
                     return .ladder(ladder)
@@ -1974,6 +2074,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             throw CloudTurnFailure.transportFailure(error, requestWasSent: false)
         }
     }
+
+    /// Maximum bytes of a non-2xx error body retained for refusal parsers
+    /// (`CloudTurnReceipt.errorBody`, `reasoningRejectionBody`, probe ladder
+    /// parsing). Generous enough that verbose gateway envelopes do not push a
+    /// named cap or ladder past the cut, while still bounded against an
+    /// endpoint streaming an endless error page.
+    private nonisolated static let errorBodyParseLimit = 65_536
 
     /// Reads an error body, keeping at most `limit` bytes.
     ///
