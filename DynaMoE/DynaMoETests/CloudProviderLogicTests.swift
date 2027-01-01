@@ -6802,7 +6802,7 @@ final class CloudSummarizerAttemptRunnerTests: XCTestCase {
         )
     }
 
-    func testUnbilledMaxTokensRefusalRetriesOnceOnFreshReceiptWithoutChargingFirstAttempt() async throws {
+    func testUnbilledMaxTokensRefusalRetriesOnFreshReceiptWithoutChargingRefusedAttempts() async throws {
         var state = CloudSummarizerRunState(knownOutputLimit: nil)
         var budgets: [Int] = []
         var receipts: [CloudTurnReceipt] = []

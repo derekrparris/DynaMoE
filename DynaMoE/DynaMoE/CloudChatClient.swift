@@ -1348,13 +1348,21 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     end = nextOther.lowerBound
                 }
             }
-            // Stop at `;`, newline, or a non-decimal period.
+            // Stop at `;`, newline, a non-decimal period, or a validator
+            // trailer after a comma (`, field:`, `, input_value:`, `, value:`).
             var index = found.upperBound
             while index < lower.endIndex && index < end {
                 let ch = lower[index]
                 if ch == ";" || ch == "\n" {
                     end = index
                     break
+                }
+                if ch == "," {
+                    let rest = String(lower[index...])
+                    if rest.range(of: #"^,\s*(?:field|input_value|input value|value)\s*[:=]"#, options: .regularExpression) != nil {
+                        end = index
+                        break
+                    }
                 }
                 if ch == "." {
                     let next = lower.index(after: index)
@@ -1392,23 +1400,26 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             // JSON envelope where `param`/`loc` names the field and `message`
             // names only the fixed value (`only 1 is allowed`) or a generic
             // value complaint (`Invalid value` / `Unsupported value`).
-            guard lower.contains(field.lowercased()) else { return false }
+            guard samplingFieldNamedInLocation(in: body, field: field) else { return false }
             if lower.contains("unsupported_value")
+                || lower.contains("invalid_value")
                 || lower.contains("invalid value")
                 || lower.contains("unsupported value") {
                 return true
             }
             let message = CloudReasoningProbe.messageText(from: body)
             let fallbackMarkers = [
-                "only", "must", "should", "required", "fixed", "invalid", "unsupported"
+                "only", "must", "should", "required", "fixed", "invalid", "unsupported",
+                "cannot", "not allowed", "not permitted"
             ]
             return fallbackMarkers.contains { message.contains($0) }
         }
         let markers = [
-            "unsupported_value", "unsupported value", "invalid value", "invalid ",
-            "fixed", "must be", "must equal", "should equal", "required",
-            "only", "not support", "unsupported", "equal to", "allowed",
-            "permitted", "between", "range", "cannot be changed"
+            "unsupported_value", "invalid_value", "unsupported value", "invalid value",
+            "invalid", "fixed", "must be", "must equal", "should be", "should equal",
+            "set to", "required", "only", "not support", "unsupported",
+            "equal to", "allowed", "permitted", "between", "range", "cannot be changed",
+            "must not", "should not", "cannot be", "not allowed", "not permitted", "not valid"
         ]
         if slices.contains(where: { slice in markers.contains { slice.contains($0) } }) {
             return true
@@ -1419,28 +1430,31 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         return samplingRetryValue(for: body, field: field, excluding: sentValue) != nil
     }
 
-    /// Whether a JSON envelope names `field` in `param`/`loc` (or anywhere in
-    /// a flat body) when the message text does not mention it.
-    private nonisolated static func samplingFieldNamedOutsideMessage(
+    /// Whether `field` is named in `param`/`loc` (or in the body when there is
+    /// no JSON envelope), without requiring it in `message`.
+    private nonisolated static func samplingFieldNamedInLocation(
         in body: String,
         field: String
     ) -> Bool {
         let fieldLower = field.lowercased()
         if let envelope = CloudReasoningProbe.errorEnvelope(from: body) {
             return envelope.locations.contains { $0.lowercased().contains(fieldLower) }
-                || envelope.message.lowercased().contains(fieldLower)
         }
         return body.lowercased().contains(fieldLower)
     }
 
     /// The fixed value a refusal names for `field` (`only 0.95 is allowed`,
-    /// `fixed at 1`, `must be 0`, `top_p=0.95`), or nil when no fixed value is
-    /// stated (caller then omits the field on its one retry).
+    /// `fixed at 1`, `must be 0`, `should be 1`, `should equal 0.95`,
+    /// `must be set to 1`, `top_p=0.95`), or nil when no fixed value is stated
+    /// (caller then omits the field on its one retry).
     ///
-    /// A bound (`must be 1.5 or less`, `at most 10`) is not a fixed value and
-    /// yields nil. `excluding` drops the value the rejected request actually
-    /// sent: an error echoing it (`Invalid top_p: 0.9`) must not be read as
-    /// the value to retry with -- the caller omits the field instead.
+    /// A bound (`must be 1.5 or less`, `less than or equal to 2`, `greater than
+    /// or equal to 0.5`, `at most 10`, `between 0 and 2`) or a negation
+    /// (`must not be 1`) is not a fixed value and yields nil. Negative fixed
+    /// values (`presence_penalty must be -1`) are honoured. `excluding` drops
+    /// the value the rejected request actually sent: an error echoing it
+    /// (`Invalid top_p: 0.9`) must not be read as the value to retry with --
+    /// the caller omits the field instead.
     nonisolated static func samplingRetryValue(
         for body: String,
         field: String,
@@ -1448,7 +1462,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     ) -> Double? {
         var slices = samplingFieldSlices(in: body, field: field)
         if slices.isEmpty,
-           samplingFieldNamedOutsideMessage(in: body, field: field) {
+           samplingFieldNamedInLocation(in: body, field: field) {
             // Envelope where `param`/`loc` names the field and the message
             // only states the fixed value (`only 1 is allowed`). Read the
             // whole message only when it does not mention a DIFFERENT sampling
@@ -1461,45 +1475,100 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 slices = [message]
             }
         }
-        let number = #"(\d+(?:\.\d+)?)(?![\d.])"#
+        let number = #"(-?(?:\d+(?:\.\d+)?|\.\d+))(?![\d.])"#
+        let escapedField = NSRegularExpression.escapedPattern(for: field.lowercased())
+        // A number sitting in the rejected-value position (`Invalid value:
+        // 0.6 for temperature`, `temperature: 0.6 is not supported`,
+        // `input_value: 0.6`) is the value that was REFUSED, never the fixed
+        // value to retry with -- even when `sentValue` was nil or differs.
+        let rejectedEchoPatterns = [
+            #"(?:invalid|unsupported)\s+value\s*:\s*[`"']?"# + number,
+            #"input_value\s*[:=]\s*[`"']?"# + number,
+            escapedField + #"\s*[:=]\s*[`"']?"# + number + #"\s+(?:is\s+)?(?:not\s+supported|unsupported|not\s+valid|invalid|not\s+allowed)"#
+        ]
+        var echoedValues: [Double] = []
+        for slice in slices {
+            let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
+            for pattern in rejectedEchoPatterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+                for match in regex.matches(in: slice, range: nsRange) where match.numberOfRanges > 1 {
+                    if let r = Range(match.range(at: 1), in: slice), let v = Double(slice[r]) {
+                        echoedValues.append(v)
+                    }
+                }
+            }
+        }
         let patterns = [
             #"fixed\s+(?:at|to)\s*[`"']?"# + number,
-            #"must\s+(?:be|equal)\s*(?:equal\s+to\s*)?[`"']?"# + number,
-            #"equal\s+to\s*[`"']?"# + number,
+            #"\b(?:is|are)\s+equal\s+to\s*[`"']?"# + number,
+            #"(?:must|should)\s+(?:be\s+(?:(?:equal|set)\s+to\s*)?|equal(?:\s+to)?\s*)[`"']?"# + number,
+            #"\bset\s+to\s*[`"']?"# + number,
+            #"only\s+"# + escapedField + #"\s+[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+(?:supports?\s+|allows?\s+)?[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+[`"']?"# + number,
-            NSRegularExpression.escapedPattern(for: field.lowercased()) + #"\s*[=:]\s*[`"']?"# + number
+            escapedField + #"\s*[=:]\s*[`"']?"# + number
         ]
         for slice in slices {
             let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
             for pattern in patterns {
                 guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-                guard let match = regex.firstMatch(in: slice, range: nsRange),
-                      match.numberOfRanges > 1,
-                      let range = Range(match.range(at: 1), in: slice),
-                      let value = Double(slice[range]),
-                      !isBoundValue(after: match.range, in: slice)
-                else { continue }
-                if let sentValue, abs(value - sentValue) < 1e-9 { continue }
-                return value
+                for match in regex.matches(in: slice, range: nsRange)
+                where match.numberOfRanges > 1 {
+                    guard let range = Range(match.range(at: 1), in: slice),
+                          let value = Double(slice[range]),
+                          !isBoundValue(numberRange: match.range(at: 1), in: slice)
+                    else { continue }
+                    if let sentValue, abs(value - sentValue) < 1e-9 { continue }
+                    if echoedValues.contains(where: { abs(value - $0) < 1e-9 }) { continue }
+                    return value
+                }
             }
         }
         return nil
     }
 
-    /// Whether the number matched by `range` is followed by a comparison
-    /// (`or less`, `or higher`, `at most`, `max`, ...) instead of standing
-    /// alone as a fixed requirement.
-    private nonisolated static func isBoundValue(after range: NSRange, in slice: String) -> Bool {
-        guard let matched = Range(range, in: slice) else { return false }
-        let tail = slice[matched.upperBound...]
+    /// Whether the number at `numberRange` is part of a comparison or range
+    /// (`or less`, `less than or equal to`, `greater than or equal to`,
+    /// `between 0 and 2`, `at most`, `max`, ...) or a negation (`must not be 1`)
+    /// instead of standing alone as a fixed requirement. Checks BOTH the text
+    /// before the number (`less than or equal to 2`) and after it (`1.5 or
+    /// less`), so a bound never masquerades as a fixed value.
+    private nonisolated static func isBoundValue(
+        numberRange: NSRange,
+        in slice: String
+    ) -> Bool {
+        guard let matched = Range(numberRange, in: slice) else { return true }
+        let head = String(slice[..<matched.lowerBound])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'`"))
+            .lowercased()
+        let tail = String(slice[matched.upperBound...])
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let bounds = [
-            "or less", "or more", "or higher", "or lower", "or greater",
-            "or equal", "at most", "at least", "maximum", "minimum", "max", "min"
+
+        let headBounds = [
+            "less than", "less than or equal to", "greater than",
+            "greater than or equal to", "at most", "at least", "more than",
+            "no more than", "no less than", "fewer than", "under", "over",
+            "below", "above", "<", "<=", ">", ">=", "not be", "not equal to",
+            "cannot be", "can't be", "exceed", "exceeds", "cannot exceed"
         ]
-        return bounds.contains { tail.hasPrefix($0) }
+        if headBounds.contains(where: { head.hasSuffix($0) }) {
+            return true
+        }
+        // `between 0 and 2` / `range [0, 2]` / `[0, 2]` for the upper endpoint.
+        for pattern in [
+            #"between\s+-?(?:\d+(?:\.\d+)?|\.\d+)\s+and\s*$"#,
+            #"(?:range\s*)?\[\s*-?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*$"#
+        ] where head.range(of: pattern, options: .regularExpression) != nil {
+            return true
+        }
+
+        let tailBounds = [
+            "or less", "or more", "or higher", "or lower", "or greater",
+            "or equal", "or below", "or above", "or under", "or over",
+            "at most", "at least", "maximum", "minimum", "max", "min"
+        ]
+        return tailBounds.contains { tail.hasPrefix($0) }
     }
 
     /// The `temperature` to send on that one retry: any fixed value the
