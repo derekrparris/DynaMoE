@@ -110,6 +110,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
             && lhs.engineTurnId == rhs.engineTurnId
             && lhs.isQueued == rhs.isQueued
             && lhs.parkToken == rhs.parkToken
+            && lhs.preflightToken == rhs.preflightToken
             && lhs.kind == rhs.kind
             && lhs.runsAgentLoop == rhs.runsAgentLoop
             && lhs.guardState == rhs.guardState
@@ -148,6 +149,11 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// Names THIS park, so only the task that created it can end it.
     /// Nil for a record that launched. See `TurnStore.endPark`.
     var parkToken: UUID?
+    /// Names THIS local context pre-flight pass while it is compacting, so only
+    /// the task that started it can end its park, and Stop / model swap / session
+    /// deletion can find and cancel it. Nil for a launched turn or an ordinary
+    /// slot-wait park.
+    var preflightToken: UUID?
     /// The backend answering this turn, resolved by the send path at admission.
     ///
     /// Carried on the RECORD rather than re-derived, because slice 4 asks two
@@ -237,6 +243,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         engineTurnId: UInt64? = nil,
         isQueued: Bool = false,
         parkToken: UUID? = nil,
+        preflightToken: UUID? = nil,
         // No defaults, deliberately. A record that does not say which backend
         // it is on is a record the engine guard cannot reason about, and
         // defaulting to the local value would silently claim the single-flight
@@ -258,6 +265,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.engineTurnId = engineTurnId
         self.isQueued = isQueued
         self.parkToken = parkToken
+        self.preflightToken = preflightToken
         self.kind = kind
         self.runsAgentLoop = runsAgentLoop
         self.guardState = guardState
@@ -797,7 +805,8 @@ struct TurnStore {
             // default, which is what makes the set's lifetime the turn's rather
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
-                ? existing?.toolSet
+                ? (existing?.toolSet
+                    ?? Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode))
                 : Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode),
             // Carried across a continuation for the same reason the counters
             // are, and it is the whole point of the field: a continuation that
@@ -878,6 +887,64 @@ struct TurnStore {
             sampling: sampling ?? existing?.sampling
         )
         return token
+    }
+
+    /// Parks a turn whose step is running a LOCAL context pre-flight compaction
+    /// before its next launch.
+    ///
+    /// Unlike an ordinary `park` (which drops `task` and `engineTurnId` because
+    /// nothing is running yet), a pre-flight park keeps the turn's `task` handle
+    /// and `generationId` (so `ownsTurn` still recognizes the turn that entered
+    /// pre-flight and `stopGeneration` cancels it), and records a
+    /// `preflightToken` so the compaction's own exit can only drop ITS park.
+    /// `isQueued` is true (no engine turn is running during the pass), and
+    /// `kind` is `.localWeights` so `stopEngineTurn` / `engineSessionIds` also
+    /// see it as holding the engine's turn state across a model swap or load.
+    @discardableResult
+    mutating func parkForPreflight(
+        sessionId: UUID,
+        kind: SessionActivity.Kind = .localWeights,
+        runsAgentLoop: Bool,
+        sampling: TurnSamplingSnapshot? = nil
+    ) -> UUID {
+        let token = UUID()
+        let existing = records[sessionId]
+        let mode = identities[sessionId]?.mode ?? .code
+        records[sessionId] = TurnRecord(
+            generationId: existing?.generationId,
+            task: existing?.task,
+            engineTurnId: existing?.engineTurnId,
+            isQueued: true,
+            parkToken: token,
+            preflightToken: token,
+            kind: kind,
+            runsAgentLoop: runsAgentLoop,
+            guardState: existing?.guardState ?? AgentRunGuardState(),
+            // Carry the run's loaded set (or build one for a step-0 pre-flight
+            // where `turns.begin` had not run yet) so `renderLocalWeightsPrompt`
+            // and `sendToolSet` advertise the turn's own surface during the
+            // compaction and on the relaunched step.
+            toolSet: existing?.toolSet
+                ?? Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: mode),
+            sampling: sampling ?? existing?.sampling
+        )
+        return token
+    }
+
+    /// Attaches the pre-flight task to its standing park (or replaces `task` on
+    /// the record for `sessionId` when `token` still names that park).
+    mutating func setPreflightTask(
+        _ task: Task<Void, Never>?,
+        for sessionId: UUID,
+        token: UUID
+    ) {
+        guard records[sessionId]?.preflightToken == token else { return }
+        records[sessionId]?.task = task
+    }
+
+    /// Sessions currently running a local context pre-flight compaction.
+    var preflightSessionIds: [UUID] {
+        records.compactMap { $0.value.preflightToken != nil ? $0.key : nil }
     }
 
     /// Drops a parked record, but only the park its own task created.

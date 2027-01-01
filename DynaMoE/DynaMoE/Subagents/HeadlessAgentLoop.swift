@@ -39,6 +39,19 @@ nonisolated struct AgentLoopInput: Sendable {
     var sessionId: UUID
     var thinking: Bool
     var stopSequences: [String]
+    /// The context window the model serving this run will be provisioned for,
+    /// or nil when it is unknown. The in-loop compaction budget is derived
+    /// from it (`compactContextIfNeeded`), so a 32,768-position model does not
+    /// wait for a 160,000-character history that is twice its window.
+    var contextWindow: Int? = nil
+    /// The effective reply budget this run's backend will actually ask for on
+    /// each turn (cloud: `CloudContextPolicy.replyBudgetResolution(...).effective`,
+    /// local: `LocalContextPolicy.subagentReplyReserve(...)`). Used by
+    /// `contextCharacterBudget` so a raw 32,768-token sampling default does not
+    /// reserve half a 32k window while still leaving a usable reply on a local
+    /// run. Nil derives the reserve from `contextWindow`
+    /// (`defaultReplyReserveShare`).
+    var replyReserveTokens: Int? = nil
     /// Steering queued for a run while it works (coordinator directives,
     /// operator notes from the inspector). Drained before each step so a
     /// message the run was told it received actually reaches the model; a nil
@@ -55,6 +68,8 @@ nonisolated struct AgentLoopInput: Sendable {
         sessionId: UUID,
         thinking: Bool = false,
         stopSequences: [String] = [],
+        contextWindow: Int? = nil,
+        replyReserveTokens: Int? = nil,
         drainSteering: (@Sendable () async -> [(sender: String, content: String)])? = nil
     ) {
         self.role = role
@@ -66,6 +81,8 @@ nonisolated struct AgentLoopInput: Sendable {
         self.sessionId = sessionId
         self.thinking = thinking
         self.stopSequences = stopSequences
+        self.contextWindow = contextWindow
+        self.replyReserveTokens = replyReserveTokens
         self.drainSteering = drainSteering
     }
 }
@@ -204,7 +221,9 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             messages = Self.compactContextIfNeeded(
                 messages,
                 overheadCharacters: input.systemPrompt.count
-                    + Self.toolSchemaCharacterCount(toolDefinitions)
+                    + Self.toolSchemaCharacterCount(toolDefinitions),
+                contextWindow: input.contextWindow,
+                reservedReplyTokens: input.replyReserveTokens
             )
 
             let deltaTextId = UUID()
@@ -868,6 +887,74 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// The engine's own context refusal remains the final backstop; this
     /// budget exists so a healthy run never reaches it.
     static let contextCharacterBudget = 160_000
+    /// Fallback reply reserve (as a share of the window) when the caller does
+    /// not pass its turn's reply budget explicitly.
+    static let defaultReplyReserveShare = 0.2
+    /// Characters per token, the app's own conservative conversion
+    /// (`AgentHarness.charBudget` = `tokens * 5 / 2`). Using 4 here made
+    /// `0.6 * window * 4` characters equal 96% of the window, leaving 4% for
+    /// the reply.
+    static let charactersPerToken = 2.5
+
+    /// The character budget for `overhead + history` in a run's prompt, given
+    /// the model's context window in tokens (nil when unknown) and the reply
+    /// budget the turn will ask for.
+    ///
+    /// The conversion is the app's 2.5 chars/token (`AgentHarness.charBudget`).
+    /// Room for the reply (`reservedReplyTokens`, defaulting to 20% of the
+    /// window, clamped to `[64, max(64, window / 2)]` tokens) is subtracted
+    /// from the window's characters FIRST. What remains IS the budget
+    /// `compactContextIfNeeded` compares `overheadCharacters + template
+    /// framing + history` against, so a history inside this budget plus its
+    /// reply reserve fits inside `window` at the app's own conversion —
+    /// before the engine's refusal gate, which `HeadlessAgentLoop` has no
+    /// retry for.
+    ///
+    /// Capped at the historical 160,000 characters (so large-window models
+    /// keep the budget every existing measurement used) and never exceeding
+    /// `promptBudget` (the window minus the reply reserve). There is no
+    /// character floor above `promptBudget`: on a small window a floor would
+    /// exceed what the window affords.
+    static func contextCharacterBudget(
+        forContextWindow window: Int?,
+        reservedReplyTokens: Int? = nil
+    ) -> Int {
+        guard let window, window > 0 else { return contextCharacterBudget }
+        // Clamp before the Double conversion: any window this large already
+        // returns the 160,000-character cap, and `Int(Double(window) * 2.5)`
+        // traps when the Double exceeds `Int.max` (a huge recorded cloud window).
+        let boundedWindow = min(window, 1_000_000)
+        let windowChars = Int(Double(boundedWindow) * charactersPerToken)
+        let requestedReserve = reservedReplyTokens ?? Int(Double(boundedWindow) * defaultReplyReserveShare)
+        // Minimum reserve is `minimumReplyFloor` (64 tokens), NOT 512: a caller
+        // that explicitly passes a small local reserve (64 tokens on a local
+        // engine that clamps `max_tokens`) must get that reserve, not 512.
+        // Reserve at most `window / 2` (and at least `minimumReplyFloor` = 64
+        // tokens, never more than `maxReserve`): the old `max(512, window / 2)`
+        // let `maxReserve` exceed `window / 2` on tiny windows, and clamping
+        // `reservedReplyTokens` UP to 512 reserved 1,280 chars on a 4k window.
+        let maxReserve = max(64, window / 2)
+        let reserveTokens = min(max(64, requestedReserve), maxReserve)
+        let reserveChars = Int(Double(reserveTokens) * charactersPerToken)
+        let promptBudget = max(0, windowChars - reserveChars)
+        return min(contextCharacterBudget, promptBudget)
+    }
+
+    /// Characters reserved per message for the chat template's own framing
+    /// (role markers, separators, tool-call wrappers). The content count
+    /// bills message text only, so a prompt that was just under budget could
+    /// still render past the window once the template wrapped it: local
+    /// families have no retry for `promptTooLong`.
+    static let perMessageFramingCharacters = 96
+
+    /// The conservative framing allowance for `messages`.
+    static func framingAllowance(for messages: [AgentBackendMessage]) -> Int {
+        let (total, overflow) = messages.count.multipliedReportingOverflow(
+            by: perMessageFramingCharacters
+        )
+        return overflow ? Int.max : total
+    }
+
     private static let agedAssistantTextLimit = 2_000
     private static let agedToolResultLimit = 800
 
@@ -894,10 +981,20 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// step.
     static func compactContextIfNeeded(
         _ messages: [AgentBackendMessage],
-        overheadCharacters: Int = 0
+        overheadCharacters: Int = 0,
+        contextWindow: Int? = nil,
+        reservedReplyTokens: Int? = nil
     ) -> [AgentBackendMessage] {
-        let rawTotal = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard rawTotal > contextCharacterBudget else { return messages }
+        let budget = contextCharacterBudget(
+            forContextWindow: contextWindow,
+            reservedReplyTokens: reservedReplyTokens
+        )
+        let framing = Self.framingAllowance(for: messages)
+        let (summedOverhead, overheadOverflow) = overheadCharacters
+            .addingReportingOverflow(framing)
+        let overheadWithFraming = overheadOverflow ? Int.max : summedOverhead
+        let rawTotal = overheadWithFraming + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        guard rawTotal > budget else { return messages }
 
         let blockStarts = messages.indices.filter {
             if case .assistant = messages[$0] { return true } else { return false }
@@ -953,8 +1050,8 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             }
         }
 
-        var total = overheadCharacters + folded.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard total > contextCharacterBudget else { return folded }
+        var total = overheadWithFraming + folded.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        guard total > budget else { return folded }
 
         // Folding alone did not fit (many steps, or very large recent turns).
         // Drop whole aged blocks, oldest first, until it does. The ranges
@@ -963,12 +1060,15 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         // the first `.user` because a steering note can arrive between two
         // assistant turns. Ending only at the next assistant dropped that note
         // with the block in front of it.
+        if overheadCharacters >= budget {
+            return hardTrimIfNeeded(folded, overheadCharacters: overheadCharacters, budget: budget)
+        }
         var droppedRanges: [Range<Int>] = []
         // Index 0 is the run's TASK, the one message the loop may never lose;
         // an assistant turn that somehow landed first is still not a block this
         // pass may delete.
         var searchFrom = 1
-        while total > contextCharacterBudget, searchFrom < recentWindowStart {
+        while total > budget, searchFrom < recentWindowStart {
             guard let blockStart = folded[searchFrom..<recentWindowStart].firstIndex(where: {
                 if case .assistant = $0 { return true } else { return false }
             }) else { break }
@@ -986,7 +1086,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             // Nothing could be dropped (a short history, or a window with no
             // aged block): the hard trim is the only bound left, and skipping
             // it would return a history over budget.
-            return hardTrimIfNeeded(folded, overheadCharacters: overheadCharacters)
+            return hardTrimIfNeeded(folded, overheadCharacters: overheadCharacters, budget: budget)
         }
         var result: [AgentBackendMessage] = []
         result.reserveCapacity(folded.count)
@@ -996,7 +1096,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             cursor = range.upperBound
         }
         result.append(contentsOf: folded[cursor...])
-        return hardTrimIfNeeded(result, overheadCharacters: overheadCharacters)
+        return hardTrimIfNeeded(result, overheadCharacters: overheadCharacters, budget: budget)
     }
 
     /// The last resort: a bound that is actually a bound.
@@ -1010,65 +1110,166 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
     /// removed, only shortened.
     private static func hardTrimIfNeeded(
         _ messages: [AgentBackendMessage],
-        overheadCharacters: Int
+        overheadCharacters: Int,
+        budget: Int = contextCharacterBudget
     ) -> [AgentBackendMessage] {
-        var total = overheadCharacters + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
-        guard total > contextCharacterBudget else { return messages }
+        // The messages that actually reach the final prompt carry the template's
+        // framing; count it against the budget after folding/dropping reduced
+        // the message count, so a dropped block also drops its framing share.
+        let framing = Self.framingAllowance(for: messages)
+        let (summedOverhead, overheadOverflow) = max(0, overheadCharacters)
+            .addingReportingOverflow(framing)
+        let effectiveOverhead = overheadOverflow ? Int.max : summedOverhead
+        let effectiveTargetHistory = max(0, budget - effectiveOverhead)
+        var total = effectiveOverhead + messages.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        guard total > budget else { return messages }
         var trimmed: [AgentBackendMessage] = []
         trimmed.reserveCapacity(messages.count)
+        // Pass 1: historical oldest-first trim at `hardTrimTextLimit`, sparing
+        // the task (`index == 0`) and the newest message where the budget allows.
         for (index, message) in messages.enumerated() {
-            guard total > contextCharacterBudget, index > 0 else {
+            guard total > budget, index > 0 else {
                 trimmed.append(message)
                 continue
             }
-            switch message {
-            case .user(let text):
-                let shortText = Self.folded(text, to: hardTrimTextLimit)
-                total -= text.count - shortText.count
-                trimmed.append(.user(shortText))
-            case .assistant(let text, let thinking, let calls, _):
-                let shortText = Self.folded(text, to: hardTrimTextLimit)
-                let shortThinking = Self.folded(thinking, to: hardTrimTextLimit)
-                // Tool-call ARGUMENTS are counted against the budget
-                // (`contextCharacterCount` says why: a `file_write` body can be
-                // the largest thing a turn carries) but used to be passed
-                // through untouched, so a run over budget on one call's
-                // arguments came back over budget and the engine refused the
-                // turn this pass exists to fit.
-                let shortCalls = Self.folded(calls, to: hardTrimTextLimit)
-                let replacement = AgentBackendMessage.assistant(
-                    text: shortText,
-                    thinking: shortThinking,
-                    calls: shortCalls,
-                    rawText: nil
-                )
-                total -= Self.contextCharacterCount(of: message)
-                    - Self.contextCharacterCount(of: replacement)
-                trimmed.append(replacement)
-            case .toolResult(let callId, let name, let content, let isError):
-                let shortContent = Self.folded(content, to: hardTrimTextLimit)
-                total -= content.count - shortContent.count
-                trimmed.append(.toolResult(
-                    callId: callId,
-                    name: name,
-                    content: shortContent,
-                    isError: isError
-                ))
-            }
+            let replacement = Self.message(message, limitedTo: hardTrimTextLimit)
+            total -= Self.contextCharacterCount(of: message)
+                - Self.contextCharacterCount(of: replacement)
+            trimmed.append(replacement)
         }
-        // If the history is STILL over budget after shrinking every later turn,
-        // the initial task message (`index == 0`) itself exceeds the remaining
-        // budget (e.g. a coordinator pasted a 200 KB file body into
-        // `task_description`). Fold it to fit so the bound is never a no-op.
-        if total > contextCharacterBudget,
-           let first = trimmed.first,
-           case .user(let taskText) = first {
-            let excess = total - contextCharacterBudget
-            let targetLimit = max(hardTrimTextLimit, taskText.count - excess)
+        // Pass 2: fold the task down by exactly the remaining excess. It must
+        // NOT be capped at `hardTrimTextLimit`: that turned a large task that
+        // was a few characters over budget into a 400-character stub, and pass
+        // 3 only shrinks so the lost text never came back. `hardTrimTextLimit`
+        // is pass 1's per-message ceiling, not the task's target.
+        if total > budget, let first = trimmed.first, case .user(let taskText) = first {
+            let excess = total - budget
+            let targetLimit = max(0, taskText.count - excess)
             let shortTask = Self.folded(taskText, to: targetLimit)
+            total -= taskText.count - shortTask.count
             trimmed[0] = .user(shortTask)
         }
+        // Pass 3: on small windows `budget` can be smaller than
+        // `hardTrimTextLimit * messageCount` (or `overheadCharacters` alone can
+        // approach `budget`). Scale EVERY message's ceiling to an equal share
+        // of `targetHistory`, then shrink the widest remaining messages until
+        // `historyTotal <= targetHistory` — so `total <= budget` whenever
+        // `overheadCharacters <= budget` and every preserved call's fixed
+        // metadata (`fixedNames + 2 * calls.count`, irreducible without
+        // orphaning its tool results) fits `targetHistory`. Message count and
+        // roles/call ids are preserved; only text and argument payloads shrink.
+        var historyTotal = trimmed.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        guard historyTotal > effectiveTargetHistory, !trimmed.isEmpty else { return trimmed }
+        // Recompute `share` from the CURRENT `historyTotal` (not `targetHistory`
+        // alone): messages Pass 1 already folded below `share` must not cause
+        // the remaining messages to keep more than `targetHistory` in total.
+        var remainingBudget = effectiveTargetHistory
+        var remainingCount = trimmed.count
+        for index in trimmed.indices {
+            let current = Self.contextCharacterCount(of: trimmed[index])
+            let share = remainingCount > 0 ? max(0, remainingBudget / remainingCount) : 0
+            if current > share {
+                let replacement = Self.message(trimmed[index], limitedTo: share)
+                let newCount = Self.contextCharacterCount(of: replacement)
+                remainingBudget -= min(remainingBudget, newCount)
+                trimmed[index] = replacement
+            } else {
+                remainingBudget -= current
+            }
+            remainingCount -= 1
+        }
+        historyTotal = trimmed.reduce(0) { $0 + Self.contextCharacterCount(of: $1) }
+        var blocked = Set<Int>()
+        while historyTotal > effectiveTargetHistory {
+            guard let widestIdx = trimmed.indices
+                .filter({ !blocked.contains($0) })
+                .max(by: {
+                    Self.contextCharacterCount(of: trimmed[$0]) < Self.contextCharacterCount(of: trimmed[$1])
+                })
+            else { break }
+            let current = Self.contextCharacterCount(of: trimmed[widestIdx])
+            let excess = historyTotal - effectiveTargetHistory
+            let target = max(0, current - max(excess, current / 2))
+            let replacement = Self.message(trimmed[widestIdx], limitedTo: target)
+            let newCount = Self.contextCharacterCount(of: replacement)
+            if newCount >= current {
+                // This message cannot shrink further (fixed tool names / call
+                // metadata floor): leave it out of future picks and keep going.
+                blocked.insert(widestIdx)
+                continue
+            }
+            trimmed[widestIdx] = replacement
+            historyTotal -= current - newCount
+        }
         return trimmed
+    }
+
+    /// Rebuilds `message` with its text/thinking/arguments/content bounded to
+    /// `limit` characters (keeping call ids, tool names and error flags so the
+    /// transcript structure stays valid).
+    ///
+    /// Tool calls are NEVER dropped from an assistant message: a following
+    /// `.toolResult(callId:)` must keep its matching `tool_calls` entry on the
+    /// wire (OpenAI-compatible providers reject an orphan `tool` message with
+    /// a hard 400, and local templates lose the call/result pairing). Instead
+    /// each call's arguments are folded down to `"{}"` when the budget is
+    /// tighter than `foldedJSON`'s floor.
+    private static func message(_ message: AgentBackendMessage, limitedTo limit: Int) -> AgentBackendMessage {
+        let ceiling = max(0, limit)
+        switch message {
+        case .user(let text):
+            return .user(Self.folded(text, to: ceiling))
+        case .assistant(let text, let thinking, let calls, _):
+            let fixedNames = calls.reduce(0) { $0 + $1.name.count }
+            // Each call's counted argument cost is at least 2 ("{}").
+            let minCallCost = calls.isEmpty ? 0 : (fixedNames + calls.count * 2)
+            let flexible = max(0, ceiling - minCallCost)
+            let callBudget = calls.isEmpty ? 0 : flexible / 2
+            let perCallLimit = calls.isEmpty ? 0 : max(2, callBudget / calls.count)
+            let shortCalls: [AgentToolCall] = calls.map { call in
+                let raw: String = call.rawArguments.isEmpty
+                    ? ((try? JSONSerialization.data(withJSONObject: call.arguments))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
+                    : call.rawArguments
+                // `foldedJSON` falls back to `{"_compacted":true}` (19 chars)
+                // for non-string values or many keys; below 24 chars use `"{}"`
+                // so the per-call ceiling is never exceeded by the fallback.
+                let foldedCandidate = perCallLimit < 24
+                    ? "{}"
+                    : Self.foldedJSON(raw, to: perCallLimit)
+                let foldedRaw = foldedCandidate.count <= perCallLimit ? foldedCandidate : "{}"
+                let foldedArgs = (foldedRaw.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+                return AgentToolCall(
+                    id: call.id,
+                    name: call.name,
+                    arguments: foldedArgs,
+                    rawArguments: foldedRaw,
+                    rawText: "",
+                    argumentsMalformed: false
+                )
+            }
+            // Measure the folded calls' ACTUAL counted cost and give only
+            // what is left of `ceiling` to text and thinking — never assume
+            // `callBudget` was fully used (when `perCallLimit` fell below 24
+            // each call folded to `"{}"`, using less than `callBudget`, or
+            // when `2 * count` exceeded `flexible / 2`).
+            let callsCost = shortCalls.reduce(0) { $0 + $1.name.count + $1.rawArguments.count }
+            let remaining = max(0, ceiling - callsCost)
+            let textBudget = remaining / 2
+            let thinkBudget = remaining - textBudget
+            return .assistant(
+                text: Self.folded(text, to: textBudget),
+                thinking: Self.folded(thinking, to: thinkBudget),
+                calls: shortCalls,
+                rawText: nil
+            )
+        case .toolResult(let callId, let name, let content, let isError):
+            return .toolResult(
+                callId: callId, name: name,
+                content: Self.folded(content, to: ceiling), isError: isError
+            )
+        }
     }
 
     /// The per-message ceiling the hard trim applies. Small enough that a
@@ -1203,7 +1404,7 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
         }
     }
 
-    private static func contextCharacterCount(of message: AgentBackendMessage) -> Int {
+    static func contextCharacterCount(of message: AgentBackendMessage) -> Int {
         switch message {
         case .user(let text): return text.count
         case .assistant(let text, let thinking, let calls, _):

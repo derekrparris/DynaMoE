@@ -128,15 +128,26 @@ final class Inkling2ImagePromptBudgetTests: XCTestCase {
     /// preflight, so a correct branch failed the case -- a witness pinned to
     /// source text instead of to the rule.
     func testTheEngineChecksTheBudgetAgainstTheExpandedPrompt() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("DynaMoE")
         let source = try String(
-            contentsOf: URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("DynaMoE/CompletionEngine.swift"),
+            contentsOf: root.appendingPathComponent("CompletionEngine.swift"),
             encoding: .utf8
         )
+        // Pricing lives in `LocalPromptImagePricing` (shared with the chat's
+        // pre-flight); `launchTurn` calls it before `Inkling2Preflight.check`.
+        let pricerSource = try String(
+            contentsOf: root.appendingPathComponent("LocalPromptImagePricing.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            pricerSource.contains("return promptTokenIds.count - placeholders"),
+            "the shared pricer expands placeholders into cell positions"
+        )
         let pricing = try XCTUnwrap(
-            source.range(of: "pricedPromptTokens = request.promptTokenIds.count - placeholders")
+            source.range(of: "pricedPromptTokens = try LocalPromptImagePricing.pricedPromptTokens(")
         )
         let budget = try XCTUnwrap(
             source.range(

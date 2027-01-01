@@ -76,7 +76,7 @@ public enum AppleFoundationModelService {
 
     // MARK: - Availability
 
-    public enum AvailabilityStatus: Equatable {
+    public enum AvailabilityStatus: Equatable, Sendable {
         /// Ready to generate.
         case ready
         /// The framework is present but Apple Intelligence cannot serve requests right now.
@@ -102,7 +102,7 @@ public enum AppleFoundationModelService {
     /// Live availability of the on-device model: device eligibility, Apple
     /// Intelligence enablement, and model readiness (the OS downloads the model
     /// in the background after Apple Intelligence is first turned on).
-    public static func checkAvailability() -> AvailabilityStatus {
+    public nonisolated static func checkAvailability() -> AvailabilityStatus {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
             switch SystemLanguageModel.default.availability {
@@ -915,7 +915,7 @@ public struct AppleFoundationModelUnavailableError: LocalizedError {
 }
 
 public extension AppleFoundationModelService.AvailabilityStatus {
-    var isReady: Bool {
+    nonisolated var isReady: Bool {
         if case .ready = self { return true }
         return false
     }

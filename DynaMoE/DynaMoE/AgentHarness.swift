@@ -7544,7 +7544,7 @@ public final class AgentHarness {
         var turn = "<role>SYSTEM</role>"
         turn += "Your previous tool call was cut off before it could be parsed. Re-emit the ENTIRE call now, complete and correctly formatted: the <tool_call> opener, the tool name, every needed parameter, then the </tool_call> closer. Do not echo the schema template itself."
         turn += "<|role_end|>\n<role>ASSISTANT</role>"
-        turn += thinkingEnabled ? "\n<think>" : "\n<think</think>"
+        turn += thinkingEnabled ? "\n<think>" : "\n<think></think>"
         return turn
     }
 
@@ -9108,6 +9108,38 @@ public final class AgentHarness {
     /// Used to convert the token-based tool-output budget into a character budget.
     public static func charBudget(forTokenBudget tokens: Int) -> Int {
         max(600, tokens * 5 / 2)
+    }
+
+    /// The largest share of a model's context one tool result may take.
+    ///
+    /// The token budget is an operator SETTING (`dynamoe_max_tool_output_length`,
+    /// 1,000...16,000 tokens) with no idea what model is loaded: on a
+    /// 32,768-position provision a 16,000-token setting lets ONE tool result
+    /// take half the window, and the default 4,000 is an eighth of it. An
+    /// agent loop makes many calls, so a fixed cap is how a single `shell_run`
+    /// dump pushed a 26,982-token conversation past the wall in one step.
+    public static let maximumToolOutputShareOfContext = 0.10
+
+    /// The token budget one tool result actually gets: the operator's setting,
+    /// clamped to `maximumToolOutputShareOfContext` of the model serving the
+    /// turn/run's context window.
+    ///
+    /// `contextWindow` is the context the turn will be provisioned for
+    /// (the cloud provider's window for a cloud turn, or
+    /// `CompletionEngine.provisionedContextLength` for local weights); nil
+    /// (nothing loaded, a model whose window is unknown) leaves the setting
+    /// untouched. The floor is 64 tokens rather than 600: `charBudget` already
+    /// floors its own answer at 600 characters, while a 600-token floor on a
+    /// small window overrode the 10% share (a 1,024-token window got 59% of
+    /// itself) and raised a configured setting below it.
+    public static func effectiveToolOutputTokenBudget(
+        configured: Int,
+        contextWindow: Int?
+    ) -> Int {
+        let setting = max(1, configured)
+        guard let contextWindow, contextWindow > 0 else { return setting }
+        let share = Int(Double(contextWindow) * maximumToolOutputShareOfContext)
+        return max(64, min(setting, share))
     }
 
     private static let htmlScriptStyleRegex = try? NSRegularExpression(

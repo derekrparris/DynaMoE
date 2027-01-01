@@ -1304,7 +1304,7 @@ public enum ChatPromptFormatter {
     /// message onto the previous one" is exactly the family knowledge this
     /// function owns: two newlines before a `<system>` frame, one before a
     /// ChatML role marker, and NONE at all between this template's messages.
-    public static func harnessInstructionSuffix(
+    public nonisolated static func harnessInstructionSuffix(
         _ text: String,
         modelConfig: ModelConfig?,
         in position: HarnessInstructionPosition,
@@ -1325,6 +1325,21 @@ public enum ChatPromptFormatter {
             // separator: the template writes no whitespace between messages.
             let markers = NemoChonkPromptMarkers.familyDefault
             return markers.beginInst + text + markers.endInst
+        }
+        if modelConfig?.isGemma4Model == true {
+            // Gemma 4's template has no `<system>` tag: every message is its
+            // own `<|turn>ROLE\n...<turn|>\n` block. Writing ChatML's
+            // `\n\n<system>...</system>` left a raw pseudo-tag between Gemma
+            // turns, and a following `.toolResponse` suffix then read the old
+            // model turn as still open and put the tool response inside it.
+            let systemTurn = "\n<|turn>system\n" + text + "<turn|>\n"
+            switch position {
+            case .afterSealedTurn:
+                return systemTurn
+            case .insideAssistantTurn:
+                return systemTurn + "<|turn>model\n"
+                    + (thinkingEnabled ? "" : gemmaReasoningOpen + gemmaReasoningClose)
+            }
         }
         switch position {
         case .afterSealedTurn:

@@ -4481,8 +4481,9 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             XCTAssertEqual(models.count, 1, "a loaded model must be advertised exactly once")
             let model = try XCTUnwrap(models.first)
             XCTAssertEqual(
-                model["id"] as? String, snapshot.lastPathComponent,
-                "the advertised id must be the loaded snapshot's own name"
+                model["id"] as? String,
+                ModelServingID.servedID(from: snapshot.path, fallback: snapshot.lastPathComponent),
+                "the advertised id must be the loaded checkpoint's served id (ModelServingID)"
             )
             XCTAssertEqual(model["object"] as? String, "model")
             XCTAssertEqual(model["owned_by"] as? String, "dynamoe")
@@ -4496,17 +4497,54 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
                 ModelConfig.supportsThinkingLevels(modelPath: snapshot.path),
                 "the advertised levels flag must be the planner's own gate"
             )
-            // The ceiling is the CHECKPOINT's, not this machine's KV budget.
+            // The ceiling is the CHECKPOINT's, from the same decoder `launchTurn`
+            // and the advertised window use (not this machine's KV budget and
+            // not ModelConfig's fallback when `context_length` is the spelling).
+            let dsConfig = try DeepSeekV41Config.decode(
+                contentsOf: snapshot.appendingPathComponent("config.json")
+            )
             XCTAssertEqual(
                 model["context_length"] as? Int,
-                modelConfig.effectiveMaxPositionEmbeddings
+                dsConfig.maxPositionEmbeddings
             )
             let cap = ServerController.resolvedMaxPromptTokens
+            let (provisioned, visionProvisioned, slack, ceiling) = await MainActor.run {
+                (
+                    CompletionEngine.shared.provisionedContextLength(
+                        includesVision: false, useCache: false
+                    ),
+                    CompletionEngine.shared.provisionedContextLength(
+                        includesVision: true, useCache: false
+                    ),
+                    ServerController.minimumPromptSlack(config: modelConfig),
+                    dsConfig.maxPositionEmbeddings
+                )
+            }
+            let expectedMaxPrompt = ServerController.advertisedMaxPromptTokens(
+                promptCap: cap,
+                contextLength: ceiling,
+                provisionedContextLength: provisioned,
+                minimumPromptSlack: slack
+            )
             XCTAssertEqual(
                 model["max_prompt_tokens"] as? Int,
-                cap == Int.max ? nil : cap,
-                "the server's own refusal threshold must be the one it enforces"
+                expectedMaxPrompt,
+                "max_prompt_tokens is the text-only, budget-aware bound this server accepts right now"
             )
+            let expectedVisionMaxPrompt = ServerController.advertisedMaxPromptTokens(
+                promptCap: cap,
+                contextLength: ceiling,
+                provisionedContextLength: visionProvisioned,
+                minimumPromptSlack: slack
+            )
+            XCTAssertEqual(
+                capabilities["vision_max_prompt_tokens"] as? Int,
+                expectedVisionMaxPrompt,
+                "the image-bearing bound is published separately so it does not shrink the text bound"
+            )
+            if let advertised = model["max_prompt_tokens"] as? Int, cap != Int.max {
+                XCTAssertLessThanOrEqual(advertised, cap)
+            }
             // `vision: true` says a picture is accepted and nothing about what it
             // costs, which is what `#81` left a client unable to ask. Both ends are
             // checked against numbers measured OUTSIDE this mapping rather than
@@ -4567,7 +4605,11 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let servedId = snapshot.lastPathComponent
+        // #92 serves `ModelServingID.servedID` (the repository short name), not
+        // the snapshot directory's commit hash; the hash remains a retrieve alias.
+        let servedId = ModelServingID.servedID(
+            from: snapshot.path, fallback: snapshot.lastPathComponent
+        )
         let repository = String(
             snapshot.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
                 .dropFirst("models--".count)

@@ -892,6 +892,8 @@ nonisolated enum KVCacheProvisioning {
     /// anything up to this and no further, so `dynamoe_agent_session_floor`
     /// cannot become a way to provision past the sequence cap.
     static let maxProvisionedRows = 32768
+    /// Minimum KV rows a prompt must leave for generation on the generic path.
+    static let minimumPromptSlack = 64
 
     /// The absolute ceiling `policyMaxRows` will ever return. A checkpoint that
     /// advertises more positions than this still has to fit its KV cache in RAM,
@@ -912,7 +914,14 @@ nonisolated enum KVCacheProvisioning {
     /// written against it was unreachable and a checkpoint declaring no window
     /// was treated as if it had claimed 262k positions.
     static func policyMaxRows(config: ModelConfig?) -> Int {
-        guard let declared = config?.declaredMaxPositionEmbeddings else {
+        policyMaxRows(declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings)
+    }
+
+    /// The same ceiling from the DECLARED window alone, for a caller that has
+    /// not built a `ModelConfig` yet (the NemoChonk bridge reads `params.json`
+    /// and synthesizes one, and has to publish a window before it exists).
+    static func policyMaxRows(declaredMaxPositionEmbeddings declared: Int?) -> Int {
+        guard let declared, declared > 0 else {
             return maxProvisionedRows
         }
         return max(maxProvisionedRows, min(declared, absoluteMaxProvisionedRows))
@@ -964,7 +973,9 @@ nonisolated enum KVCacheProvisioning {
     }
 
     static func localCeilingBasis(config: ModelConfig?) -> LocalCeilingBasis {
-        localCeilingBasis(declaredMaxPositionEmbeddings: config?.declaredMaxPositionEmbeddings)
+        localCeilingBasis(
+            declaredMaxPositionEmbeddings: config?.checkpointDeclaredMaxPositionEmbeddings
+        )
     }
 
     /// Split out from the config-taking overload because the Settings pane
@@ -1001,7 +1012,14 @@ nonisolated enum KVCacheProvisioning {
         requestedMaxTokens: Int,
         policyMaxRows: Int = maxProvisionedRows
     ) -> Int {
-        max(sessionFloor, min(policyMaxRows, promptTokens + max(1, requestedMaxTokens) + turnHeadroomRows))
+        // Saturating arithmetic: a pathological `max_tokens` (a huge stored
+        // UserDefaults value) must cap at `policyMaxRows`, not trap.
+        let (withReply, overflow1) = promptTokens.addingReportingOverflow(
+            max(1, requestedMaxTokens)
+        )
+        let (needed, overflow2) = withReply.addingReportingOverflow(turnHeadroomRows)
+        let capped = (overflow1 || overflow2) ? policyMaxRows : min(policyMaxRows, needed)
+        return max(sessionFloor, capped)
     }
 
     /// Short label for a KV precision in capacity messages.
@@ -1028,7 +1046,8 @@ nonisolated enum KVCacheProvisioning {
         isAgentSession: Bool,
         sessionFloor: Int,
         modelFootprintGB: Double,
-        physicalGB: Double
+        physicalGB: Double,
+        canCompactWithAppleFoundationModel: Bool = false
     ) -> String {
         let affordable = affordableRows == Int.max ? "unbounded" : "\(affordableRows)"
         var reserve = isAgentSession
@@ -1043,9 +1062,17 @@ nonisolated enum KVCacheProvisioning {
         } else {
             request = "Context does not fit: \(promptTokens) prompt tokens leave no generation room in \(provisioned) provisioned KV rows"
         }
+        // Keep the caller-actionable advice (shorten the prompt/attachments,
+        // lower max_tokens) FIRST: API clients and headless subagents receive
+        // this string verbatim and can do neither `/compact` nor Settings.
+        // `/compact` is named conditionally, only when the on-device model
+        // that local compaction requires is actually available.
+        let compactAdvice = canCompactWithAppleFoundationModel
+            ? " In the DynaMoE app, /compact folds older history into a summary."
+            : " In the DynaMoE app, /compact needs Apple Intelligence, which is unavailable on this Mac."
         let remedy = isAgentSession
-            ? " Lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, reduce loaded tools or max_tokens, or run a smaller model."
-            : " Shorten the prompt or reduce max_tokens, or run a smaller model."
+            ? " Shorten the prompt or attachments, lower max_tokens, lower the reserve with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int <rows>`, or run a smaller model.\(compactAdvice)"
+            : " Shorten the prompt or attachments, lower max_tokens, or run a smaller model.\(compactAdvice)"
         let budget = String(format: "%.2f", budgetGB)
         let physical = String(format: "%.0f", physicalGB)
         let footprint = String(format: "%.1f", modelFootprintGB)
@@ -1144,7 +1171,7 @@ nonisolated enum KVCacheProvisioning {
         // The prompt itself needs its own row (its tokens live at 0..<prompt,
         // decode writes at promptTokens...). A small fixed slack keeps sampling
         // scratch, logits, and one-step generation margins out of the arithmetic.
-        let minimumPromptSlack = 64
+        let minimumPromptSlack = Self.minimumPromptSlack
         let headroom = provisioned - promptTokens
         if headroom < minimumPromptSlack {
             return TurnFit(
@@ -1220,7 +1247,7 @@ enum DeepSeekV41ContextProvisioning {
         guard let cached, cached > 0 else {
             return min(ceiling, max(required, initialFloorRows))
         }
-        guard cached < required else { return cached }
+        guard cached < required else { return min(ceiling, cached) }
         let doubled = cached > Int.max / 2 ? Int.max : cached * 2
         return min(ceiling, max(required, doubled))
     }

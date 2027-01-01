@@ -10,7 +10,7 @@
 
 import Foundation
 
-public enum ToolCallFormat: String, CaseIterable, Codable {
+public enum ToolCallFormat: String, CaseIterable, Codable, Sendable {
     case qwenXML = "qwen_xml"
     case hermeticJSON = "hermetic_json"
     case llama3 = "llama_3"
@@ -22,7 +22,7 @@ public enum ToolCallFormat: String, CaseIterable, Codable {
     /// Detection must be explicit: scanning every stream for Gemma markers lets a
     /// Qwen/Llama argument that merely contains a literal Gemma block be reinterpreted
     /// and executed as a different tool.
-    public static func forModel(isGemma4: Bool) -> ToolCallFormat {
+    public nonisolated static func forModel(isGemma4: Bool) -> ToolCallFormat {
         isGemma4 ? .gemma : .qwenXML
     }
 }

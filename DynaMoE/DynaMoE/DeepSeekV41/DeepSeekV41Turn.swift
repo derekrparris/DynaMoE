@@ -311,7 +311,13 @@ nonisolated public enum DeepSeekV41TurnRunner {
     ) throws -> Output {
         let limit = forward.positionLimit
         guard !promptTokenIds.isEmpty else { throw DeepSeekV41TurnError.emptyPrompt }
-        guard promptTokenIds.count <= limit else {
+        // The decode loop reserves one position past the prompt (`cap =
+        // limit - prompt - 1`), so a prompt of `limit - 1` would run and
+        // finish with ZERO generated tokens -- a successful turn with no
+        // answer. Refuse at the boundary instead, leaving at least one
+        // generated token; the check is written as `count <= limit - 2` so it
+        // cannot overflow.
+        guard limit >= 2, promptTokenIds.count <= limit - 2 else {
             throw DeepSeekV41TurnError.promptTooLong(
                 promptTokens: promptTokenIds.count, limit: limit
             )
@@ -433,8 +439,8 @@ nonisolated public enum DeepSeekV41TurnRunner {
         var matchedStopSequence: String?
         var cancelled = false
 
-        // A prompt that fills the cache can only be answered by nothing at all, which
-        // is a token cap of zero rather than a crash in `forwardToken`.
+        // At least one position is left (`limit - prompt - 1 >= 1`) by the
+        // guard above, so this only clamps the caller's requested reply budget.
         let cap = max(0, min(settings.maxTokens, limit - promptTokenIds.count - 1))
 
         while generated.count < cap {

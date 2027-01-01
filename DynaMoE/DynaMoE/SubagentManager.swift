@@ -1080,6 +1080,43 @@ public final class SubagentInstance: Identifiable, ObservableObject {
 
         let workingDirectoryURL = workingDirectory
             ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        // The context window of the model serving THIS run: a cloud run reads
+        // its provider's recorded window, a local weights run reads the local
+        // engine's provisioned context. Computed BEFORE `AgentRunContext.make`
+        // so the run's tool-output cap and its `AgentLoopInput` compaction
+        // budget are priced against the SAME model's window.
+        let contextWindow: Int?
+        // The reply reserve the history budget subtracts BEFORE sizing the
+        // history: cloud uses the backend's own `resolvedReplyBudget` (20% of
+        // window, capped by output limit — NOT the raw 32,768 sampling default,
+        // which reserved half a 32k window); local uses a usable share of the
+        // window (`LocalContextPolicy.subagentReplyReserve`) so hard trim never
+        // converges on a prompt that leaves only a 64-token reply.
+        let replyReserveTokens: Int?
+        switch plan.backendDescriptor.kind {
+        case .cloud:
+            contextWindow = plan.backendDescriptor.cloudContextWindow()
+            if let cloudBackend = plan.backend as? CloudAgentBackend {
+                replyReserveTokens = cloudBackend.resolvedReplyBudget(
+                    for: plan.sampling.maxTokens
+                ).effective
+            } else {
+                replyReserveTokens = CloudContextPolicy.replyBudgetResolution(
+                    requested: plan.sampling.maxTokens,
+                    window: contextWindow,
+                    outputLimit: plan.backendDescriptor.cloudObservedOutputLimit()
+                ).effective
+            }
+        case .local:
+            contextWindow = CompletionEngine.shared.provisionedContextLength
+            replyReserveTokens = LocalContextPolicy.subagentReplyReserve(
+                requestedReplyTokens: plan.sampling.maxTokens,
+                window: contextWindow
+            )
+        case .appleFoundationModel, .scripted:
+            contextWindow = nil
+            replyReserveTokens = nil
+        }
         let context: AgentRunContext
         do {
             context = try AgentRunContext.make(
@@ -1103,6 +1140,7 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                     if case .worktree(_, let branch) = plan.isolation { return branch }
                     return nil
                 }(),
+                contextWindow: contextWindow,
                 approvalHandler: { request in
                     // Routine in-sandbox work is what Turbo Mode exists to
                     // skip; the center still keeps a card for an apply, a
@@ -1159,6 +1197,8 @@ public final class SubagentInstance: Identifiable, ObservableObject {
             sessionId: id,
             thinking: plan.thinking,
             stopSequences: [],
+            contextWindow: contextWindow,
+            replyReserveTokens: replyReserveTokens,
             // Steering the coordinator or operator queued while the run works
             // is drained before each step, so a message reported delivered
             // actually reaches the model.

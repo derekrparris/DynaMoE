@@ -285,6 +285,7 @@ final class OpenAIAdapterLogicTests: XCTestCase {
             ),
             contextLength: 163_840,
             maxPromptTokens: 262_144,
+            visionMaxPromptTokens: 200_000,
             created: 1_700_000_000
         )
         let json = try encodedModel(model)
@@ -298,6 +299,7 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(capabilities["vision"] as? Bool, true)
         XCTAssertEqual(capabilities["thinking"] as? Bool, true)
         XCTAssertEqual(capabilities["thinking_levels"] as? Bool, true)
+        XCTAssertEqual(capabilities["vision_max_prompt_tokens"] as? Int, 200_000)
         let cost = try XCTUnwrap(capabilities["vision_cost"] as? [String: Any])
         XCTAssertEqual(cost["min_prompt_positions"] as? Int, 184)
         XCTAssertEqual(cost["max_prompt_positions"] as? Int, 1_024)
@@ -309,7 +311,7 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(cost["max_encode_seconds"] as? Double, 7.84)
         // The wire must not leak Swift property names, at either level.
         let encoded = String(decoding: try JSONEncoder().encode(model), as: UTF8.self)
-        for leaked in ["thinkingLevels", "visionCost", "reasoningEffortValues", "minPromptPositions",
+        for leaked in ["thinkingLevels", "visionCost", "reasoningEffortValues", "visionMaxPromptTokens", "minPromptPositions",
                        "maxPatchTokens", "minEncodeSeconds", "minSpanPositions"] {
             XCTAssertFalse(encoded.contains(leaked), "\(leaked) leaked into the payload")
         }
@@ -331,6 +333,7 @@ final class OpenAIAdapterLogicTests: XCTestCase {
             ),
             contextLength: nil,
             maxPromptTokens: nil,
+            visionMaxPromptTokens: 100,
             created: 0
         ))
         let capabilities = try XCTUnwrap(json["capabilities"] as? [String: Any])
@@ -338,6 +341,10 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(capabilities["thinking"] as? Bool, true)
         XCTAssertEqual(capabilities["thinking_levels"] as? Bool, false)
         XCTAssertNil(capabilities["vision_cost"], "no tower, no cost to advertise")
+        XCTAssertNil(
+            capabilities["vision_max_prompt_tokens"],
+            "no tower, no image-bearing bound to advertise"
+        )
         XCTAssertNil(
             capabilities["reasoning_effort_values"],
             "no graded levels, so no vocabulary to advertise"

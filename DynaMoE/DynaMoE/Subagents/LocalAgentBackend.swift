@@ -175,6 +175,10 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                         // a failure contradicts the "Stopping…" the operator was
                         // shown and throws away the run's partial report.
                         if prepared.claim.wasCancelled { throw AgentBackendError.cancelled }
+                        if let launchError = error as? CompletionLaunchError,
+                           case .promptTooLong(let message) = launchError {
+                            throw AgentBackendError.refused(message)
+                        }
                         throw error
                     }
                 }
@@ -482,6 +486,11 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                             message: failure.message
                         )
                     }
+                }
+                if failure.kind == .promptTooLong {
+                    // Context-length refusal: the caller can shorten the prompt
+                    // or compact; it is NOT a transport fault to retry verbatim.
+                    throw AgentBackendError.refused(failure.message)
                 }
                 throw AgentBackendError.transport(failure.message)
             case .finished(let result):

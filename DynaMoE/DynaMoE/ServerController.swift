@@ -1160,21 +1160,141 @@ final class ServerController: ObservableObject {
     }
 
     /// What `/v1/models` advertises as `max_prompt_tokens` for a loaded
-    /// checkpoint: the smaller of the server's cap and the checkpoint's own
-    /// position ceiling, because BOTH refuse a prompt.
+    /// checkpoint: the smallest of the server's cap, the checkpoint's own
+    /// position ceiling, and what this machine's KV budget actually affords
+    /// (`provisionedContextLength`), because ALL THREE refuse a prompt.
     ///
-    /// Mistral 5 Nano is why this exists: its bridged config publishes the
-    /// 32,768-position provisioned ceiling as `max_position_embeddings`, while
-    /// the server's default cap is 262,144, so advertising the cap alone
-    /// invited requests the engine's own preflight then refused with
-    /// `context_length_exceeded`. A disabled cap (`Int.max`) still advertises
-    /// nil (no cap), and a nil unknown context advertises the cap as before.
+    /// `context_length` stays the model's policy ceiling (what the weights
+    /// support), while `max_prompt_tokens` is the promise about what THIS
+    /// server will accept right now. Advertising 262,144 on a machine whose
+    /// KV budget only affords 60,000 rows invited clients to send prompts the
+    /// engine's own preflight then refused with `400 context_length_exceeded`.
+    ///
+    /// The engine's refusal boundary is subtracted from the provisioned
+    /// budget: NemoChonk / Inkling 2 refuse `prompt >= contextLength` (max
+    /// accepted `provisioned - 1`), generic refuses `headroom < 64` (max
+    /// accepted `provisioned - 64`), and DeepSeek V4.1 refuses above
+    /// `limit - 2`. When the server cap is disabled (`promptCap == Int.max`,
+    /// `dynamoe_server_max_prompt_tokens = 0`), the budget bound is STILL
+    /// advertised when `provisionedContextLength` is known (the engine still
+    /// refuses above it); it is nil only when neither a server cap nor a budget
+    /// bound exists.
+    ///
+    /// `promptCap` is a SERVER cap (`buildTurnPlan` refuses `promptTokenCount
+    /// > promptTokenCap`), so `promptCap` itself is accepted and is never
+    /// reduced by the engine's slack — only the engine bounds subtract slack.
+    ///
+    /// A zero bound is a real bound (nothing fits), not an unknown one, so it
+    /// clamps the answer to 0 rather than being skipped.
     nonisolated static func advertisedMaxPromptTokens(
-        promptCap: Int, contextLength: Int?
+        promptCap: Int,
+        contextLength: Int?,
+        provisionedContextLength: Int? = nil,
+        minimumPromptSlack: Int = 1
     ) -> Int? {
-        guard promptCap != Int.max else { return nil }
-        guard let contextLength, contextLength > 0 else { return promptCap }
-        return min(promptCap, contextLength)
+        let slack = max(1, minimumPromptSlack)
+        var bounds: [Int] = []
+        if promptCap != Int.max, promptCap > 0 {
+            bounds.append(promptCap)
+        }
+        if let contextLength, contextLength >= 0 {
+            bounds.append(max(0, contextLength - slack))
+        }
+        if let provisionedContextLength, provisionedContextLength >= 0 {
+            bounds.append(max(0, provisionedContextLength - slack))
+        }
+        return bounds.min()
+    }
+
+    /// One consistent snapshot of everything `/v1/models` advertises about the
+    /// loaded checkpoint, read in a single MainActor hop so a model switch cannot
+    /// mix two checkpoints' context lengths, vision support and prompt slack.
+    struct ModelContextAdvertisement: Sendable {
+        var contextLength: Int?
+        var provisionedContextLength: Int?
+        var visionProvisionedContextLength: Int?
+        var supportsVision: Bool
+        var minimumPromptSlack: Int
+    }
+
+    /// The live snapshot the models routes advertise. The text-only bound and
+    /// the image-bearing bound are resolved separately (`useCache: false` so
+    /// both match `launchTurn`'s live `residentExpertBytesTotal` to the row)
+    /// because a NemoChonk image charges the decoded tower and lowers what the
+    /// budget affords while a text turn does not pay that charge.
+    @MainActor
+    static func advertisedModelContext() -> ModelContextAdvertisement {
+        let engine = CompletionEngine.shared
+        let config = engine.promptModelConfig
+        let contextLength = engine.advertisedModelContextLength()
+        let supportsVision = ModelConfig.supportsVision(modelPath: engine.loadedModelPath)
+        let provisioned = engine.provisionedContextLength(includesVision: false, useCache: false)
+        let visionProvisioned = supportsVision
+            ? engine.provisionedContextLength(includesVision: true, useCache: false)
+            : nil
+        return ModelContextAdvertisement(
+            contextLength: contextLength,
+            provisionedContextLength: provisioned,
+            visionProvisionedContextLength: visionProvisioned,
+            supportsVision: supportsVision,
+            minimumPromptSlack: minimumPromptSlack(config: config)
+        )
+    }
+
+    /// Maps one advertisement snapshot to the model-level text-only bound and
+    /// the separate image-bearing capability bound.
+    nonisolated static func advertisedModelLimits(
+        promptCap: Int,
+        contextLength: Int?,
+        provisionedContextLength: Int?,
+        visionProvisionedContextLength: Int?,
+        supportsVision: Bool,
+        minimumPromptSlack: Int
+    ) -> (maxPromptTokens: Int?, visionMaxPromptTokens: Int?) {
+        let maxPromptTokens = advertisedMaxPromptTokens(
+            promptCap: promptCap,
+            contextLength: contextLength,
+            provisionedContextLength: provisionedContextLength,
+            minimumPromptSlack: minimumPromptSlack
+        )
+        let visionMaxPromptTokens: Int?
+        if supportsVision, let visionProvisionedContextLength {
+            visionMaxPromptTokens = advertisedMaxPromptTokens(
+                promptCap: promptCap,
+                contextLength: contextLength,
+                provisionedContextLength: visionProvisionedContextLength,
+                minimumPromptSlack: minimumPromptSlack
+            )
+        } else {
+            visionMaxPromptTokens = nil
+        }
+        return (maxPromptTokens, visionMaxPromptTokens)
+    }
+
+    /// Minimum positions a prompt must leave in the provisioned cache on the
+    /// loaded family to be accepted AND still generate at least one token:
+    ///   * 64 on generic (`KVCacheProvisioning.minimumPromptSlack` — `turnFit`
+    ///     refuses `headroom < 64`);
+    ///   * 1 on NemoChonk / Inkling 2 (`NemoChonkPreflight` / `Inkling2Preflight`
+    ///     refuse `prompt >= contextLength`, and return `contextLength - prompt`
+    ///     as the reply budget — so `prompt = limit - 1` yields a 1-token reply);
+    ///   * 2 on DeepSeek V4.1: its runner refuses a prompt above `limit - 2`
+    ///     (`DeepSeekV41TurnRunner.run`), because generation is capped at
+    ///     `limit - prompt - 1`; `limit - 2` leaves a one-token reply.
+    nonisolated static func minimumPromptSlack(config: ModelConfig?) -> Int {
+        guard let config else { return 1 }
+        if config.isDeepSeekV41Model { return 2 }
+        if config.isNemoChonkModel || config.isInkling2Model { return 1 }
+        return KVCacheProvisioning.minimumPromptSlack
+    }
+
+    /// Whether the loaded family's runner subtracts one more position from
+    /// `limit - prompt` when capping `max_tokens` (DeepSeek V4.1's
+    /// `limit - prompt - 1`). NemoChonk and Inkling 2's preflights already
+    /// return `limit - prompt` as the reply budget, and generic `turnFit`
+    /// uses its own `headroom - turnHeadroomRows` formula.
+    nonisolated static func reservesLastCachePosition(config: ModelConfig?) -> Bool {
+        config?.isDeepSeekV41Model == true
     }
 
     /// When on, the OpenAI endpoint folds reasoning into `content` inside the
@@ -1330,23 +1450,28 @@ final class ServerController: ObservableObject {
                 }
             }
             logBox?.modify { $0.model = info.servedID }
-            // What this server refuses is a fact about the server, and what the
-            // weights support is a fact about the checkpoint; `Int.max` (the "no
-            // cap" sentinel) is reported as nil so neither is mistaken for the
-            // other after a client's JSON float conversion.
-            let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = CompletionEngine.shared.promptModelConfig?
-                .effectiveMaxPositionEmbeddings
             switch wire {
             case .openai:
+                // One MainActor hop for everything advertised, and only for
+                // the OpenAI shape (Anthropic's model list carries no limits).
+                let advertisement = await MainActor.run {
+                    ServerController.advertisedModelContext()
+                }
+                let limits = ServerController.advertisedModelLimits(
+                    promptCap: ServerController.resolvedMaxPromptTokens,
+                    contextLength: advertisement.contextLength,
+                    provisionedContextLength: advertisement.provisionedContextLength,
+                    visionProvisionedContextLength: advertisement.visionProvisionedContextLength,
+                    supportsVision: advertisement.supportsVision,
+                    minimumPromptSlack: advertisement.minimumPromptSlack
+                )
                 return try context.responseEncoder.encode(
                     OpenAIModelList(data: [
                         OpenAIModelList.entry(
                             for: info,
-                            contextLength: contextLength,
-                            maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                                promptCap: promptCap, contextLength: contextLength
-                            ),
+                            contextLength: advertisement.contextLength,
+                            maxPromptTokens: limits.maxPromptTokens,
+                            visionMaxPromptTokens: limits.visionMaxPromptTokens,
                             created: Int(now.timeIntervalSince1970)
                         )
                     ]),
@@ -1392,19 +1517,29 @@ final class ServerController: ObservableObject {
             guard let requested, ServerController.serves(modelID: requested, info: info) else {
                 throw ServerAPIError.modelNotFound(requested ?? "")
             }
-            let promptCap = ServerController.resolvedMaxPromptTokens
-            let contextLength = CompletionEngine.shared.promptModelConfig?
-                .effectiveMaxPositionEmbeddings
             let now = Date()
             switch wire {
             case .openai:
+                // Same single-hop advertisement as the list route, and only
+                // for the OpenAI shape (Anthropic's retrieve body carries no
+                // limits).
+                let advertisement = await MainActor.run {
+                    ServerController.advertisedModelContext()
+                }
+                let limits = ServerController.advertisedModelLimits(
+                    promptCap: ServerController.resolvedMaxPromptTokens,
+                    contextLength: advertisement.contextLength,
+                    provisionedContextLength: advertisement.provisionedContextLength,
+                    visionProvisionedContextLength: advertisement.visionProvisionedContextLength,
+                    supportsVision: advertisement.supportsVision,
+                    minimumPromptSlack: advertisement.minimumPromptSlack
+                )
                 return try context.responseEncoder.encode(
                     OpenAIModelList.entry(
                         for: info,
-                        contextLength: contextLength,
-                        maxPromptTokens: ServerController.advertisedMaxPromptTokens(
-                            promptCap: promptCap, contextLength: contextLength
-                        ),
+                        contextLength: advertisement.contextLength,
+                        maxPromptTokens: limits.maxPromptTokens,
+                        visionMaxPromptTokens: limits.visionMaxPromptTokens,
                         created: Int(now.timeIntervalSince1970)
                     ),
                     from: request,
@@ -2736,8 +2871,7 @@ final class ServerController: ObservableObject {
                             // The throw unwinds before any success-path stamping, so the
                             // tokens generated before the failure must reach the row here.
                             Self.recordFailedTurnTokenCount(logBox: logBox, failure: failure)
-                            if failure.cancelled { throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn) }
-                            throw ServerAPIError.internalError(failure.message)
+                            throw Self.wireFailureError(failure)
                         case .finished(let result):
                             Self.recordCompletedTurn(plan: plan, result: result)
                             return result
@@ -2902,6 +3036,41 @@ final class ServerController: ObservableObject {
             row.outputTokens = tokenCount
             row.responseBody = responseBody
         }
+    }
+
+    /// Maps a terminal `.failedTurn` event onto the wire-shaped error so a
+    /// runner-side prompt-length refusal surfaces as `400 context_length_exceeded`
+    /// (OpenAI) / `invalid_request_error` (Anthropic), never HTTP 500 or SSE
+    /// `server_error`. Pure and unit-testable.
+    nonisolated static func wireFailureError(_ failure: TurnFailure) -> ServerAPIError {
+        if failure.cancelled || failure.kind == .cancelled {
+            return ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn)
+        }
+        if failure.kind == .promptTooLong {
+            return ServerAPIError.contextLengthExceeded(failure.message)
+        }
+        return ServerAPIError.internalError(failure.message)
+    }
+
+    /// The `error` object an OpenAI SSE writer emits for a terminal
+    /// `.failedTurn`.
+    ///
+    /// `promptTooLong` is the one new wire classification: it surfaces as
+    /// `invalid_request_error` + `context_length_exceeded`, matching the
+    /// non-streaming route. Every other failure keeps the streaming frame this
+    /// server has always emitted (`server_error`, or `cancelled` with no code),
+    /// so adding the new classification changes no unrelated failure.
+    nonisolated static func openAIStreamingFailure(
+        _ failure: TurnFailure
+    ) -> (message: String, type: String, code: String?) {
+        if failure.cancelled || failure.kind == .cancelled {
+            return (TurnExecutionQueue.cancelledDuringTheTurn, "cancelled", nil)
+        }
+        if failure.kind == .promptTooLong {
+            let apiError = wireFailureError(failure)
+            return (apiError.message, apiError.openAIWireType, apiError.openAICode)
+        }
+        return (failure.message, "server_error", nil)
     }
 
     /// Stamp a non-streaming turn failure's generated-token count onto the
@@ -3205,11 +3374,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let payload = Self.openAIStreamingFailure(failure)
+                    logErrorMessage = payload.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
-                        type: failure.cancelled ? "cancelled" : "server_error",
-                        code: nil
+                        message: payload.message,
+                        type: payload.type,
+                        code: payload.code
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3508,11 +3678,12 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let payload = Self.openAIStreamingFailure(failure)
+                    logErrorMessage = payload.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
-                        type: failure.cancelled ? "cancelled" : "server_error",
-                        code: nil
+                        message: payload.message,
+                        type: payload.type,
+                        code: payload.code
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3843,10 +4014,11 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
+                    let apiError = Self.wireFailureError(failure)
+                    logErrorMessage = apiError.recordableMessage
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message)
+                    try await errorEvent(apiError.message, type: apiError.anthropicWireType)
                     finishedCleanly = true
                 case .engine(.finished(let result)):
                     // Same ordering contract as the OpenAI writer: the row's

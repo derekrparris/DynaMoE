@@ -392,6 +392,159 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     }
 }
 
+/// When a LOCAL weights turn compacts its history before launching, and how
+/// large a reply budget it asks for.
+///
+/// The local rule is NOT `CloudContextPolicy.shouldCompact`. A cloud provider
+/// rejects `prompt + max_tokens > window`, so the cloud pre-flight reserves the
+/// whole reply budget. Every LOCAL family clamps the reply budget instead and
+/// refuses only on the PROMPT's own length:
+///
+///   * NemoChonk (`NemoChonkPreflight.check`) and Inkling 2
+///     (`Inkling2Preflight.check`) refuse iff `prompt >= contextLength` and
+///     return `min(requestedReply, contextLength - prompt)` otherwise;
+///   * DeepSeek V4.1 (`DeepSeekV41TurnRunner`) refuses a prompt above
+///     `limit - 2`: it reserves one position past the prompt and generates at
+///     most `limit - prompt - 1` tokens, so its minimum reply slack is 2;
+///   * the generic path (`KVCacheProvisioning.turnFit`) refuses iff
+///     `provisioned - prompt < 64` (`minimumPromptSlack`) and returns
+///     `.maxTokensReduced` otherwise.
+///
+/// So a prompt that still leaves a real reply is one the engine RUNS with a
+/// shorter reply -- compacting it would delete verbatim history the turn did
+/// not need to lose. The trigger here is therefore the family's own refusal
+/// condition plus the family's minimum reply slack, passed by the caller:
+///
+///   * `minimumReplyFloor` (64 tokens, matching `turnFit`'s
+///     `minimumPromptSlack`) is the default slack; NemoChonk / Inkling 2 pass
+///     1 and DeepSeek V4.1 passes 2 (`ServerController.minimumPromptSlack`).
+///     A prompt with fewer positions left than the family's slack
+///     (`promptTokens > window - slack`) compacts before launch.
+///   * `reservedTokens` (`max_tokens`) NEVER triggers compaction on its own and
+///     NEVER disables compaction: `reservedTokens >= window` is simply clamped
+///     by `effectiveReplyTokens` to what fits beside the prompt, exactly as the
+///     engines themselves clamp it.
+///
+/// `window` is the context length the engine will provision/refuse against for
+/// this family (`CompletionEngine.provisionedContextLength`), not the
+/// checkpoint's declared window.
+public nonisolated enum LocalContextPolicy {
+    /// Default minimum positions left before a prompt is treated as not
+    /// fitting. Matches `KVCacheProvisioning.turnFit`'s `minimumPromptSlack`
+    /// (64 rows). Families whose engines refuse later pass their own slack
+    /// (`ServerController.minimumPromptSlack`: 1 on NemoChonk / Inkling 2,
+    /// 2 on DeepSeek V4.1 because its runner reserves one position past the
+    /// prompt).
+    public static let minimumReplyFloor = 64
+
+    /// Below this a "context" is a units mistake, not a context size.
+    public static let minimumPlausibleContext = 1_024
+
+    /// How many pre-flight compactions one turn run may spend. The cloud path
+    /// caps its own rewrites at `CloudCompactionAttempts.maximumRewritesPerRun`
+    /// (3); a local run crossing the same window twice gets the same allowance.
+    public static let maximumPreflightsPerRun = CloudCompactionAttempts.maximumRewritesPerRun
+
+    /// The window a pre-flight should compare against, from what the engine
+    /// will provision for the loaded checkpoint. Nil when nothing is loaded or
+    /// the provision is implausibly small: guessing a window would compact a
+    /// healthy conversation.
+    public static func effectiveWindow(provisioned: Int?) -> Int? {
+        guard let provisioned, provisioned >= minimumPlausibleContext else { return nil }
+        return provisioned
+    }
+
+    /// Whether a prompt of `promptTokens` leaves too little room in `window`
+    /// for the local engine to accept it with a minimal reply.
+    ///
+    /// `minimumPromptSlack` is the family's own reply slack: 64 on generic
+    /// (`KVCacheProvisioning.minimumPromptSlack` — `turnFit` refuses
+    /// `headroom < 64`), 1 on NemoChonk / Inkling 2 (which refuse
+    /// `prompt >= provisioned`, i.e. `headroom < 1`), and 2 on DeepSeek V4.1
+    /// (its runner refuses a prompt above `limit - 2` because generation is
+    /// capped at `limit - prompt - 1`).
+    ///
+    /// `reservedTokens` is deliberately NOT part of the condition: a local
+    /// engine clamps an oversized reply budget rather than refusing the prompt
+    /// for it, so `prompt + reservedTokens > window` is never by itself a
+    /// reason to compact, and `reservedTokens >= window` never disables
+    /// compaction.
+    public static func shouldCompact(
+        promptTokens: Int,
+        window: Int?,
+        reservedTokens: Int = 0,
+        minimumPromptSlack: Int = minimumReplyFloor
+    ) -> Bool {
+        guard let window, window >= minimumPlausibleContext else { return false }
+        let prompt = max(0, promptTokens)
+        let slack = max(1, minimumPromptSlack)
+        // Overflow-safe form of `prompt + slack > window`.
+        return prompt > window - slack
+    }
+
+    /// The reply reserve a LOCAL subagent run's history budget subtracts.
+    ///
+    /// The old 64-token reserve left the prompt within 64 tokens of the
+    /// window, so hard trim converged on a prompt the engine then ran with a
+    /// 64-token reply (a tool call or reasoned answer cut mid-stream). Reserve
+    /// a usable share instead: at least `minimumSubagentReplyReserve` (512) and
+    /// at most an eighth of the window, capped by what the run asked for when
+    /// that ask is above the floor. `contextCharacterBudget` still clamps the
+    /// result to half the window on tiny windows.
+    public static let minimumSubagentReplyReserve = 512
+
+    public static func subagentReplyReserve(
+        requestedReplyTokens: Int,
+        window: Int?
+    ) -> Int {
+        let requested = max(1, requestedReplyTokens)
+        guard let window, window > 0 else {
+            return max(requested, minimumSubagentReplyReserve)
+        }
+        let share = max(minimumSubagentReplyReserve, window / 8)
+        return min(max(requested, minimumSubagentReplyReserve), share)
+    }
+
+    /// The reply budget a local turn should actually request given its prompt
+    /// and the window it will be refused against, matching the engine's OWN
+    /// clamp for that family:
+    ///   * NemoChonk / Inkling 2 (`minimumPromptSlack == 1`, `reservesLastPosition == false`):
+    ///     `min(requested, window - prompt)` (`NemoChonkPreflight` / `Inkling2Preflight`
+    ///     compute `available = contextLength - promptTokens`), floored at 1.
+    ///   * Generic (`minimumPromptSlack == 64`): `turnFit`'s own clamp —
+    ///     `headroom = window - prompt`, `max(64, headroom - 512)` when
+    ///     `headroom >= 64`, else 1 (the prompt will be refused anyway).
+    ///   * DeepSeek V4.1 (`reservesLastPosition == true`, slack 2): the runner
+    ///     caps `maxTokens` at `limit - prompt - 1`, so
+    ///     `min(requested, max(1, window - prompt - 1))`; at `window - 2` that
+    ///     is one generated token.
+    public static func effectiveReplyTokens(
+        requested: Int,
+        promptTokens: Int,
+        window: Int?,
+        minimumPromptSlack: Int = 1,
+        reservesLastPosition: Bool = true
+    ) -> Int {
+        let wanted = max(1, requested)
+        guard let window, window > 0 else { return wanted }
+        let prompt = max(0, promptTokens)
+        let slack = max(1, minimumPromptSlack)
+        // Overflow-safe form of `headroom >= slack` (`window - prompt` can
+        // underflow for extreme `promptTokens` values before the guard runs).
+        guard prompt <= window - slack else { return 1 }
+        let headroom = window - prompt
+        if reservesLastPosition {
+            return min(wanted, max(1, headroom - 1))
+        }
+        if slack <= 1 {
+            return min(wanted, headroom)
+        }
+        // Generic `turnFit` clamp (`turnHeadroomRows` = 512, floor 64).
+        let affordableMaxTokens = headroom - KVCacheProvisioning.turnHeadroomRows
+        return min(wanted, max(64, affordableMaxTokens))
+    }
+}
+
 /// How much of a cloud model's context window may be used before the next send
 /// compacts first, and how large a summarizer chunk may be.
 ///

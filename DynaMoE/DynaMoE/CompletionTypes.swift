@@ -60,7 +60,7 @@ internal struct TurnMemorySettings: Sendable {
     var budgetMode: MemoryBudgetMode
     var kvPrecision: KVCachePrecision
 
-    init(
+    nonisolated init(
         executionMode: MemoryExecutionMode,
         budgetMode: MemoryBudgetMode,
         kvPrecision: KVCachePrecision
@@ -216,8 +216,12 @@ internal struct TurnImage: Sendable, Equatable {
     /// of re-running the vision tower for a picture that is already in context.
     var sha256: String = ""
 
-    var isWellFormed: Bool {
-        width > 0 && height > 0 && rgb.count == width * height * 3
+    nonisolated var isWellFormed: Bool {
+        guard width > 0, height > 0 else { return false }
+        let (pixels, pixelsOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelsOverflow else { return false }
+        let (bytes, bytesOverflow) = pixels.multipliedReportingOverflow(by: 3)
+        return !bytesOverflow && rgb.count == bytes
     }
 }
 
@@ -322,6 +326,11 @@ internal enum TurnFailureKind: String, Sendable {
     case forwardPassFailed
     case backfillFailed
     case cancelled
+    /// The prompt exceeded the provisioned KV cache inside the detached runner
+    /// (e.g. DeepSeek V4.1's `DeepSeekV41TurnError.promptTooLong`). Mapped to
+    /// `400 context_length_exceeded` (and `AgentBackendError.refused`) rather
+    /// than HTTP 500 / `server_error` / transport failure.
+    case promptTooLong
 }
 
 internal struct TurnFailure: Sendable {
@@ -333,7 +342,7 @@ internal struct TurnFailure: Sendable {
     /// live message owned by the consumer.
     var clearStreamingPlaceholders: Bool
 
-    init(
+    nonisolated init(
         kind: TurnFailureKind,
         message: String,
         cancelled: Bool,
@@ -345,6 +354,70 @@ internal struct TurnFailure: Sendable {
         self.cancelled = cancelled
         self.tokensGenerated = tokensGenerated
         self.clearStreamingPlaceholders = clearStreamingPlaceholders
+    }
+
+    /// Builds the terminal failure for a detached runner throw, classifying
+    /// every family's `promptTooLong` / `emptyPrompt` runner error as a
+    /// context-length refusal with the actionable remedy text (never a 500).
+    nonisolated static func fromRunnerError(
+        _ error: Error,
+        familyLabel: String,
+        fallbackPrefix: String,
+        isCancelled: Bool
+    ) -> TurnFailure {
+        if isCancelled {
+            return TurnFailure(
+                kind: .forwardPassFailed,
+                message: "⏹ Generation stopped by user.",
+                cancelled: true,
+                tokensGenerated: 0
+            )
+        }
+        // DeepSeek's runner refuses `prompt > limit - 2` (it reserves one
+        // position past the prompt so the decode loop can generate at least
+        // one token: `cap = limit - prompt - 1`). Name that reserved position
+        // in the refusal so `prompt = limit - 1` does not read as "needs
+        // fewer positions than provisioned". NemoChonk and Inkling refuse
+        // `prompt > limit` in their runners (their launch preflight reserves
+        // the last position, not the runner itself).
+        let promptLength: (prompt: Int, limit: Int, reservesLastPosition: Bool)? = {
+            if case let .promptTooLong(p, l)? = error as? DeepSeekV41TurnError {
+                return (p, l, true)
+            }
+            if case let .promptTooLong(p, l)? = error as? NemoChonkTurnError { return (p, l, false) }
+            if case let .promptTooLong(p, l)? = error as? Inkling2TurnError { return (p, l, false) }
+            return nil
+        }()
+        if let promptLength {
+            let reservationClause = promptLength.reservesLastPosition
+                ? " and one position is reserved past the prompt for the first sampled token"
+                : ""
+            let message = "⚠️ \(familyLabel) needs \(promptLength.prompt) positions for this prompt "
+                + "but its cache was provisioned for \(promptLength.limit) positions"
+                + "\(reservationClause)."
+                + CompletionLaunchError.localPromptTooLongRemedy()
+            return TurnFailure(
+                kind: .promptTooLong, message: message, cancelled: false, tokensGenerated: 0
+            )
+        }
+        let isEmptyPrompt: Bool = {
+            if case .emptyPrompt? = error as? DeepSeekV41TurnError { return true }
+            if case .emptyPrompt? = error as? NemoChonkTurnError { return true }
+            if case .emptyPrompt? = error as? Inkling2TurnError { return true }
+            return false
+        }()
+        if isEmptyPrompt {
+            return TurnFailure(
+                kind: .prefillFailed,
+                message: "⚠️ Prompt tokenization produced 0 tokens.",
+                cancelled: false, tokensGenerated: 0
+            )
+        }
+        return TurnFailure(
+            kind: .forwardPassFailed,
+            message: "\(fallbackPrefix)\(error)",
+            cancelled: false, tokensGenerated: 0
+        )
     }
 }
 
@@ -519,6 +592,37 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
         case let .invalidRequest(message):
             return message
         }
+    }
+
+    /// What a reader can actually DO about a prompt that will not fit, appended
+    /// to every local prompt-too-long refusal.
+    ///
+    /// Keeps the caller-actionable advice FIRST ("shorten the prompt or the
+    /// attachments, or lower max_tokens"): these errors also reach
+    /// `/v1/chat/completions` and `/v1/messages` clients and headless subagent
+    /// runs, none of which can run `/compact` or open Settings. The in-app
+    /// controls are named as in-app controls, and `/compact` is only promised
+    /// when Apple Intelligence's on-device model is actually available to run
+    /// it (local `/compact` refuses without it). Lowering Max Tool Output is
+    /// described as applying to future tool results, since it cannot shrink
+    /// tool outputs already in the transcript.
+    /// Remedy text for an in-app or server refusal, reading live Apple
+    /// Intelligence availability on the main actor (`launchTurn` is MainActor).
+    nonisolated static func localPromptTooLongRemedy() -> String {
+        localPromptTooLongRemedy(
+            canCompactWithAppleFoundationModel: AppleFoundationModelService.checkAvailability().isReady
+        )
+    }
+
+    nonisolated static func localPromptTooLongRemedy(
+        canCompactWithAppleFoundationModel: Bool
+    ) -> String {
+        let compactAdvice = canCompactWithAppleFoundationModel
+            ? " In the DynaMoE app, /compact folds older history into a summary."
+            : " In the DynaMoE app, /compact needs Apple Intelligence, which is unavailable on this Mac."
+        return " Shorten the prompt or the attachments, or lower max_tokens."
+            + compactAdvice
+            + " Lowering Max Tool Output in Settings ▸ Agent & Tools caps future tool results, or switch to a model with a larger context."
     }
 }
 
