@@ -452,7 +452,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         affinityIsSent: Bool? = nil,
         sessionIdIsSent: Bool? = nil,
         sessionAffinityIsSent: Bool? = nil,
-        reasoningEffortIsSent: Bool? = nil
+        reasoningEffortIsSent: Bool? = nil,
+        reasoningEffortOverride: String? = nil,
+        temperatureOverride: Double? = nil,
+        omitTemperature: Bool = false
     ) throws -> URLRequest {
         let wantsCacheKey = cacheKeyIsSent
             ?? (includeCacheKey && willSendCacheKey(params: params, model: model))
@@ -480,7 +483,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             messages: messages,
             stream: true,
             streamOptions: includeUsage ? Body.StreamOptions(includeUsage: true) : nil,
-            temperature: params.temperature,
+            temperature: omitTemperature ? nil : (temperatureOverride ?? params.temperature),
             topP: params.topP,
             presencePenalty: params.presencePenalty,
             maxTokens: params.maxTokens,
@@ -488,7 +491,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             tools: (tools?.isEmpty == false) ? tools : nil,
             toolChoice: (tools?.isEmpty == false) ? "auto" : nil,
             promptCacheKey: wantsCacheKey ? params.sessionKey : nil,
-            reasoningEffort: sendReasoningEffort ? params.reasoningEffort : nil
+            reasoningEffort: sendReasoningEffort ? (reasoningEffortOverride ?? params.reasoningEffort) : nil
         )
         var request = URLRequest(url: chatURL)
         request.httpMethod = "POST"
@@ -542,6 +545,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var includeSessionId = true
                     var includeSessionAffinity = true
                     var includeReasoningEffort = true
+                    var reasoningEffortOverride: String? = nil
+                    var retriedReasoningEffortValue = false
+                    var temperatureOverride: Double? = nil
+                    var omitTemperature = false
+                    var retriedTemperature = false
+                    var temperatureRejectionStatus: Int? = nil
                     // Remembered only when the retry WITHOUT the field
                     // succeeds AND the refusal named the field. A 400 is not
                     // proof the field was the reason: an unknown model name, a
@@ -562,10 +571,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var retriedWithoutReasoningEffort = false
                     var reasoningRejectionStatus: Int?
                     var reasoningRejectionBody: String?
-                    // Six attempts: the initial one plus one per optional
+                    // Eight attempts: the initial one plus one per optional
                     // hint (`stream_options`, `x-session-affinity`,
-                    // `x-session-id`, `prompt_cache_key`, `reasoning_effort`).
-                    for _ in 0..<6 {
+                    // `x-session-id`, `prompt_cache_key`, `reasoning_effort`),
+                    // plus one `reasoning_effort` value-swap retry and one
+                    // `temperature` adjustment retry.
+                    for _ in 0..<8 {
                         // Resolved BEFORE the send and reused by the retry
                         // predicate below: the latch is process-wide, so a
                         // concurrent request declaring this endpoint
@@ -596,7 +607,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 cacheKeyIsSent: sentCacheKey,
                                 sessionIdIsSent: sentSessionId,
                                 sessionAffinityIsSent: sentSessionAffinity,
-                                reasoningEffortIsSent: sentReasoningEffort
+                                reasoningEffortIsSent: sentReasoningEffort,
+                                reasoningEffortOverride: reasoningEffortOverride,
+                                temperatureOverride: temperatureOverride,
+                                omitTemperature: omitTemperature
                             )
                         } catch {
                             let failure = CloudTurnFailure.transport(
@@ -695,12 +709,55 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 affinityRejectionStatus = http.statusCode
                                 continue
                             }
+                            // A `temperature` value refusal (SubQ Savant fixes it
+                            // at 1 and answers 400 `unsupported_value` for profile
+                            // defaults like 0.6) is recovered by sending 1 when the
+                            // body says it is fixed at 1, or omitting the field
+                            // otherwise. Never latched.
+                            let sentTemperature = omitTemperature
+                                ? nil
+                                : (temperatureOverride ?? params.temperature)
+                            if !retriedTemperature,
+                               Self.shouldRetryWithAdjustedTemperature(
+                                   status: http.statusCode,
+                                   body: body,
+                                   sentTemperature: sentTemperature
+                               ) {
+                                retriedTemperature = true
+                                let nextTemperature = Self.temperatureRetryValue(for: body)
+                                omitTemperature = nextTemperature == nil
+                                temperatureOverride = nextTemperature
+                                temperatureRejectionStatus = http.statusCode
+                                continue
+                            }
                             if sentReasoningEffort,
                                Self.shouldRetryWithoutReasoningEffort(status: http.statusCode, body: body) {
+                                let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: self.apiKey)
+                                // A VALUE-level refusal proves the FIELD exists.
+                                // Prefer retrying with a supported rung from the
+                                // ladder the refusal named so a reasoning-first
+                                // model does not fall back to its expensive default
+                                // effort -- and never latch the field off for it.
+                                if CloudReasoningProbe.refusalIsAboutTheValue(parserBody),
+                                   !retriedReasoningEffortValue,
+                                   let accepted = CloudReasoningProbe.acceptedEfforts(fromRefusalBody: parserBody),
+                                   let replacement = CloudReasoningProbe.replacementEffort(
+                                       in: accepted,
+                                       forRejected: reasoningEffortOverride ?? params.reasoningEffort
+                                   ) {
+                                    retriedReasoningEffortValue = true
+                                    reasoningEffortOverride = replacement
+                                    DiagLog.info(
+                                        "CloudReasoning",
+                                        "endpoint=\(self.chatURL.host ?? "provider") refused reasoning_effort value status=\(http.statusCode); retrying with a supported value"
+                                    )
+                                    continue
+                                }
                                 includeReasoningEffort = false
+                                reasoningEffortOverride = nil
                                 retriedWithoutReasoningEffort = true
                                 reasoningRejectionStatus = http.statusCode
-                                reasoningRejectionBody = body
+                                reasoningRejectionBody = parserBody
                                 continue
                             }
                             if sentCacheKey,
@@ -778,6 +835,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             DiagLog.info(
                                 "CloudReasoning",
                                 "endpoint=\(self.chatURL.host ?? "provider") rejected reasoning_effort status=\(reasoningRejectionStatus ?? 0) retry_without_it_succeeded=true named=\(named) latched=\(latched)"
+                            )
+                        }
+                        if retriedTemperature {
+                            DiagLog.info(
+                                "CloudSampling",
+                                "endpoint=\(self.chatURL.host ?? "provider") refused temperature status=\(temperatureRejectionStatus ?? 0) retry_with_adjusted_temperature_succeeded=true"
                             )
                         }
                         if retriedWithoutCacheKey {
@@ -1113,6 +1176,43 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
         return true
+    }
+
+    /// Whether a 400/422 is worth one retry with an adjusted `temperature`.
+    ///
+    /// SubQ Savant fixes `temperature` at 1 and rejects the generic cloud
+    /// profile's 0.6/0.7 with `400 unsupported_value`; Moonshot/OpenAI
+    /// reasoning endpoints likewise reject non-default sampling values.
+    /// The body must NAME `temperature` and complain about its value or a
+    /// fixed requirement -- a context-overflow or image refusal that merely
+    /// mentions sampling is left to its own recovery path.
+    nonisolated static func shouldRetryWithAdjustedTemperature(
+        status: Int,
+        body: String,
+        sentTemperature: Double?
+    ) -> Bool {
+        guard status == 400 || status == 422, sentTemperature != nil else { return false }
+        let lower = body.lowercased()
+        guard lower.contains("temperature") else { return false }
+        if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
+        if CloudTurnFailure.indicatesImageRejection(lower) { return false }
+        let markers = [
+            "unsupported_value", "unsupported value", "invalid value",
+            "fixed", "must be", "only", "not support", "unsupported",
+            "equal to", "allowed", "permitted"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    /// The `temperature` to send on that one retry: `1` when the refusal says
+    /// temperature is fixed at 1 (or must equal 1), otherwise nil to omit the
+    /// field and let the provider use its own default.
+    nonisolated static func temperatureRetryValue(for body: String) -> Double? {
+        let lower = body.lowercased()
+        // `1` (or `1.0`) not followed by another digit, so "must be 10" or
+        // "must be 16" is never misread as "must be 1".
+        let pattern = #"(?:fixed\s+(?:at|to)|must\s+be|must\s+equal|equal\s+to|only\s+(?:supports?\s+)?|temperature\s*[=:]\s*|temperature\s+of\s+)\s*[`"']?1(?:\.0)?[`"']?(?:\s|$|[.,;])"#
+        return lower.range(of: pattern, options: .regularExpression) != nil ? 1 : nil
     }
 
     /// Whether a body that was already retried WITHOUT `reasoning_effort` is
@@ -1758,18 +1858,16 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
 
     /// One plain completion, collected with the usage it was billed at.
     ///
-    /// This exists for compaction: the summary has to come from the model the
-    /// conversation is actually using, because the on-device system model is
-    /// not guaranteed to exist and a user's cloud-only Mac had no working
-    /// `/compact` at all. No tools, no agent loop, temperature 1 (SubQ Savant
-    /// rejects any temperature other than 1 with 400 `unsupported_value`, and
-    /// OpenAI-compatible providers accept 1), and `reasoning_effort` defaulting
-    /// to `"high"` so reasoning-first models do not run at a higher default
-    /// effort and spend the whole output budget on reasoning. Pass
-    /// `reasoningEffort: nil` to omit the field. `reasoningEffortFromOverride`
-    /// stays false so `CloudReasoningMemory` and `streamTurn`'s refusal retry
-    /// govern the field: a latched refusal suppresses it up front, and a fresh
-    /// 400/422 naming `reasoning_effort` drops it once and retries.
+    /// This overload resolves the summarizer's `reasoning_effort` from the
+    /// model's ladder via `CloudReasoningPolicy.summarizerReasoningEffort`
+    /// (`low` when offered, a ladder-supported rung otherwise, and omitted
+    /// for `.noControl` -- including durable refusals -- or `.unknown`).
+    /// Pass `reasoningEffort:` explicitly to override or omit the field.
+    ///
+    /// Temperature is 1 (SubQ Savant rejects any temperature other than 1
+    /// with 400 `unsupported_value`, and OpenAI-compatible providers accept
+    /// 1). `reasoningEffortFromOverride` stays false so `CloudReasoningMemory`
+    /// and `streamTurn`'s refusal recovery govern the field.
     ///
     /// The result carries the provider's usage block as well as the text: a
     /// summarizer pass is a billed request like any other, and dropping its
@@ -1794,7 +1892,31 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
         userPrompt: String,
         budget: CloudSummarizerBudget,
         sessionKey: String?,
-        reasoningEffort: String? = "high",
+        receipt: CloudTurnReceipt? = nil
+    ) async throws -> CloudTextCompletion {
+        try await completeText(
+            model: model,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            budget: budget,
+            sessionKey: sessionKey,
+            reasoningEffort: CloudReasoningPolicy.summarizerReasoningEffort(
+                modelId: model,
+                provider: provider
+            ),
+            receipt: receipt
+        )
+    }
+
+    /// Explicit-effort form of `completeText`: `reasoningEffort: nil` omits
+    /// `reasoning_effort` on the wire rather than resolving a default.
+    public func completeText(
+        model: String,
+        systemPrompt: String,
+        userPrompt: String,
+        budget: CloudSummarizerBudget,
+        sessionKey: String?,
+        reasoningEffort: String?,
         receipt: CloudTurnReceipt? = nil
     ) async throws -> CloudTextCompletion {
         var messages: [CloudChatMessage] = []

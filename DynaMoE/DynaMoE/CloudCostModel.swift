@@ -1471,8 +1471,9 @@ public nonisolated enum CloudContextPolicy {
     /// chunk (with a reasoning-aware floor and ceiling) rather than from the
     /// user's Max Output Tokens setting, so they cannot borrow
     /// `replyBudgetRecovery`'s 20%-of-window ceiling. The retry instead lowers
-    /// to the cap the provider named, or halves the current budget down to at
-    /// most `minimumSummaryResponseTokens` when no number was named, and keeps
+    /// to the cap the provider named, or halves the current budget (capped at
+    /// `minimumSummaryResponseTokens` on the first step: `min(current/2, floor)`)
+    /// when no number was named, and keeps
     /// the result inside the window's quarter-window share and any known
     /// output limit. `publishedLimit` is the cap the provider named, for
     /// `recordObservedOutputLimit`.
@@ -2017,8 +2018,9 @@ func maxOutputOverCeilingExplanation(
 ///
 /// `calibration` is the provider's learned `promptScale`, the factor between
 /// the app's `characters / 4` estimate and the provider's tokens. `max_tokens`
-/// is in the provider's units, so a budget built without it is a tenth of the
-/// raw chunk rather than a tenth of the chunk the provider will see.
+/// is in the provider's units, so a budget built without it is a fifth of the
+/// raw chunk (`providerChunkTokens / 5`, with a 16,384-token floor and 65,536
+/// ceiling) rather than a fifth of the chunk the provider will see.
 public nonisolated struct CloudSummarizerBudget: Equatable, Sendable {
     public let maxTokens: Int
 
@@ -2039,7 +2041,7 @@ public nonisolated struct CloudSummarizerBudget: Equatable, Sendable {
     }
 
     /// A budget carrying a reduced `maxTokens` after the provider refused the
-    /// window-derived one, keeping every other property of this budget type.
+    /// window-derived one.
     public func withMaxTokens(_ newValue: Int) -> CloudSummarizerBudget {
         CloudSummarizerBudget(maxTokens: newValue)
     }
@@ -2324,6 +2326,150 @@ public nonisolated enum CloudCompactionGate {
             return .emptySummary
         }
         return nil
+    }
+}
+
+// MARK: - Summarizer attempt runner
+
+/// Mutable per-compaction state shared by every summarizer pass in one run:
+/// accumulated billing/tokens and the tightest output cap learned so far.
+public nonisolated struct CloudSummarizerRunState: Equatable, Sendable {
+    public var totals: CloudRunTotals
+    public var knownOutputLimit: Int?
+
+    public init(totals: CloudRunTotals = CloudRunTotals(), knownOutputLimit: Int? = nil) {
+        self.totals = totals
+        self.knownOutputLimit = knownOutputLimit
+    }
+}
+
+/// Runs one summarizer pass with at most ONE lower-budget retry on a
+/// `max_tokens` 400/422 refusal.
+///
+/// Extracted from `ContentView.compactCloudHistory` so the receipt and billing
+/// interaction is pinned by tests rather than living in an unreachable local
+/// closure:
+/// - every attempt gets a FRESH `CloudTurnReceipt` (attempt 1's `spent: false`
+///   can never mask attempt 2's billing);
+/// - a refused 4xx attempt (`spentRequest == false`, no result) is not charged;
+/// - an unexpectedly billed refused attempt IS settled before retrying;
+/// - a provider-named cap is persisted and tightens `state.knownOutputLimit`
+///   so later passes in the same compaction are bounded by it;
+/// - cancellation and conversation liveness are checked before the first send
+///   and again after the refused round trip before retrying.
+public nonisolated enum CloudSummarizerAttemptRunner {
+    public static func run(
+        initialBudget: CloudSummarizerBudget,
+        window: Int?,
+        estimatedPromptTokens: Int,
+        pricing: CloudPricing?,
+        state: inout CloudSummarizerRunState,
+        isConversationLive: () -> Bool,
+        persistOutputLimit: (Int) -> Void,
+        complete: (CloudSummarizerBudget, CloudTurnReceipt) async throws -> CloudTextCompletion
+    ) async throws -> CloudTextCompletion {
+        func chargeInterrupted(
+            reportedUsage: CloudUsage?,
+            generatedText: String
+        ) {
+            let estimatedOutputTokens = AppleFoundationModelService.recordedOutputTokenCount(
+                for: generatedText
+            )
+            let one = CloudTurnReport(
+                usage: reportedUsage,
+                estimatedPromptTokens: estimatedPromptTokens,
+                outputTokens: estimatedOutputTokens,
+                cost: nil
+            )
+            let prompt = one.promptTokens ?? 0
+            let cost = pricing?.cost(for: CloudUsage(
+                promptTokens: prompt,
+                completionTokens: one.outputTokens,
+                cachedTokens: one.cachedTokens,
+                cacheWriteTokens: reportedUsage?.cacheWriteTokens
+            ))
+            state.totals.add(
+                promptTokens: prompt,
+                cachedTokens: one.cachedTokens,
+                outputTokens: one.outputTokens,
+                cost: cost,
+                estimated: one.wasEstimated
+            )
+        }
+
+        func chargeCompletion(_ completion: CloudTextCompletion) {
+            state.totals.add(
+                usage: completion.usage,
+                estimatedPromptTokens: estimatedPromptTokens,
+                estimatedOutputTokens: AppleFoundationModelService.recordedOutputTokenCount(
+                    for: completion.text
+                ),
+                cost: completion.usage.flatMap { pricing?.cost(for: $0) }
+            )
+        }
+
+        try Task.checkCancellation()
+        guard isConversationLive() else {
+            throw CloudCompactionFailure.conversationUnavailable
+        }
+
+        var currentBudget = initialBudget
+        for attempt in 0..<2 {
+            let passReceipt = CloudTurnReceipt()
+            do {
+                let completion = try await complete(currentBudget, passReceipt)
+                chargeCompletion(completion)
+                return completion
+            } catch {
+                var recovery: (maxTokens: Int, publishedLimit: Int?)?
+                if attempt == 0,
+                   let failure = error as? CloudTurnFailure,
+                   case .httpStatus(let code, let summary) = failure,
+                   code == 400 || code == 422 {
+                    recovery = CloudContextPolicy.summaryBudgetRecovery(
+                        afterRejectionOf: currentBudget.maxTokens,
+                        window: window,
+                        outputLimit: state.knownOutputLimit,
+                        body: summary
+                    )
+                }
+                if let recovery {
+                    if passReceipt.spentRequest == true || passReceipt.result != nil {
+                        chargeInterrupted(
+                            reportedUsage: passReceipt.result?.usage,
+                            generatedText: passReceipt.result?.text ?? ""
+                        )
+                    }
+                    if let published = recovery.publishedLimit {
+                        persistOutputLimit(published)
+                        state.knownOutputLimit = min(state.knownOutputLimit ?? published, published)
+                    }
+                    currentBudget = currentBudget.withMaxTokens(recovery.maxTokens)
+                    try Task.checkCancellation()
+                    guard isConversationLive() else {
+                        throw CloudCompactionFailure.conversationUnavailable
+                    }
+                    continue
+                }
+                if let recorded = passReceipt.result {
+                    chargeInterrupted(
+                        reportedUsage: recorded.usage,
+                        generatedText: recorded.text
+                    )
+                } else {
+                    let spent = passReceipt.failure?.spentRequest
+                        ?? passReceipt.spentRequest
+                        ?? CloudTurnFailure.spentRequest(for: error)
+                    if spent {
+                        chargeInterrupted(reportedUsage: nil, generatedText: "")
+                    }
+                }
+                throw error
+            }
+        }
+        throw CloudTurnFailure.invalidResponse(
+            "The summarizer pass ended without producing a completion."
+        )
     }
 }
 

@@ -346,6 +346,14 @@ nonisolated public enum CloudReasoningProbe {
         let lower = body.lowercased()
         if lower.contains(sentinel) { return true }
         if lower.contains("invalid value") { return true }
+        // OpenAI-style validators answer `code: "unsupported_value"` with
+        // "Unsupported value: 'high' for reasoning_effort. Supported values
+        // are: ...". That is a value complaint, NOT a refusal of the field:
+        // treating it as a schema refusal latched `reasoning_effort` off and
+        // hid the composer's Reasoning menu across relaunches.
+        if lower.contains("unsupported value") || lower.contains("unsupported_value") {
+            return true
+        }
         // "Invalid reasoning_effort" is the same answer with the word ORDER
         // flipped: the parameter is recognised and the value is what it
         // objects to. Checked per spelling so a JSON-schema validator's
@@ -353,9 +361,170 @@ nonisolated public enum CloudReasoningProbe {
         for spelling in fieldSpellings where lower.contains("invalid " + spelling) {
             return true
         }
+        // "'reasoning_effort' does not support 'none'" (or "reasoning_effort
+        // does not support none") names the field as the subject and a value
+        // as the object: the field exists, that value is refused. By contrast
+        // "this model does not support reasoning_effort" has the model as the
+        // subject and is a field-level refusal.
+        if let range = lower.range(of: "does not support") {
+            let before = String(lower[..<range.lowerBound])
+            let after = String(lower[range.upperBound...])
+            if namesReasoningEffortField(before) {
+                let valueFollows = CloudReasoningVocabulary.canonical.contains { value in
+                    let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: value) + #"\b"#
+                    return after.range(of: pattern, options: .regularExpression) != nil
+                }
+                if valueFollows { return true }
+            }
+        }
         return lower.contains("max_tokens")
             || lower.contains("max completion tokens")
             || lower.contains("max_completion_tokens")
+    }
+
+    /// Picks a `reasoning_effort` value from `options` for a summarizer pass,
+    /// or nil when the ladder offers nothing to send.
+    ///
+    /// Summarization wants the least reasoning that still writes a faithful
+    /// digest: reasoning tokens share `max_tokens` with the summary, and
+    /// SubQ documents `low` for short answers and extraction. Preference
+    /// order is `low`, then `minimal`, then `medium`, then `high`, then the
+    /// first non-`none` option in canonical order (`none` is only used when
+    /// it is the ONLY option). Never invents a value outside `options` --
+    /// Synthetic's `["low", "medium", "xhigh"]` must never receive `"high"`.
+    public static func summarizerEffort(fromOptions options: [String]) -> String? {
+        let ordered = CloudReasoningVocabulary.canonicalOrder(options)
+        guard !ordered.isEmpty else { return nil }
+        for preferred in ["low", "minimal", "medium", "high"] where ordered.contains(preferred) {
+            return preferred
+        }
+        if let nonOff = ordered.first(where: { !CloudReasoningVocabulary.meansOff($0) }) {
+            return nonOff
+        }
+        return ordered.first
+    }
+
+    /// Picks a supported replacement when a refusal body (or a known ladder)
+    /// names the values the endpoint accepts and `sentValue` is not one of them.
+    ///
+    /// Prefers `low` (or `minimal`) to keep reasoning cheap, otherwise the
+    /// closest non-`none` rung to `sentValue` in canonical rank, otherwise the
+    /// first option. Returns nil when `sentValue` is already in `options` (a
+    /// refusal that lists the sent value among others is not a value mismatch
+    /// switching values can fix) or when `options` is empty.
+    public static func replacementEffort(
+        in options: [String],
+        forRejected sentValue: String?
+    ) -> String? {
+        let ordered = CloudReasoningVocabulary.canonicalOrder(options)
+        guard !ordered.isEmpty else { return nil }
+        if let sentValue {
+            let normalized = CloudReasoningVocabulary.normalized(sentValue)
+            if ordered.contains(normalized) { return nil }
+        }
+        for preferred in ["low", "minimal"] where ordered.contains(preferred) {
+            return preferred
+        }
+        let nonOff = ordered.filter { !CloudReasoningVocabulary.meansOff($0) }
+        let pool = nonOff.isEmpty ? ordered : nonOff
+        guard let sentValue else { return pool.first }
+        let targetRank = CloudReasoningVocabulary.rank(sentValue)
+        return pool.min { lhs, rhs in
+            let dl = abs(CloudReasoningVocabulary.rank(lhs) - targetRank)
+            let dr = abs(CloudReasoningVocabulary.rank(rhs) - targetRank)
+            return dl != dr ? dl < dr : CloudReasoningVocabulary.rank(lhs) < CloudReasoningVocabulary.rank(rhs)
+        }
+    }
+
+    /// The accepted effort values a refusal body names, for RETRYING a
+    /// rejected `reasoning_effort` value with a supported one.
+    ///
+    /// Distinct from `ladder(fromRefusalBody:)` (which builds a composer menu
+    /// and therefore demands two known values and reads forward from the
+    /// field name): a retry can use a single named supported value, a list
+    /// that appears BEFORE `param: "reasoning_effort"` in a JSON envelope, or
+    /// a template message like `Unexpected reasoning effort high. Supported
+    /// types are xhigh (default), medium, and low.` where the rejected value
+    /// is unquoted. Returns nil when the body names no accepted values.
+    public static func acceptedEfforts(fromRefusalBody body: String) -> [String]? {
+        let lower = body.lowercased()
+        let messageText: String
+        if let data = body.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let error = object["error"] as? [String: Any],
+               let message = error["message"] as? String {
+                messageText = message.lowercased()
+            } else if let message = object["message"] as? String {
+                messageText = message.lowercased()
+            } else if let error = object["error"] as? String {
+                messageText = error.lowercased()
+            } else {
+                messageText = lower
+            }
+        } else {
+            messageText = lower
+        }
+
+        let listMarkers = [
+            "supported values are", "supported values", "valid values are", "valid values",
+            "allowed values are", "allowed values", "accepted values are", "accepted values",
+            "supported types are", "supported types", "must be one of", "should be one of",
+            "choose from", "one of"
+        ]
+        var candidates: [String] = []
+        for marker in listMarkers {
+            guard let range = messageText.range(of: marker) else { continue }
+            let tail = String(messageText[range.upperBound...])
+            let listPart: String
+            if let stop = tail.firstIndex(where: { $0 == "." || $0 == ";" }) {
+                listPart = String(tail[..<stop])
+            } else {
+                listPart = tail
+            }
+            let separators = CharacterSet(charactersIn: ",|/ \n\t\r;:")
+                .union(.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-_")))
+            let words = listPart.components(separatedBy: separators).map {
+                $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\"'`[](){}<>"))
+            }
+            let known = CloudReasoningVocabulary.canonicalOrder(words.filter {
+                CloudReasoningVocabulary.canonical.contains($0)
+            })
+            if !known.isEmpty {
+                candidates = known
+                break
+            }
+        }
+        if candidates.isEmpty, let parsed = ladder(fromRefusalBody: body) {
+            candidates = parsed
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Never offer back the exact value the refusal just rejected.
+        var rejected: String?
+        let rejectedPatterns = [
+            #"(?:invalid|unsupported)\s+value\s*:?\s*['"`]?([a-z][a-z0-9_-]*)"#,
+            #"reasoning[_ -]?effort['"`]?\s*:?\s+['"`]?([a-z][a-z0-9_-]*)"#
+        ]
+        for pattern in rejectedPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                      in: messageText,
+                      range: NSRange(messageText.startIndex..<messageText.endIndex, in: messageText)
+                  ),
+                  match.numberOfRanges > 1,
+                  let wordRange = Range(match.range(at: 1), in: messageText)
+            else { continue }
+            let word = String(messageText[wordRange])
+            if CloudReasoningVocabulary.canonical.contains(word) {
+                rejected = word
+                break
+            }
+        }
+        if let rejected {
+            let filtered = candidates.filter { $0 != rejected }
+            if !filtered.isEmpty { candidates = filtered }
+        }
+        return candidates.isEmpty ? nil : candidates
     }
 
     /// The probe's own request body: one short user turn, one output token,
@@ -730,6 +899,39 @@ nonisolated public enum CloudReasoningPolicy {
     ) -> String? {
         guard let stored, ladder?.options.contains(stored) == true else { return nil }
         return stored
+    }
+
+    /// The `reasoning_effort` a summarizer pass should send, chosen from the
+    /// model's resolved choices rather than a fixed literal.
+    ///
+    /// `.noControl` (a durable refusal in `refusedModels` that the process-local
+    /// `CloudReasoningMemory` latch does not know about after a relaunch, or a
+    /// catalog `reasoning: false`) and `.unknown` (no ladder published or
+    /// learned) both omit the field (`nil`). A known ladder picks a value it
+    /// actually offers via `CloudReasoningProbe.summarizerEffort(fromOptions:)`
+    /// -- `low` when offered, never `"high"` on a ladder like Synthetic's
+    /// `["low", "medium", "xhigh"]` that does not contain `"high"`.
+    public static func summarizerReasoningEffort(
+        for choices: CloudReasoningChoices
+    ) -> String? {
+        switch choices {
+        case .noControl, .unknown:
+            return nil
+        case .ladder(let ladder):
+            return CloudReasoningProbe.summarizerEffort(fromOptions: ladder.options)
+        }
+    }
+
+    /// Store-backed form of `summarizerReasoningEffort(for:)`: reads the same
+    /// `CloudReasoningPolicy.resolveChoices` precedence chain the composer uses.
+    public static func summarizerReasoningEffort(
+        modelId: String,
+        provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) -> String? {
+        summarizerReasoningEffort(
+            for: resolveChoices(modelId: modelId, provider: provider, defaults: defaults)
+        )
     }
 
     /// The models a Test & Sync pass should probe, in registration order.
