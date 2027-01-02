@@ -840,8 +840,21 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
     private var terminalResult: CloudTurnResult?
     private var terminalFailure: CloudTurnFailure?
     private var retryAfter: Double?
+    private var lastErrorBody: String?
 
     public init() {}
+
+    /// The credential-redacted body of the terminal HTTP error (retained up
+    /// to 64 KB, never cut to the display summary's 240 characters), when the
+    /// failure came from a non-2xx response. `CloudTurnFailure.httpStatus`
+    /// carries only the 240-character display summary for UI and logs; refusal
+    /// parsers (output-cap recovery, reasoning ladders) read this so a cap or
+    /// ladder past character 240 is not cut away. Nil for non-HTTP failures.
+    public var errorBody: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastErrorBody
+    }
 
     /// Whether the request reached the provider's inference path, as far as
     /// the transport could tell. Nil when nothing decided it.
@@ -883,6 +896,15 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Records the redacted error body (up to 64 KB) for parser callers. Pass
+    /// nil to clear it (e.g. when a later attempt succeeds). Call after
+    /// `record(failure:)` so the failure does not clear it again.
+    func record(errorBody body: String?) {
+        lock.lock()
+        lastErrorBody = body
+        lock.unlock()
+    }
+
     /// Records the transport's current answer. A later attempt or a terminal
     /// event can overwrite it; the last word describes the request the provider
     /// answered.
@@ -902,15 +924,19 @@ public nonisolated final class CloudTurnReceipt: @unchecked Sendable {
         spent = true
         terminalResult = result
         terminalFailure = nil
+        lastErrorBody = nil
         lock.unlock()
     }
 
     /// Records a classified failure. `spentRequest` is the same distinction
-    /// the event carries, so the receipt and the event cannot disagree.
+    /// the event carries, so the receipt and the event cannot disagree. A
+    /// stale error body from an earlier attempt is cleared; an HTTP failure's
+    /// body is recorded AFTER this call via `record(errorBody:)`.
     func record(failure: CloudTurnFailure) {
         lock.lock()
         spent = failure.spentRequest
         terminalFailure = failure
+        lastErrorBody = nil
         lock.unlock()
     }
 
@@ -1101,14 +1127,245 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
     /// than a schema or request-shape complaint. Providers word it differently,
     /// and the same status code covers "tools are unsupported", so the body has
     /// to decide which hint the chat surface shows.
+    ///
+    /// Combined prompt+output / total-token bounds and prompt-token bounds
+    /// are read per clause (split on `;`, newlines, non-decimal periods, and
+    /// parenthetical boundaries) so a trailing accounting note (`Total tokens
+    /// include reasoning tokens.`) or schema complaint (`Input tokens must be
+    /// a positive integer`) never turns a sampling/reasoning value refusal
+    /// into a context overflow.
     public nonisolated static func indicatesContextOverflow(_ summary: String) -> Bool {
-        let lower = summary.lowercased()
-        let markers = [
-            "context_length", "context length", "maximum context", "context window",
-            "too many tokens", "token limit", "prompt is too long", "input is too long",
-            "input too long", "exceeds the maximum", "reduce the length"
-        ]
-        return markers.contains { lower.contains($0) }
+        let text = refusalMessageText(summary)
+        let lower = text.lowercased()
+        // Explicit overflow codes (`context_length_exceeded` in `error.code` or
+        // in the message text) are unambiguous even when no message string is
+        // present (`{"error":{"code":"context_length_exceeded"}}`).
+        if lower.contains("context_length_exceeded") || lower.contains("context-length-exceeded") {
+            return true
+        }
+        if let envelope = CloudReasoningProbe.errorEnvelope(from: summary),
+           envelope.code == "context_length_exceeded" {
+            return true
+        }
+
+        // Context markers are evaluated PER CLAUSE (`boundClauses` splits on
+        // `;`, newlines, non-decimal periods, and parentheses), never over the
+        // whole body: a trailing sentence or parenthetical stating the window
+        // size (`Context window is 32768.`, `(context window is 32768)`,
+        // `Maximum context length is 32768.`) after a sampling or
+        // `reasoning_effort` value refusal is NOT an overflow complaint.
+        let contextScopePattern = #"\bcontext[_ -]?(?:length|window|limit|range|size)\b|\bmaximum\s+context\b|\bsequence[_ -]?length\b|\bn_ctx\b"#
+        let inputSumScopePattern = #"\b(?:input|prompt)[_ -]?(?:length|tokens?)\b[^.;\n]{0,40}?(?:and|plus|\+)\s*(?:max[_ -]?(?:completion[_ -]?)?tokens?)\b"#
+        let overflowComplaintPattern = #"\bexceed(?:s|ed|ing)?\b|\btoo\s+(?:long|many|large)\b|\breduce\s+the\s+length\b|\bmaximum\s+context\s+(?:length|window|limit)\s+(?:is|of|:|=)\s*\d[\d,]*\s+tokens?\b|\bcontext[_ -]?(?:length|window|limit)\s+(?:must\s+be|cannot\s+exceed|can(?:not|'t)\s+exceed|should\s+not\s+exceed|is\s+limited\s+to)\b|\b(?:limit|maximum)\s+(?:of|is|:|=)\s*\d|\b(?:<=|=<|<|>=|=>|>|≤|≥)\s*\d|\b\d[\d,]*\s*(?:<=|=<|<|>=|=>|>|≤|≥)\s*\d|\bbetween\s+\d|\brange\b"#
+
+        var previousClause: String? = nil
+        for rawClause in boundClauses(in: lower) {
+            // `output token limit` and `completion token limit` are reply-budget
+            // caps, never context-window token limits.
+            let clause = rawClause
+                .replacingOccurrences(of: "output token limit", with: "output limit")
+                .replacingOccurrences(of: "completion token limit", with: "completion limit")
+            // Bare appositive context label `(context window)` right after
+            // an explicit overflow/limit clause (`max_tokens exceeds the
+            // limit of 8192 (context window)`) labels THAT limit as the
+            // context window's limit. Never fires after a value refusal
+            // (`Invalid value for temperature ... (context window)`).
+            if clause.range(
+                of: #"^\(?\s*context[_ -]?(?:window|length|limit)\s*\)?$"#,
+                options: .regularExpression
+            ) != nil {
+                if let prev = previousClause,
+                   prev.range(of: #"\bexceed(?:s|ed|ing)?\b|\btoo\s+(?:large|long|many)\b|\blimit\s+of\s+\d"#, options: .regularExpression) != nil,
+                   prev.range(of: #"\b(?:temperature|top_p|presence_penalty|reasoning_effort)\b"#, options: .regularExpression) == nil {
+                    return true
+                }
+                previousClause = clause
+                continue
+            }
+
+            if namesCombinedTokenBound(clause) { return true }
+            if namesInputScope(clause), hasTokenBoundMarker(clause) {
+                // A bare `max_tokens is too large (input tokens limit: 8192)`
+                // parenthetical with no comparison on input tokens is not an
+                // input-token overflow complaint by itself unless it carries
+                // an explicit bound/comparison on the input scope (`limit: N`
+                // counts, bare `limit` after `max_tokens is too large` does not
+                // unless input tokens are the subject of the bound).
+                let inputSubjectBound = clause.range(
+                    of: #"(?:input|prompt)\s+limit\s*(?:of|[:=]|is\b)|(?:input|prompt)[_ -]?(?:tokens?|length)\b[^.\n]{0,30}?(?:exceed|at\s+most|maximum|\bmax\b|<=|≥|≤|<|>(?!=)|less\s+than|no\s+more\s+than|up\s+to|too\s+long|too\s+large|too\s+many|between|\brange\b|\bsum\s+to\b|\bfit\s+within\b|limit\s+(?:of|is)\b)"#,
+                    options: .regularExpression
+                ) != nil
+                if inputSubjectBound { return true }
+            }
+
+            // `prompt is too long` / `input is too long` / `too many tokens` /
+            // `prompt token limit exceeded` name prompt overflow directly.
+            if clause.range(
+                of: #"\b(?:prompt|input)\s+(?:is\s+|was\s+)?too\s+long\b|\btoo\s+many\s+tokens\b|\b(?:prompt|input)\s+token\s+limit\s+(?:exceeded|reached)\b"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+
+            let hasContextScope = clause.range(of: contextScopePattern, options: .regularExpression) != nil
+                || clause.range(of: inputSumScopePattern, options: .regularExpression) != nil
+            previousClause = clause
+            guard hasContextScope else { continue }
+            // `context window exceeded` / `context length exceeded` / `context limit exceeded`.
+            if clause.range(
+                of: #"\bcontext[_ -]?(?:length|window|limit)\s+(?:is\s+|was\s+)?exceed(?:ed|s)?\b|\bexceed(?:s|ed)?\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\b"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+            // A context scope word plus an overflow/bound complaint in the SAME clause.
+            if clause.range(of: overflowComplaintPattern, options: .regularExpression) != nil {
+                return true
+            }
+            // `token limit exceeded` / `token limit reached` (not output/completion).
+            if clause.range(
+                of: #"\btoken\s+limit\s+(?:exceeded|reached)\b|\bexceed(?:s|ed)?\s+(?:the\s+)?token\s+limit\b"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Human-readable message text for refusal classifiers: extracted
+    /// `error.message` / `detail[].msg` strings when `summary` is a JSON error
+    /// envelope (so `"param":"max_tokens"` or `loc` strings never license a
+    /// match across JSON keys), otherwise `summary` itself. Preserves case
+    /// because `messageText(from:)` lowercases.
+    nonisolated static func refusalMessageText(_ summary: String) -> String {
+        if let envelope = CloudReasoningProbe.errorEnvelope(from: summary),
+           !envelope.message.isEmpty {
+            return envelope.message
+        }
+        return summary
+    }
+    /// Budget-scoped text for `max_tokens` / `max_completion_tokens` refusal
+    /// parsing, mirroring `CloudReasoningProbe.reasoningEnvelope` and
+    /// `samplingFieldNamedInLocation`:
+    /// - Non-JSON bodies are returned unchanged.
+    /// - When `detail[]` items name `max_tokens` / `max_completion_tokens` in
+    ///   `loc`, ONLY those items contribute (`max_tokens <msg>` per item, plus
+    ///   `ctx.le` / `ctx.lt` when present). Sibling `temperature` / `top_p`
+    ///   items never merge in, in either key order.
+    /// - When `detail[]` items name only OTHER request fields, returns `""`
+    ///   (never bridge `max_tokens` from a sibling or `param`).
+    /// - For `error` / top-level envelopes: if `message` names a budget field,
+    ///   returns `message`. Otherwise, when `param` names `max_tokens` /
+    ///   `max_completion_tokens` and `message` names no OTHER request field,
+    ///   prefixes the message with `max_tokens` so
+    ///   `{"message":"Input should be less than or equal to 8192","param":"max_tokens"}`
+    ///   recovers to 8,192. If `message` names another field, returns `message`
+    ///   unchanged (unscoped).
+    nonisolated static func budgetScopedMessageText(_ summary: String) -> String {
+        guard let data = summary.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return summary }
+
+        func locationString(_ item: [String: Any]) -> String? {
+            if let loc = item["loc"] as? [Any] {
+                return loc.map { String(describing: $0) }.joined(separator: ".")
+            }
+            return item["loc"] as? String
+        }
+        func namesBudgetField(_ text: String) -> Bool {
+            let l = text.lowercased()
+            return l.range(
+                of: #"\bmax_tokens\b|\bmax_completion_tokens\b|\bmax[_ -]completion[_ -]tokens?\b|\bmax[_ -]tokens\b"#,
+                options: .regularExpression
+            ) != nil
+        }
+        func namesOtherRequestField(_ text: String) -> Bool {
+            let l = text.lowercased()
+            let others = [
+                "temperature", "top_p", "top-p", "top p", "presence_penalty",
+                "presence penalty", "frequency_penalty", "frequency penalty",
+                "reasoning_effort", "reasoning effort", "prompt_cache_key",
+                "stream_options", "tool_choice", "response_format"
+            ]
+            return others.contains { l.contains($0) }
+        }
+
+        if let detail = object["detail"] as? [[String: Any]], !detail.isEmpty {
+            let namingBudget = detail.filter { item in
+                guard let loc = locationString(item) else { return false }
+                return namesBudgetField(loc)
+            }
+            if !namingBudget.isEmpty {
+                var parts: [String] = []
+                for item in namingBudget {
+                    let msg = item["msg"] as? String ?? ""
+                    var piece = "max_tokens \(msg)"
+                    if let ctx = item["ctx"] as? [String: Any] {
+                        if let le = ctx["le"] as? Int {
+                            piece += " <= \(le)"
+                        } else if let lt = ctx["lt"] as? Int {
+                            piece += " < \(lt)"
+                        }
+                    }
+                    parts.append(piece)
+                }
+                return parts.joined(separator: "; ")
+            }
+            let anyUnscoped = detail.contains { item in
+                guard let loc = locationString(item), !loc.isEmpty else { return true }
+                let l = loc.lowercased()
+                let known = ["temperature", "top_p", "presence_penalty", "frequency_penalty",
+                             "reasoning_effort", "messages", "model", "tools", "stream", "n", "stop"]
+                return !known.contains(where: { l.contains($0) })
+            }
+            if !anyUnscoped { return "" }
+        }
+
+        var message = ""
+        var param: String? = nil
+        if let error = object["error"] as? [String: Any] {
+            message = error["message"] as? String ?? ""
+            param = error["param"] as? String
+        } else if let error = object["error"] as? String {
+            message = error
+        }
+        if message.isEmpty, let topMessage = object["message"] as? String {
+            message = topMessage
+        }
+        if param == nil { param = object["param"] as? String }
+
+        if namesBudgetField(message) {
+            return message
+        }
+        if let param, namesBudgetField(param), !namesOtherRequestField(message) {
+            return "max_tokens \(message)"
+        }
+        return message
+    }
+
+    /// Whether a budget-scoped clause states a FLOOR (`>= N`, `> N`,
+    /// `greater than N`, `at least N`) rather than an upper cap. Floors are
+    /// never output caps: halving `max_tokens` moves AWAY from a floor.
+    nonisolated static func statesMaxTokensFloor(_ clause: String) -> Bool {
+        let lower = clause.lowercased()
+        let symbolicFloor = #"(?:max[_ -]?(?:completion[_ -]?)?tokens?|output\s+tokens?)\s*(?::|=|must\s+be|is|should\s+be)?\s*(?:>=|=>|>(?!=)|≥)\s*\d"#
+        if lower.range(of: symbolicFloor, options: .regularExpression) != nil {
+            return true
+        }
+        // `at least N` / `greater than N` / `more than N` after the budget field,
+        // excluding negated upper bounds (`cannot be greater than N`).
+        let floorTail = #"(?:at\s+least|greater\s+than|more\s+than)\s+\d"#
+        guard let tailRange = lower.range(of: floorTail, options: .regularExpression) else { return false }
+        let beforeTail = String(lower[..<tailRange.lowerBound])
+        if beforeTail.range(
+            of: #"(?:cannot|can't|must\s+not|should\s+not|may\s+not|not|no)\s+(?:be\s+)?$"#,
+            options: .regularExpression
+        ) != nil {
+            return false
+        }
+        let fieldBefore = #"(?:max[_ -]?(?:completion[_ -]?)?tokens?|output\s+tokens?)\b[^.;\n()]{0,40}$"#
+        return beforeTail.range(of: fieldBefore, options: .regularExpression) != nil
     }
 
     /// Whether a provider's 400/422 body is refusing the size of the REPLY
@@ -1125,18 +1382,27 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
     /// Deliberately narrow: the body has to name the reply-budget field or the
     /// model's output limit AND carry an over-limit marker. A plain
     /// "max_tokens must be a positive integer" has no marker and is not a
-    /// number a retry can recover by guessing lower.
+    /// number a retry can recover by guessing lower. Symbolic floors
+    /// (`max_tokens >= 32768`, `max_tokens > 32768`, `at least N`, bare
+    /// `greater than N`) are never output-cap refusals.
     ///
     /// A context refusal that also names `max_tokens` ("max_tokens is too
     /// large: 200000. This model's maximum context length is 128000 tokens")
     /// counts here rather than as an overflow: lowering the reply budget is
     /// what can make it fit, and a prompt that is genuinely too long will
     /// still be over the window on the retry, where the overflow path gets
-    /// its turn.
+    /// its turn. A body that only bounds the CONTEXT window, context limit, or context length
+    /// ("context length must be between 1 and 32768 tokens", "input length and
+    /// max_tokens exceed context limit: ...") or bounds prompt+output together
+    /// ("input + output tokens cannot exceed 8192", "total tokens cannot exceed
+    /// 8192") is NOT an output budget refusal: its numbers describe the window
+    /// or combined token budget, never an output cap.
     public nonisolated static func indicatesOutputBudgetRejection(_ summary: String) -> Bool {
-        let lower = summary.lowercased()
+        let scoped = budgetScopedMessageText(summary)
+        let lower = scoped.lowercased()
         let namesBudget = lower.contains("max_tokens")
             || lower.contains("max_completion_tokens")
+            || lower.contains("max completion token")
             || lower.contains("max output token")
             || lower.contains("output token limit")
             || lower.contains("output limit")
@@ -1146,14 +1412,294 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
             || lower.contains("output limit")
             || lower.contains("max output")
             || lower.contains("maximum output")
-        let namesField = lower.contains("max_tokens") || lower.contains("max_completion_tokens")
-        if indicatesContextOverflow(lower), !namesOutputCap, !namesField { return false }
-        let overLimitMarkers = [
-            "too large", "too long", "too high", "exceed", "greater than",
-            "less than", "at most", "up to", "valid range", "maximum", "max ",
-            "limit", "≤", "<=", ">"
+            || lower.contains("completion token limit")
+            || lower.contains("max completion token")
+        let namesField = lower.contains("max_tokens")
+            || lower.contains("max_completion_tokens")
+            || lower.contains("max completion token")
+        if indicatesContextOverflow(scoped), !namesOutputCap, !namesField { return false }
+
+        if namesCombinedTokenBound(lower), !hasDirectMaxTokensBound(lower) {
+            return false
+        }
+
+        let namesContext = Self.namesContextScope(lower)
+        if namesContext, !namesOutputCap, !hasDirectMaxTokensBound(lower) {
+            return false
+        }
+        if Self.namesInputScope(lower), !namesOutputCap, !hasDirectMaxTokensBound(lower) {
+            return false
+        }
+
+        // Floors (`max_tokens >= N`, `max_tokens > N`, `at least N`, bare
+        // `greater than N`) are never caps. Check per clause so a floor in one
+        // clause cannot veto a real cap in another.
+        let fieldMarkers = [
+            "too large", "too long", "too high", "exceed", "less than",
+            "at most", "up to", "valid range", "range", "between", "maximum",
+            "limit", "≤", "<=", "<", "capped", "in [", "no more than",
+            "cannot be greater than", "must not be greater than"
         ]
-        return overLimitMarkers.contains { lower.contains($0) }
+        for clause in boundClauses(in: lower) {
+            if statesMaxTokensFloor(clause) { continue }
+            let clauseHasField = clause.contains("max_tokens")
+                || clause.contains("max_completion_tokens")
+                || clause.contains("max completion token")
+                || clause.contains("max output token")
+                || clause.contains("max output")
+                || clause.contains("output token")
+                || clause.contains("completion token limit")
+                || clause.contains("output token limit")
+                || clause.contains("output limit")
+            guard clauseHasField else { continue }
+            let clauseWithoutGE = clause.replacingOccurrences(of: ">=", with: "")
+            if clauseWithoutGE.contains(">") { return true }
+            if fieldMarkers.contains(where: { clause.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether `text` names a context-window / context-length / context-limit
+    /// scope (`context limit` is Anthropic/vLLM's spelling in `input length
+    /// and max_tokens exceed context limit: ...`; also covers underscore and
+    /// hyphen spellings like `context_window` / `context-length`, plus
+    /// `context size`, `sequence length`, and `n_ctx`).
+    nonisolated static func namesContextScope(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.range(
+            of: #"\bcontext[_ -]?(?:length|window|limit|range|size)\b|\bsequence[_ -]?length\b|\bn_ctx\b"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        return lower.contains("input length and max_tokens")
+            || lower.contains("input length and max_completion_tokens")
+    }
+
+    /// Whether `text` names an input-token / prompt-token / input-length /
+    /// input-limit scope in space, underscore, or hyphen spelling.
+    nonisolated static func namesInputScope(_ text: String) -> Bool {
+        text.lowercased().range(
+            of: #"\b(?:input|prompt)[_ -]?(?:tokens?|length|limit)\b"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    /// Whether `text` bounds prompt + output TOGETHER (or total / combined
+    /// tokens) rather than `max_tokens` alone:
+    /// `input + output tokens`, `prompt + completion tokens`,
+    /// `input + max_tokens`, `input_tokens + max_tokens`,
+    /// `input and output tokens must sum to at most N`, `total tokens cannot
+    /// exceed N`, `combined input and max_tokens exceed N`, or numeric sum
+    /// arithmetic with a comparison (`5000 + 16384 > 8192`).
+    ///
+    /// Bare `total tokens` (`Total tokens include reasoning tokens`) and bare
+    /// arithmetic (`Billing uses 1 + 1 = 2 units`) are NOT bounds: a sum
+    /// phrase must appear with a limit/comparison marker in the same clause,
+    /// and `A + B` must be followed by `>` / `>=` / `exceed`.
+    nonisolated static func namesCombinedTokenBound(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        // Numeric sum arithmetic only counts with a comparison
+        // (`5000 + 16384 > 8192`, `5000 + 16384 exceeds 8192`), never `1 + 1 = 2`.
+        let numericSumComparison = #"\d[\d,]*\s*\+\s*(?:[a-z_]+\s+)*\d[\d,]*\s*(?:>=|=>|>|≥|exceeds?\b)"#
+        if lower.range(of: numericSumComparison, options: .regularExpression) != nil {
+            return true
+        }
+
+        let sumSubjectPatterns = [
+            // total tokens / total token count / total_tokens (never `total output tokens`)
+            #"\btotal[_ -]+(?:tokens?|token[_ -]+count)\b"#,
+            // combined input / combined prompt / combined tokens
+            #"\bcombined[_ -]+(?:input|prompt|tokens?)\b"#,
+            // input/prompt (+|plus|and) output/completion/max_tokens
+            #"\b(?:input|prompt)(?:[_ -]?(?:tokens?|length))?\s*(?:\+|plus)\s*(?:max[_ -]?(?:completion[_ -]?)?tokens?|output[_ -]?tokens?|completion[_ -]?tokens?)\b"#,
+            #"\b(?:max[_ -]?(?:completion[_ -]?)?tokens?|output[_ -]?tokens?|completion[_ -]?tokens?)\s*(?:\+|plus)\s*(?:input|prompt)\b"#,
+            // `input and output tokens must sum to ...` / `input and max_tokens ...`
+            #"\b(?:input|prompt)(?:[_ -]?(?:tokens?|length))?\s+and\s+(?:output|completion|max[_ -]?tokens?)\b[^.;\n]{0,40}?\b(?:sum|total|combined|together|fit\s+within)\b"#
+        ]
+        guard sumSubjectPatterns.contains(where: {
+            lower.range(of: $0, options: .regularExpression) != nil
+        }) else { return false }
+        return hasSumLimitMarker(lower)
+    }
+
+    /// Limit/comparison markers that turn a `total tokens` / combined-sum
+    /// subject into an actual bound (`exceed`, `at most`, `<=`, `sum to`,
+    /// `fit within`, `limit of`, `maximum`, ...). Never bare `must be` or
+    /// `cannot` alone (`total tokens must be reported` is not a bound).
+    private nonisolated static func hasSumLimitMarker(_ lower: String) -> Bool {
+        let pattern = #"(?:exceed|cannot\s+exceed|must\s+not\s+exceed|must\s+not\s+be\s+(?:greater|more)\s+than|at\s+most|<=|≤|<|sum\s+to|fit\s+within|limit(?:ed)?\s+(?:of|to)|maximum|max(?:imum)?\s*[:=]|no\s+more\s+than|more\s+than|not\s+(?:exceed|surpass|go\s+over)|greater\s+than)"#
+        return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Bound markers for input-token / prompt-token overflow clauses. Never
+    /// includes bare `"must be"` / `"cannot"` (which match schema/type errors
+    /// like `Input tokens must be a positive integer` or `Input tokens cannot
+    /// be negative`): requires a comparison, limit noun, or explicit
+    /// length/limit complaint in the same clause.
+    private nonisolated static func hasTokenBoundMarker(_ lower: String) -> Bool {
+        let strictPattern = #"(?:exceed|at\s+most|maximum|\bmax\b|\blimit(?:ed)?\b|<=|≥|≤|<|>(?!=)|less\s+than|no\s+more\s+than|up\s+to|too\s+long|too\s+large|too\s+many|between|\brange\b|\bsum\s+to\b|\bfit\s+within\b)"#
+        // `greater than` / `more than` after an input/prompt scope are floors,
+        // not overflow bounds; `>` is an upper comparison only when not `>=`.
+        return lower.range(of: strictPattern, options: .regularExpression) != nil
+    }
+
+    /// Splits `text` into clauses at `;`, newlines, non-decimal periods, AND
+    /// parenthetical boundaries (`(`, `)`), so a parenthetical after a direct
+    /// `max_tokens` cap (`max_tokens must be at most 8192 (context window is
+    /// 32768)`) is evaluated separately from the cap itself.
+    nonisolated static func boundClauses(in text: String) -> [String] {
+        var expanded = ""
+        expanded.reserveCapacity(text.count)
+        for ch in text {
+            if ch == "(" || ch == ")" {
+                expanded.append(";")
+            } else {
+                expanded.append(ch)
+            }
+        }
+        return nonDecimalClauses(in: expanded)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Range of the parenthesis/period/semicolon-delimited bound clause
+    /// containing `inner` inside `text`. Splits on `(`, `)`, `;`, newlines,
+    /// and non-decimal periods (`1.5` stays inside its clause).
+    nonisolated static func boundClauseRange(
+        containing inner: Range<String.Index>,
+        in text: String
+    ) -> Range<String.Index> {
+        var start = inner.lowerBound
+        while start > text.startIndex {
+            let prev = text.index(before: start)
+            let ch = text[prev]
+            if ch == "(" || ch == ")" || ch == ";" || ch == "\n" {
+                break
+            }
+            if ch == "." {
+                let next = text.index(after: prev)
+                let prevDigit = prev > text.startIndex && text[text.index(before: prev)].isNumber
+                let nextDigit = next < text.endIndex && text[next].isNumber
+                if !(prevDigit && nextDigit) { break }
+            }
+            start = prev
+        }
+        var end = inner.upperBound
+        while end < text.endIndex {
+            let ch = text[end]
+            if ch == "(" || ch == ")" || ch == ";" || ch == "\n" {
+                break
+            }
+            if ch == "." {
+                let next = text.index(after: end)
+                let prevDigit = end > text.startIndex && text[text.index(before: end)].isNumber
+                let nextDigit = next < text.endIndex && text[next].isNumber
+                if !(prevDigit && nextDigit) { break }
+            }
+            end = text.index(after: end)
+        }
+        return start..<end
+    }
+
+    /// Whether `tail` (text immediately after a `max_tokens` bound clause)
+    /// begins with a bare appositive context label like `(context window)` or
+    /// `(context length)` — which labels the PRECEDING number as a context
+    /// limit (`limit of 8192 (context window)`), unlike `(context window is
+    /// 32768)` which states a separate window size after a real output cap.
+    nonisolated static func startsWithBareContextLabel(_ tail: String) -> Bool {
+        let trimmed = tail.drop(while: { $0.isWhitespace }).lowercased()
+        for label in ["(context window)", "(context length)", "(context limit)"] {
+            if trimmed.hasPrefix(label) { return true }
+        }
+        return false
+    }
+
+    /// Whether `lower` bounds `max_tokens` / `max_completion_tokens` directly
+    /// by a number in a clause that is not itself bounding context length,
+    /// context window, context limit, input/prompt tokens, or a combined
+    /// prompt+output sum (so lowering the reply budget is justified).
+    private nonisolated static func hasDirectMaxTokensBound(_ lower: String) -> Bool {
+        let boundPattern = #"(?:max_tokens|max_completion_tokens|max\s+completion\s+tokens?)[^.;\n()]{0,60}?(?:<=|≤|<(?!=)|>(?!=)|at\s+most|up\s+to|less\s+than\s+\d|(?:cannot|must\s+not)\s+be\s+greater\s+than|no\s+more\s+than|between\s+\d|in\s*\[\s*\d|range\s*\[\s*\d|limit\s*(?:of\s+|[:=]\s*|is\s+)?\d|maximum\s*(?:of\s+|[:=]\s*|is\s+)?\d|max\s*(?:[:=]\s*)?\d|too\s+large\s*:?\s*\d|capped\s+at\s+\d)"#
+        guard let regex = try? NSRegularExpression(pattern: boundPattern) else { return false }
+        let fullRange = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        for match in regex.matches(in: lower, range: fullRange) {
+            guard let r = Range(match.range, in: lower) else { continue }
+            let clauseRange = boundClauseRange(containing: r, in: lower)
+            let segment = String(lower[clauseRange])
+            if statesMaxTokensFloor(segment) { continue }
+            // A bare `(context window)` label right after the number labels
+            // that number as the context window's limit, not an output cap.
+            if startsWithBareContextLabel(String(lower[clauseRange.upperBound...])) {
+                continue
+            }
+            // A combined prompt+output sum in this clause bounds the sum,
+            // never `max_tokens` alone — even if it says `output tokens`.
+            if namesCombinedTokenBound(segment) {
+                continue
+            }
+            let namesOutput = segment.contains("output token")
+                || segment.contains("max output")
+                || segment.contains("maximum output")
+                || segment.contains("output limit")
+                || segment.contains("completion token limit")
+            if (namesContextScope(segment) || namesInputScope(segment)) && !namesOutput {
+                continue
+            }
+            // Sum arithmetic (`5000 + 16384 > 8192`, `prompt + max_tokens >
+            // 8192`) bounds the combined context, not `max_tokens` alone.
+            if segment.range(of: #"\d\s*\+\s*\d"#, options: .regularExpression) != nil,
+               !namesOutput {
+                continue
+            }
+            // A comparison right after `prompt tokens` / `input tokens` bounds
+            // the prompt (`prompt tokens > 32768`), not `max_tokens`.
+            if let cmpRange = segment.range(
+                of: #"(?:<=|≥|≤|>|<)\s*\d"#,
+                options: .regularExpression
+            ) {
+                let beforeCmp = String(segment[..<cmpRange.lowerBound])
+                if (beforeCmp.contains("prompt token") || beforeCmp.contains("input token")
+                    || beforeCmp.contains("input length") || beforeCmp.contains("prompt length")),
+                   !namesOutput {
+                    continue
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Splits `text` at `;`, newlines, and non-decimal periods (`1.5` and `..`
+    /// stay inside their clause).
+    nonisolated static func nonDecimalClauses(in text: String) -> [String] {
+        var clauses: [String] = []
+        var current = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == ";" || ch == "\n" {
+                clauses.append(current)
+                current = ""
+            } else if ch == "." {
+                let next = text.index(after: index)
+                let prevDigit = index > text.startIndex && text[text.index(before: index)].isNumber
+                let nextDigit = next < text.endIndex && text[next].isNumber
+                if !(prevDigit && nextDigit) {
+                    clauses.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                current.append(ch)
+            }
+            index = text.index(after: index)
+        }
+        clauses.append(current)
+        return clauses
     }
 
     /// Whether a provider's 400/422 body is complaining about the image content

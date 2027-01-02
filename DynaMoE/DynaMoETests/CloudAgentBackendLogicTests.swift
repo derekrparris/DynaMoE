@@ -57,14 +57,23 @@ final class CloudAgentBackendLogicTests: XCTestCase {
 
     private final class ScriptedService: CloudChatServicing, @unchecked Sendable {
         let recorder: RequestRecorder
-        private let script: @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void
+        private let script: @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation, CloudTurnReceipt?) -> Void
 
         init(
             recorder: RequestRecorder,
-            script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void
+            script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation, CloudTurnReceipt?) -> Void
         ) {
             self.recorder = recorder
             self.script = script
+        }
+
+        convenience init(
+            recorder: RequestRecorder,
+            script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void
+        ) {
+            self.init(recorder: recorder, script: { attempt, continuation, _ in
+                script(attempt, continuation)
+            })
         }
 
         func streamTurn(
@@ -77,7 +86,7 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             recorder.record(model: model, messages: messages, params: params, tools: tools)
             let attempt = recorder.count
             return AsyncStream { continuation in
-                script(attempt, continuation)
+                script(attempt, continuation, receipt)
             }
         }
 
@@ -92,6 +101,15 @@ final class CloudAgentBackendLogicTests: XCTestCase {
 
     private static func backend(
         script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation) -> Void,
+        defaults: UserDefaults = .standard
+    )
+        -> (CloudAgentBackend, RequestRecorder)
+    {
+        backendWithReceipt(script: { attempt, continuation, _ in script(attempt, continuation) }, defaults: defaults)
+    }
+
+    private static func backendWithReceipt(
+        script: @escaping @Sendable (Int, AsyncStream<CloudTurnEvent>.Continuation, CloudTurnReceipt?) -> Void,
         defaults: UserDefaults = .standard
     )
         -> (CloudAgentBackend, RequestRecorder)
@@ -565,6 +583,41 @@ final class CloudAgentBackendLogicTests: XCTestCase {
             )?.maxOutput,
             4_096,
             "the named cap is recorded for the next turn"
+        )
+    }
+
+    /// Subagent `max_tokens` recovery reads the receipt's full redacted error
+    /// body (`receipt.errorBody`), not just the 240-character display summary:
+    /// a provider-named cap past character 240 is recovered and persisted.
+    func testOutputBudgetRecoveryReadsUntruncatedReceiptErrorBody() async throws {
+        let defaults = scratchDefaults()
+        let padding = String(repeating: "gateway detail ", count: 25)
+        let verboseBody = #"{"error":{"message":"\#(padding)max_tokens is too large: 65536. Maximum allowed is 4096 output tokens."}}"#
+        XCTAssertGreaterThan(verboseBody.count, 240)
+        let summary = CloudChatClient.redactedErrorSummary(verboseBody, apiKey: "sk-test-key")
+        XCTAssertFalse(summary.contains("4096"), "the 240-char summary must cut off the cap for this test to prove anything")
+
+        let (backend, recorder) = Self.backendWithReceipt(script: { attempt, continuation, receipt in
+            if attempt == 1 {
+                let failure = CloudTurnFailure.httpStatus(code: 400, summary: summary)
+                receipt?.record(failure: failure)
+                receipt?.record(errorBody: verboseBody)
+                continuation.yield(.failed(failure))
+            } else {
+                continuation.yield(.finished(CloudTurnResult(text: "ok", thinking: "", finishReason: "stop", usage: nil)))
+            }
+            continuation.finish()
+        }, defaults: defaults)
+        let turn = try await backend.runTurn(Self.request(maxTokens: 32_768))
+        XCTAssertEqual(turn.text, "ok")
+        XCTAssertEqual(recorder.maxTokens, [16_384, 4_096], "subagent retry must use the cap past 240 chars from receipt.errorBody")
+        XCTAssertEqual(
+            CloudContextPolicy.observedLimit(
+                forModelId: "test-model",
+                providerId: Self.provider.id,
+                defaults: defaults
+            )?.maxOutput,
+            4_096
         )
     }
 
