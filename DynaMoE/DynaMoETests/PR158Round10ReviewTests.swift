@@ -181,11 +181,13 @@ final class PR158Round10ReviewTests: XCTestCase {
             requested: requestedMaxTokens,
             window: window
         )
-        var didRetryWithSmallerOutputBudget = false
+        var outputBudgetRetries = 0
+        let maxOutputBudgetRetries = 3
+        var pendingLimitToPersist: Int? = nil
         var compactionAttempts = CloudCompactionAttempts()
         var compactions = 0
         var sentMaxTokens: [Int?] = []
-        let maxSteps = 8
+        let maxSteps = 12
 
         for _ in 0..<maxSteps {
             let sentBudget = activeBudget.effective > 0 ? activeBudget.effective : nil
@@ -198,6 +200,13 @@ final class PR158Round10ReviewTests: XCTestCase {
             )
             sentMaxTokens.append(sentBudget)
             if case .finished? = events.last {
+                if let pending = pendingLimitToPersist {
+                    CloudContextPolicy.recordObservedOutputLimit(
+                        min(pending, activeBudget.effective),
+                        forModelId: model,
+                        providerId: providerId
+                    )
+                }
                 let stored = CloudContextPolicy.observedLimit(
                     forModelId: model,
                     providerId: providerId
@@ -213,19 +222,15 @@ final class PR158Round10ReviewTests: XCTestCase {
             }
             let body = receipt.errorBody ?? summary
 
-            if !didRetryWithSmallerOutputBudget,
+            if outputBudgetRetries < maxOutputBudgetRetries,
                let recovery = CloudContextPolicy.replyBudgetRecovery(
                    afterRejectionOf: activeBudget,
                    body: body
                ) {
-                didRetryWithSmallerOutputBudget = true
+                outputBudgetRetries += 1
                 activeBudget = recovery.budget
                 if let published = recovery.publishedLimit {
-                    CloudContextPolicy.recordObservedOutputLimit(
-                        published,
-                        forModelId: model,
-                        providerId: providerId
-                    )
+                    pendingLimitToPersist = min(pendingLimitToPersist ?? published, published)
                 }
                 continue
             }
@@ -791,8 +796,8 @@ final class PR158Round10ReviewTests: XCTestCase {
             ("max_tokens limit: 8192", 8_192),
             ("max_tokens capped at 8192", 8_192),
             ("max_tokens is capped at 8192", 8_192),
-            ("max_tokens must be < 8192", 8_192),
-            ("max_tokens < 8192", 8_192),
+            ("max_tokens must be < 8192", 8_191),
+            ("max_tokens < 8192", 8_191),
             ("max_tokens must be in [1, 8192]", 8_192),
             ("max_tokens cannot be greater than 8192", 8_192),
             ("max_tokens must be no more than 8192", 8_192),

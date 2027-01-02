@@ -1409,23 +1409,34 @@ public nonisolated enum CloudContextPolicy {
         /// The budget the retry should carry, with its binding recomputed.
         public let budget: ReplyBudget
         /// The output cap the provider named, when the body stated one. This
-        /// is capacity evidence about the model and may be recorded.
+        /// is capacity evidence about the model and may be recorded once a
+        /// request at `<= publishedLimit` succeeds.
         public let publishedLimit: Int?
+        /// True when `publishedLimit` came from a strict `< N` / `less than N`
+        /// bound (so `publishedLimit` is `N - 1`, the largest valid integer).
+        public let namedLimitWasStrictBound: Bool
 
-        public init(budget: ReplyBudget, publishedLimit: Int?) {
+        public init(
+            budget: ReplyBudget,
+            publishedLimit: Int?,
+            namedLimitWasStrictBound: Bool = false
+        ) {
             self.budget = budget
             self.publishedLimit = publishedLimit
+            self.namedLimitWasStrictBound = namedLimitWasStrictBound
         }
     }
 
     /// The smaller budget one provider rejection justifies, or nil when the
     /// body is not about the reply budget or no smaller number is available.
     ///
-    /// One retry only: this never walks a provider's limit down in steps. A
-    /// body that names the limit is used exactly; one that only says "too
-    /// large" halves the budget, floored by the unrecorded-window ceiling, so
-    /// a rejected 200,000 falls back to the conservative number the app used
-    /// before capacity was known rather than to an arbitrary fraction of it.
+    /// Computes ONE lower-budget step per call (callers bound the number of
+    /// retries). A body that names a cap lower than the current budget uses
+    /// that cap (`N - 1` for a strict `< N` / `less than N` bound); one that
+    /// names no smaller cap halves the budget, floored by the unrecorded-window
+    /// ceiling, so a rejected 200,000 falls back toward the conservative number
+    /// the app used before capacity was known. `publishedLimit` is capacity
+    /// evidence to persist ONLY after a request at `<= publishedLimit` succeeds.
     ///
     /// The returned `ReplyBudget` is rebuilt through
     /// `replyBudgetResolution` rather than constructed by hand, so the window
@@ -1439,8 +1450,9 @@ public nonisolated enum CloudContextPolicy {
     ) -> ReplyBudgetRecovery? {
         guard CloudTurnFailure.indicatesOutputBudgetRejection(body),
               current.effective > 1 else { return nil }
-        let named = publishedOutputLimit(in: body).flatMap {
-            $0 < current.effective ? $0 : nil
+        let parsedLimit = publishedOutputLimitWithStrictness(in: body)
+        let named = parsedLimit.flatMap {
+            $0.value < current.effective ? $0.value : nil
         }
         let fallback = min(current.effective / 2, unknownWindowReplyCeiling)
         let requested = max(1, min(named ?? fallback, current.effective - 1))
@@ -1461,7 +1473,11 @@ public nonisolated enum CloudContextPolicy {
                 binding: .providerRefused
             )
             : resolved
-        return ReplyBudgetRecovery(budget: budget, publishedLimit: named)
+        return ReplyBudgetRecovery(
+            budget: budget,
+            publishedLimit: named,
+            namedLimitWasStrictBound: named != nil && (parsedLimit?.isStrict ?? false)
+        )
     }
 
     /// A lower summarizer budget after a provider refused `max_tokens`, or nil
@@ -1491,8 +1507,9 @@ public nonisolated enum CloudContextPolicy {
     ) -> (maxTokens: Int, publishedLimit: Int?)? {
         guard CloudTurnFailure.indicatesOutputBudgetRejection(body),
               currentMaxTokens > 1 else { return nil }
-        let named = publishedOutputLimit(in: body).flatMap {
-            $0 < currentMaxTokens ? $0 : nil
+        let parsedLimit = publishedOutputLimitWithStrictness(in: body)
+        let named = parsedLimit.flatMap {
+            $0.value < currentMaxTokens ? $0.value : nil
         }
         let fallback = max(1, currentMaxTokens / 2)
         var requested = min(named ?? fallback, currentMaxTokens - 1)
@@ -1536,33 +1553,52 @@ public nonisolated enum CloudContextPolicy {
     /// (`claude-sonnet-4-6`, `gpt-4o`). Returning nil is not a failure — the
     /// caller halves the budget instead.
     public static func publishedOutputLimit(in summary: String) -> Int? {
-        // Second element: whether the match needs a budget-field/output-token
-        // mention in its surrounding clause (patterns that already name
-        // `max_tokens` or `output tokens` themselves pass `false`).
-        let patterns: [(pattern: String, needsFieldInScope: Bool)] = [
+        publishedOutputLimitWithStrictness(in: summary)?.value
+    }
+
+    /// `publishedOutputLimit` plus whether the winning cap came from a strict
+    /// `< N` / `less than N` bound (where `value` is `N - 1`, never `N`).
+    static func publishedOutputLimitWithStrictness(
+        in summary: String
+    ) -> (value: Int, isStrict: Bool)? {
+        struct CapPattern {
+            let pattern: String
+            let needsFieldInScope: Bool
+            let isStrictBound: Bool
+        }
+        let patterns: [CapPattern] = [
             // `X > N` comparisons always capture N (the right-hand side, the
-            // cap), never X (the rejected value sent).
-            (#"(?:max_tokens|max_completion_tokens|output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)[^0-9\n()]{0,40}?\d[\d,]*(?:\s+tokens?)?\s*>\s*(\d[\d,]*)"#, false),
-            (#"(?:max_tokens|max_completion_tokens)[^.;\n()]{0,80}?>\s*(\d[\d,]*)"#, false),
-            (#"(?:at most|up to|cannot exceed|not exceed|exceed(?:s|ing)?|less than(?: or equal to)?|(?:cannot|can't|must\s+not|may\s+not)\s+be\s+greater\s+than|not\s+greater\s+than|no\s+more\s+than|limited\s+to|capped\s+at|<=|≤|<)\s*(\d[\d,]*)"#, true),
-            (#"exceed(?:s|ing)?\s+(?:the\s+)?(?:limit|maximum|max)(?:\s+of)?\s+(\d[\d,]*)"#, true),
-            (#"(?:valid\s+)?range[^0-9]{0,40}?\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, true),
-            (#"(?:in|within)\s*\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, true),
-            (#"between\s+\d[\d,]*\s+and\s+(\d[\d,]*)"#, true),
-            (#"(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output\s+)?tokens?[^0-9]{0,40}?(\d[\d,]*)"#, true),
-            (#"(?:maximum|max)\s+of\s+(\d[\d,]*)\s*(?:output\s+)?tokens?"#, true),
-            (#"(?:maximum|max)\s+(?:allowed|supported|permitted)\s+(?:is\s+|:?\s*)(\d[\d,]*)"#, true),
-            (#"supports\s+(?:up\s+to\s+|a\s+maximum\s+of\s+)?(\d[\d,]*)\s+output\s+tokens?"#, false),
-            (#"(?:maximum|max|limit)\s*(?:[:=]|is\b)\s*(\d[\d,]*)"#, true),
+            // cap), never X (the rejected value sent). `completion token limit`
+            // is an output cap label, never a context-window marker.
+            CapPattern(pattern: #"(?:max_tokens|max_completion_tokens|max\s+completion\s+tokens?|output\s+token\s+limit|completion\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)[^0-9\n()]{0,40}?\d[\d,]*(?:\s+tokens?)?\s*>\s*(\d[\d,]*)"#, needsFieldInScope: false, isStrictBound: false),
+            // Bare `<field> > N` (never `>= N` — `>(?!=)`).
+            CapPattern(pattern: #"(?:max_tokens|max_completion_tokens|max\s+completion\s+tokens?)[^.;\n()]{0,80}?>(?!=)\s*(\d[\d,]*)"#, needsFieldInScope: false, isStrictBound: false),
+            // Strict `< N` / `less than N` (not followed by `or equal to`):
+            // the maximum valid integer budget is `N - 1`, never `N`.
+            CapPattern(pattern: #"(?:less\s+than\s+(?!or\s+equal\s+to\b)|<(?![=<]))\s*(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: true),
+            // Inclusive upper bounds and cap phrasings.
+            CapPattern(pattern: #"(?:at most|up to|cannot exceed|not exceed|exceed(?:s|ing)?|less than or equal to|(?:cannot|can't|must\s+not|may\s+not)\s+be\s+greater\s+than|not\s+greater\s+than|no\s+more\s+than|limited\s+to|capped\s+at|<=|≤)\s*(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            // `exceeds (the) maximum (allowed) (value|limit) (of) N`
+            CapPattern(pattern: #"exceed(?:s|ing)?\s+(?:the\s+)?(?:limit|maximum|max)(?:\s+(?:allowed|permitted|supported))?(?:\s+(?:value|limit))?(?:\s+of)?\s+(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"(?:valid\s+)?range[^0-9]{0,40}?\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"(?:in|within)\s*\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"between\s+\d[\d,]*\s+and\s+(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output\s+)?tokens?[^0-9]{0,40}?(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"(?:maximum|max)\s+of\s+(\d[\d,]*)\s*(?:output\s+)?tokens?"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"(?:maximum|max)\s+(?:allowed|supported|permitted)\s+(?:is\s+|:?\s*)(\d[\d,]*)"#, needsFieldInScope: true, isStrictBound: false),
+            CapPattern(pattern: #"supports\s+(?:up\s+to\s+|a\s+maximum\s+of\s+)?(\d[\d,]*)\s+output\s+tokens?"#, needsFieldInScope: false, isStrictBound: false),
+            // `maximum: N`, `limit of N`, `max N`, `limit is N`, `maximum = N`
+            CapPattern(pattern: #"(?:maximum|max|limit)\s*(?:[:=]|is\b|of\b)\s*(\d[\d,]*)|(?:maximum|max)\s+(\d[\d,]*)"# , needsFieldInScope: true, isStrictBound: false),
             // Require `:`/`=`/`is`/`of` after the label so `Output token limit
             // exceeded: 16384 > 8192` never bridges `exceeded:` into 16384
             // (handled by the `X > N` comparison rule above).
-            (#"(?:output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)\s*(?:[:=]|is\b|of\b)\s*(\d[\d,]*)"#, false)
+            CapPattern(pattern: #"(?:output\s+token\s+limit|completion\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)\s*(?:[:=]|is\b|of\b)\s*(\d[\d,]*)"#, needsFieldInScope: false, isStrictBound: false)
         ]
-        // Match on extracted message text (`error.message` / `detail[].msg`)
-        // when `summary` is a JSON envelope so `"param":"max_tokens"` or `loc`
-        // strings and JSON key order never create cross-key matches.
-        let lower = CloudTurnFailure.refusalMessageText(summary).lowercased()
+        // Match on budget-scoped message text: `error.message` / `detail[].msg`
+        // (scoped to `max_tokens` `detail[]` items and `param` when `message`
+        // omits the field name), so sibling `temperature` items, `param`/`loc`
+        // strings, and JSON key order never create cross-key matches.
+        let lower = CloudTurnFailure.budgetScopedMessageText(summary).lowercased()
         let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
 
         func isNonDecimalPeriod(_ text: String, at index: String.Index) -> Bool {
@@ -1572,7 +1608,7 @@ public nonisolated enum CloudContextPolicy {
             return !(prevDigit && nextDigit)
         }
 
-        var found: [Int] = []
+        var found: [(value: Int, isStrict: Bool)] = []
         for entry in patterns {
             guard let expression = try? NSRegularExpression(
                 pattern: entry.pattern,
@@ -1580,12 +1616,22 @@ public nonisolated enum CloudContextPolicy {
             ) else { continue }
             for match in expression.matches(in: lower, options: [], range: range) {
                 guard match.numberOfRanges > 1,
-                      let matchRange = Range(match.range, in: lower),
-                      let captured = Range(match.range(at: 1), in: lower) else { continue }
+                      let matchRange = Range(match.range, in: lower) else { continue }
+                var capturedRange: Range<String.Index>? = nil
+                for g in 1..<match.numberOfRanges {
+                    if let r = Range(match.range(at: g), in: lower) {
+                        capturedRange = r
+                        break
+                    }
+                }
+                guard let captured = capturedRange else { continue }
                 let digits = String(lower[captured])
                     .replacingOccurrences(of: ",", with: "")
-                guard let value = Int(digits),
-                      (minimumPlausibleOutputLimit...10_000_000).contains(value) else { continue }
+                guard var value = Int(digits) else { continue }
+                if entry.isStrictBound {
+                    value = max(1, value - 1)
+                }
+                guard (minimumPlausibleOutputLimit...10_000_000).contains(value) else { continue }
 
                 // Sentence/segment containing the match: never read a context
                 // window size out of a context-length sentence.
@@ -1608,70 +1654,40 @@ public nonisolated enum CloudContextPolicy {
                     sentenceEnd = lower.index(after: sentenceEnd)
                 }
 
-                // Text in THIS sentence before the captured number (not just
-                // before the whole regex match — `max_tokens ... > N` spans
-                // everything in between, which may name a context limit).
                 let beforeCaptured = String(lower[sentenceStart..<captured.lowerBound])
                 let afterWindowEnd = lower.index(matchRange.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
                 let afterMatch = String(lower[matchRange.upperBound..<afterWindowEnd])
-                // Also look right after the captured digits (for patterns
-                // like `max_tokens ... > N` whose match ends at the digits).
                 let afterDigitsEnd = lower.index(captured.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
                 let afterDigits = String(lower[captured.upperBound..<afterDigitsEnd])
-                // A bare `(context window)` / `(context length)` label right
-                // after the number labels THAT number as the context limit
-                // (`limit of 8192 (context window)`), even when the sentence
-                // also names `max_tokens` earlier.
                 if CloudTurnFailure.startsWithBareContextLabel(afterDigits) {
                     continue
                 }
 
                 let contextCueRegex = #"(?:context[_ -]?(?:length|window|range|limit|size)|sequence[_ -]?length|n_ctx)"#
-                // `completion tokens` alone is NOT a budget cue: `prompt +
-                // completion tokens cannot exceed N` bounds the SUM. Only
-                // `max completion tokens` / `completion token limit` (or
-                // `output tokens` / `max_tokens`) name an output budget.
                 let budgetCueRegex = #"(?:max_tokens|max_completion_tokens|max\s+completion\s+tokens?|output\s+tokens?|output\s+limit|max\s+output|completion\s+token\s+limit)"#
                 let inputCueRegex = #"(?:(?:input|prompt)[_ -]?(?:tokens?|length|limit))"#
 
-                // 1. A context cue before this number with no budget-field cue
-                // after it (`context limit: 5000 + 16384 > <N>`,
-                // `context window <N>`) bounds the context, never output.
                 if let lastContext = beforeCaptured.range(of: contextCueRegex, options: [.regularExpression, .backwards]) {
                     let afterContext = String(beforeCaptured[lastContext.upperBound...])
                     if afterContext.range(of: budgetCueRegex, options: .regularExpression) == nil {
                         continue
                     }
                 }
-                // 2. An input/prompt-token cue before this number with no
-                // budget-field cue after it (`Prompt tokens > <N>`,
-                // `input tokens must be <= <N>`) bounds the prompt.
                 if let lastInput = beforeCaptured.range(of: inputCueRegex, options: [.regularExpression, .backwards]) {
                     let afterInput = String(beforeCaptured[lastInput.upperBound...])
                     if afterInput.range(of: budgetCueRegex, options: .regularExpression) == nil {
                         continue
                     }
                 }
-                // 3. Sum / combined-token arithmetic (`5000 + 16384 > <N>`,
-                // `input + output tokens cannot exceed <N>`, `prompt +
-                // completion tokens cannot exceed <N>`, `total tokens cannot
-                // exceed <N>`, `input and output tokens must sum to at most <N>`)
-                // bounds prompt + output together, never `max_tokens` alone.
-                // Evaluate combined-sum scope in the bound clause containing
-                // this match (splitting parentheticals too), so a trailing
-                // parenthetical like `(total tokens ... cannot exceed N)` after
-                // a direct `max_tokens must be at most M` cap does not hide M,
-                // while a real sum bound in the same clause is still skipped.
                 let localClauseRange = CloudTurnFailure.boundClauseRange(
                     containing: matchRange,
                     in: lower
                 )
                 let localClause = String(lower[localClauseRange])
-                if CloudTurnFailure.namesCombinedTokenBound(localClause) {
+                if CloudTurnFailure.namesCombinedTokenBound(localClause)
+                    || CloudTurnFailure.statesMaxTokensFloor(localClause) {
                     continue
                 }
-                // 4. Appositive labels right after the number:
-                // `(context window)`, `(context limit)`, `for input tokens`.
                 let afterCombined = afterMatch + " " + afterDigits
                 let contextLabel = #"^\s*(?:\(\s*context[_ -]?(?:window|length|limit)\s*\)|context[_ -]?(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#
                 if afterMatch.range(of: contextLabel, options: .regularExpression) != nil
@@ -1683,13 +1699,6 @@ public nonisolated enum CloudContextPolicy {
                     || afterCombined.range(of: inputLabel, options: .regularExpression) != nil {
                     continue
                 }
-                // 5. Context/input guard scoped to the bound clause containing
-                // this match (splitting parentheticals too): a parenthetical
-                // like `(context window is 32768)` or `(input tokens max 24576)`
-                // after a direct `max_tokens must be at most 8192` cap is its
-                // own clause and never disqualifies the cap. Within the match's
-                // own clause, a context/input scope with no output cap and no
-                // budget-field cue before the number is not an output cap.
                 let guardClause = String(lower[localClauseRange])
                 let guardNamesContext = CloudTurnFailure.namesContextScope(guardClause)
                 let guardNamesInput = CloudTurnFailure.namesInputScope(guardClause)
@@ -1697,6 +1706,7 @@ public nonisolated enum CloudContextPolicy {
                     || guardClause.contains("max output")
                     || guardClause.contains("maximum output")
                     || guardClause.contains("output limit")
+                    || guardClause.contains("completion token limit")
                 if (guardNamesContext || guardNamesInput) && !guardNamesOutput {
                     let clauseBeforeCaptured = String(lower[localClauseRange.lowerBound..<captured.lowerBound])
                     if clauseBeforeCaptured.range(of: budgetCueRegex, options: .regularExpression) == nil {
@@ -1705,55 +1715,57 @@ public nonisolated enum CloudContextPolicy {
                 }
 
                 if entry.needsFieldInScope {
-                    // Scope `needsFieldInScope` to the bound clause containing
-                    // this match (splitting parentheticals) so a parenthetical
-                    // like `(context window is 32768)` after `max_tokens must
-                    // be at most 8192` never supplies or steals the field cue.
                     let scope = String(lower[localClauseRange])
                     var namesBudgetField = scope.range(of: budgetCueRegex, options: .regularExpression) != nil
                     if !namesBudgetField {
-                        // Bare numeric continuation of a preceding `max_tokens`
-                        // sentence (`Invalid 'max_tokens': integer above maximum
-                        // value. Current value: 65536, maximum: 32768.`) carries
-                        // no scope noun of its own. A new subject (`Prompt
-                        // tokens > N`, `Maximum tokens: N`) does NOT qualify.
                         let isBareContinuation = scope.range(
-                            of: #"^\s*(?:current\s+value\s*[:=]?\s*\d[\d,]*\s*,\s*)?(?:maximum(?:\s+allowed)?|max|limit)\s*(?:[:=]|is\b)"#,
+                            of: #"^\s*(?:\(\s*)?(?:current\s+value\s*[:=]?\s*\d[\d,]*\s*,\s*)?(?:maximum(?:\s+allowed)?|max|limit)\s*(?:[:=]|is\b|of\b|\s+(?=\d))"#,
                             options: .regularExpression
                         ) != nil
-                        if isBareContinuation, sentenceStart > lower.startIndex {
-                            var prevEnd = sentenceStart
-                            while prevEnd > lower.startIndex {
-                                let prev = lower.index(before: prevEnd)
-                                if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" || lower[prev].isWhitespace {
-                                    prevEnd = prev
-                                } else {
-                                    break
+                        if isBareContinuation {
+                            var priorText = ""
+                            if sentenceStart > lower.startIndex {
+                                var prevEnd = sentenceStart
+                                while prevEnd > lower.startIndex {
+                                    let prev = lower.index(before: prevEnd)
+                                    if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" || lower[prev].isWhitespace {
+                                        prevEnd = prev
+                                    } else {
+                                        break
+                                    }
                                 }
-                            }
-                            var prevStart = prevEnd
-                            while prevStart > lower.startIndex {
-                                let prev = lower.index(before: prevStart)
-                                if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" {
-                                    break
+                                var prevStart = prevEnd
+                                while prevStart > lower.startIndex {
+                                    let prev = lower.index(before: prevStart)
+                                    if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" {
+                                        break
+                                    }
+                                    prevStart = prev
                                 }
-                                prevStart = prev
+                                priorText = String(lower[prevStart..<prevEnd])
                             }
-                            let prevSentence = String(lower[prevStart..<prevEnd])
-                            if prevSentence.range(of: budgetCueRegex, options: .regularExpression) != nil,
-                               !CloudTurnFailure.namesContextScope(prevSentence),
-                               !CloudTurnFailure.namesInputScope(prevSentence) {
+                            if priorText.range(of: budgetCueRegex, options: .regularExpression) != nil,
+                               !CloudTurnFailure.namesContextScope(priorText),
+                               !CloudTurnFailure.namesInputScope(priorText) {
                                 namesBudgetField = true
+                            } else {
+                                let clausePrefix = String(lower[sentenceStart..<localClauseRange.lowerBound])
+                                if clausePrefix.range(of: budgetCueRegex, options: .regularExpression) != nil,
+                                   !CloudTurnFailure.namesContextScope(clausePrefix),
+                                   !CloudTurnFailure.namesInputScope(clausePrefix) {
+                                    namesBudgetField = true
+                                }
                             }
                         }
                     }
                     if !namesBudgetField { continue }
                 }
 
-                found.append(value)
+                found.append((value, entry.isStrictBound))
             }
         }
-        return found.min()
+        guard let best = found.min(by: { $0.value < $1.value }) else { return nil }
+        return best
     }
 
     /// The Max Output Tokens ceiling Settings should advertise for a cloud
@@ -2560,8 +2572,10 @@ public nonisolated struct CloudSummarizerRunState: Equatable, Sendable {
 ///   can never mask attempt 2's billing);
 /// - a refused 4xx attempt (`spentRequest == false`, no result) is not charged;
 /// - an unexpectedly billed refused attempt IS settled before retrying;
-/// - a provider-named cap is persisted and tightens `state.knownOutputLimit`
-///   so later passes in the same compaction are bounded by it;
+/// - a provider-named cap tightens `state.knownOutputLimit` and is persisted
+///   ONLY once a request at a budget `<= publishedLimit` succeeds (never
+///   persisted up front on the refused attempt, so a cap the server rejected
+///   is never written to durable `maxOutput`);
 /// - an unnamed cap tightens the run-local `state.knownOutputLimit`
 ///   (without persisting it) once the smaller budget gets past the budget
 ///   gate -- on success or on a subsequent non-budget failure -- so later
@@ -2625,10 +2639,15 @@ public nonisolated enum CloudSummarizerAttemptRunner {
         }
 
         var currentBudget = initialBudget
-        // Set after an unnamed refusal so the retry budget can be remembered
-        // run-locally (on success or on a non-budget failure) without
-        // persisting a number the provider never named.
-        var pendingUnnamedLimit: Int?
+        // Set after a budget refusal so the smaller retry budget can be
+        // remembered run-locally (on success or on a non-budget failure that
+        // got past the budget gate) without persisting an unnamed number.
+        var pendingRetryBudget: Int?
+        // A provider-named cap is persisted ONLY after a request at a budget
+        // `<= publishedLimit` succeeds. Persisting on the refused attempt
+        // wrote caps the server never accepted (e.g. strict `< N` boundaries
+        // or a named cap that still drew a 400 before a halving retry worked).
+        var pendingPublishedLimit: Int?
         // Up to 3 lower-budget retries (4 attempts total): enough for an
         // unnamed 65,536 budget to halve 65,536 → 32,768 → 16,384 → 8,192 on
         // gateways capped at 8k, without looping on a persistent refusal.
@@ -2637,8 +2656,14 @@ public nonisolated enum CloudSummarizerAttemptRunner {
             let passReceipt = CloudTurnReceipt()
             do {
                 let completion = try await complete(currentBudget, passReceipt)
-                if let pending = pendingUnnamedLimit {
+                if let pending = pendingRetryBudget {
                     state.knownOutputLimit = min(state.knownOutputLimit ?? pending, pending)
+                }
+                if let published = pendingPublishedLimit {
+                    // Persist a value the server actually accepted: never
+                    // above the budget that just succeeded, and never above
+                    // the named cap itself.
+                    persistOutputLimit(min(published, currentBudget.maxTokens))
                 }
                 chargeCompletion(completion)
                 return completion
@@ -2671,12 +2696,9 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                             generatedText: passReceipt.result?.text ?? ""
                         )
                     }
+                    pendingRetryBudget = recovery.maxTokens
                     if let published = recovery.publishedLimit {
-                        persistOutputLimit(published)
-                        state.knownOutputLimit = min(state.knownOutputLimit ?? published, published)
-                        pendingUnnamedLimit = nil
-                    } else {
-                        pendingUnnamedLimit = recovery.maxTokens
+                        pendingPublishedLimit = min(pendingPublishedLimit ?? published, published)
                     }
                     currentBudget = currentBudget.withMaxTokens(recovery.maxTokens)
                     try Task.checkCancellation()
@@ -2690,7 +2712,7 @@ public nonisolated enum CloudSummarizerAttemptRunner {
                 // itself was accepted; remember it run-locally so a later pass
                 // of this compaction does not repeat the refusal ladder from
                 // the rejected ceiling.
-                if budgetRecovery == nil, let pending = pendingUnnamedLimit {
+                if budgetRecovery == nil, let pending = pendingRetryBudget {
                     state.knownOutputLimit = min(state.knownOutputLimit ?? pending, pending)
                 }
                 if let recorded = passReceipt.result {

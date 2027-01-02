@@ -137,7 +137,9 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
     @concurrent func runTurn(_ request: AgentBackendRequest) async throws -> AgentBackendTurn {
         var attempt = 0
         var transportRetries = 0
-        var didRetryWithSmallerOutputBudget = false
+        var outputBudgetRetries = 0
+        let maxOutputBudgetRetries = 3
+        var pendingOutputLimitToPersist: Int? = nil
         var activeBudget = resolvedReplyBudget(for: request.maxTokens)
         while true {
             attempt += 1
@@ -164,7 +166,12 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                 if attempt > 1 {
                     streamed.onDelta = nil
                 }
-                return try await performTurn(streamed, maxTokens: activeBudget.effective, receipt: receipt)
+                let turn = try await performTurn(streamed, maxTokens: activeBudget.effective, receipt: receipt)
+                if let published = pendingOutputLimitToPersist {
+                    pendingOutputLimitToPersist = nil
+                    recordOutputLimit(min(published, activeBudget.effective))
+                }
+                return turn
             } catch let failure as CloudTurnFailure
                 where transportRetries < 1
                     && !receipt.streamedAnything
@@ -185,7 +192,7 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                 // when the provider names the cap it is recorded as the
                 // model's observed output limit, so the later steps of this
                 // run and every later run clamp to it without asking again.
-                if !didRetryWithSmallerOutputBudget,
+                if outputBudgetRetries < maxOutputBudgetRetries,
                    !receipt.streamedAnything,
                    case .httpStatus(let code, let summary) = failure,
                    code == 400 || code == 422,
@@ -196,10 +203,13 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
                        // and a provider-named cap past that cut would be lost.
                        body: receipt.errorBody ?? summary
                    ) {
-                    didRetryWithSmallerOutputBudget = true
+                    outputBudgetRetries += 1
                     activeBudget = recovery.budget
                     if let published = recovery.publishedLimit {
-                        recordOutputLimit(published)
+                        pendingOutputLimitToPersist = min(
+                            pendingOutputLimitToPersist ?? published,
+                            published
+                        )
                     } else {
                         rememberRefusedBudget(recovery.budget.effective)
                     }

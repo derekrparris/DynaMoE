@@ -9147,7 +9147,13 @@ toolSet: toolSet
             // stay untouched: this is this turn's ceiling, not a new preference.
             var activeBudget = budgetResolution
             var requestParams = params
-            var didRetryWithSmallerOutputBudget = false
+            // Bounded lower-budget retries (up to 3, so an unnamed 25,600 budget
+            // can halve 25,600 -> 12,800 -> 6,400 -> 3,200 on 8k-capped gateways
+            // when the first halving is still too large). A provider-named cap
+            // is persisted only after a request at `<= publishedLimit` succeeds.
+            var outputBudgetRetries = 0
+            let maxOutputBudgetRetries = 3
+            var pendingOutputLimitToPersist: Int? = nil
             // The tool schemas a step would carry, resolved by ONE rule that
             // both the pre-flight projection and the post-compaction estimate
             // consult: a relay or synthesis turn is a final-answer pass and
@@ -9867,11 +9873,12 @@ toolSet: toolSet
                 // an overflow: a catalog can publish a window without an output
                 // cap, so 20% of that window can be a number the model refuses
                 // while the prompt itself is short. Compacting would pay for a
-                // summary and change nothing. Lower the reply budget once, keep
-                // the new number for the rest of the run, and record the cap
-                // when the provider names it — that is capacity evidence about
-                // this model, so the next turn does not ask again.
-                if !didRetryWithSmallerOutputBudget,
+                // summary and change nothing. Lower the reply budget (up to three
+                // bounded retries), keep the new number for the rest of the run,
+                // and record a provider-named cap once a request at or below it
+                // succeeds — that is capacity evidence about this model, so the
+                // next turn does not ask again.
+                if outputBudgetRetries < maxOutputBudgetRetries,
                    let failure = serviceFailure,
                    case .httpStatus(let code, let summary) = failure,
                    code == 400 || code == 422,
@@ -9879,17 +9886,16 @@ toolSet: toolSet
                        afterRejectionOf: activeBudget,
                        body: stepReceipt.errorBody ?? summary
                    ) {
-                    didRetryWithSmallerOutputBudget = true
+                    outputBudgetRetries += 1
                     let previousBudget = activeBudget.effective
                     activeBudget = recovery.budget
                     requestParams.maxTokens = activeBudget.effective > 0
                         ? activeBudget.effective
                         : nil
                     if let published = recovery.publishedLimit {
-                        CloudContextPolicy.recordObservedOutputLimit(
-                            published,
-                            forModelId: providerModelId,
-                            providerId: provider.id
+                        pendingOutputLimitToPersist = min(
+                            pendingOutputLimitToPersist ?? published,
+                            published
                         )
                     }
                     let reason = recovery.publishedLimit == nil
@@ -10046,6 +10052,14 @@ toolSet: toolSet
                 // The step came back without a failure: if it was the follow-up
                 // retry, the shape is now PROVEN for this model, so record it
                 // for later turns. A retry that failed again never reaches here.
+                if let pendingLimit = pendingOutputLimitToPersist {
+                    pendingOutputLimitToPersist = nil
+                    CloudContextPolicy.recordObservedOutputLimit(
+                        min(pendingLimit, activeBudget.effective),
+                        forModelId: providerModelId,
+                        providerId: provider.id
+                    )
+                }
                 if pendingToolImageFollowUpRegistration {
                     pendingToolImageFollowUpRegistration = false
                     CloudModelRegistry.setToolImageFollowUp(
