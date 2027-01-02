@@ -1346,10 +1346,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// `presence penalty`, `max_tokens` / `max tokens`), so another field's
     /// value never leaks into `temperature`.
     ///
-    /// A period ends the slice UNLESS the sentence is followed by adjacent
-    /// sentences that state a fixed-value/bound rule and name no other
-    /// sampling field (`Invalid value for temperature: 0.6. Only 1 is
-    /// allowed.`, `Invalid value for temperature. Expected: 1.`). Extending
+    /// A period, semicolon, or newline ends the slice UNLESS it is followed
+    /// by adjacent clauses that state a fixed-value/bound rule and name no
+    /// other sampling field (`Invalid value for temperature: 0.6. Only 1 is
+    /// allowed.`, `Invalid value for temperature: 0.6; must be 1`, Pydantic
+    /// `detail[]` items joined with `; `). Extending
     /// even when the first sentence echoes the rejected number is safe
     /// because `samplingRetryValue` excludes both `sentValue` and echoed
     /// rejected values.
@@ -1422,17 +1423,18 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 index = lower.index(after: index)
             }
 
-            let endedAtPeriod = ownSentenceEnd < lower.endIndex
-                && lower[ownSentenceEnd] == "."
-            if endedAtPeriod {
+            let endedAtBoundary = ownSentenceEnd < lower.endIndex
+                && (lower[ownSentenceEnd] == "." || lower[ownSentenceEnd] == ";"
+                    || lower[ownSentenceEnd] == "\n")
+            if endedAtBoundary {
                 var extendedEnd = ownSentenceEnd
                 var cursor = ownSentenceEnd
                 while cursor < lower.endIndex {
-                    // Advance past sentence periods, closing quotes, and
-                    // whitespace (never across `;` or newlines).
+                    // Advance past sentence/clause separators (`;`, newlines,
+                    // periods), closing quotes, and whitespace.
                     while cursor < lower.endIndex {
                         let ch = lower[cursor]
-                        if ch == "." || ch.isWhitespace || ch == "\"" || ch == "'" {
+                        if ch == "." || ch == ";" || ch == "\n" || ch.isWhitespace || ch == "\"" || ch == "'" {
                             cursor = lower.index(after: cursor)
                         } else {
                             break
@@ -1661,7 +1663,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "less than", "less than or equal to", "greater than",
             "greater than or equal to", "at most", "at least", "more than",
             "no more than", "no less than", "fewer than", "under", "over",
-            "below", "above", "<", "<=", ">", ">=", "not be", "not equal to",
+            "below", "above", "<", "<=", ">", ">=", "≤", "≥", "not be", "not equal to",
             "cannot be", "can't be", "exceed", "exceeds", "cannot exceed",
             "between"
         ]
@@ -1689,10 +1691,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         // `0 - 2`, `0 < temperature < 2`, `0 <= x <= 2`.
         let rangeTailPatterns = [
             #"^to\s+-?(?:\d|\.\d)"#,
-            #"^\.\.\s*-?(?:\d|\.\d)"#,
+            #"^\.\.\s*[=<]?\s*-?(?:\d|\.\d)"#,
             #"^-\s*(?:\d|\.\d)"#,
             #"^<\s*"#,
-            #"^<=\s*"#
+            #"^<=\s*"#,
+            #"^>=\s*"#,
+            #"^≤\s*"#,
+            #"^≥\s*"#
         ]
         return rangeTailPatterns.contains {
             tail.range(of: $0, options: .regularExpression) != nil

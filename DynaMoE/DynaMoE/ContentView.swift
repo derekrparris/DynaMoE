@@ -9930,7 +9930,7 @@ toolSet: toolSet
                    let failure = serviceFailure,
                    case .httpStatus(let code, let summary) = failure,
                    code == 400 || code == 422,
-                   CloudTurnFailure.indicatesContextOverflow(summary) {
+                   CloudTurnFailure.indicatesContextOverflow(stepReceipt.errorBody ?? summary) {
                     compactionAttempts.beginOverflowRecovery()
                     let outcome = await self.compactCloudHistoryWithProgress(
                         sessionId: sessionId,
@@ -9997,7 +9997,7 @@ toolSet: toolSet
                     }
                     var errText = "⚠️ \(provider.displayName) error: \(failure.localizedDescription)"
                     if isAgentTurn, case .httpStatus(let code, let summary) = failure, code == 400 || code == 422 {
-                        if CloudTurnFailure.indicatesContextOverflow(summary) {
+                        if CloudTurnFailure.indicatesContextOverflow(stepReceipt.errorBody ?? summary) {
                             // A long agent run overflows the provider's context
                             // window too; blaming tool schemas there sends the
                             // user after the wrong setting. The advice names

@@ -1522,9 +1522,11 @@ public nonisolated enum CloudContextPolicy {
     /// `max_tokens: 200000 > 64000`, `at most 4096`, `must be less than or
     /// equal to 32768`, `valid range … [1, 16384]`, and `cannot exceed 8192`.
     ///
-    /// Context-window / context-length numbers are never returned: a match
-    /// whose own sentence names `context length` / `context window` /
-    /// `context_length` without naming an output cap is skipped, and generic
+    /// Context-window / context-length / context-limit and input-token /
+    /// prompt-token numbers are never returned: a match whose own sentence
+    /// names `context length` / `context window` / `context limit` /
+    /// `context_length` or `input tokens` / `prompt tokens` / `input length`
+    /// without naming an output cap is skipped, and generic
     /// patterns (`between X and Y`, `range [X, Y]`, `maximum: N`, `limit of N`,
     /// `at most N`, ...) must sit in a clause about `max_tokens` /
     /// `max_completion_tokens` / output tokens rather than any clause in the
@@ -1596,54 +1598,82 @@ public nonisolated enum CloudContextPolicy {
                     sentenceEnd = lower.index(after: sentenceEnd)
                 }
                 let sentence = String(lower[sentenceStart..<sentenceEnd])
-                let sentenceNamesContext = sentence.contains("context length")
-                    || sentence.contains("context window")
-                    || sentence.contains("context_length")
-                    || sentence.contains("context range")
+                let sentenceNamesContext = CloudTurnFailure.namesContextScope(sentence)
+                let sentenceNamesInput = CloudTurnFailure.namesInputScope(sentence)
                 let sentenceNamesOutput = sentence.contains("output token")
                     || sentence.contains("max output")
                     || sentence.contains("maximum output")
-                // Never read a context-window / context-length number as an
-                // output cap, even when the same body also mentions
-                // `max_tokens`. Check the text immediately around THIS match:
-                // - before: a `context length` / `context window` phrase with
-                //   no budget-field cue after it (`context length must be
-                //   between 1 and <N>`, `context window maximum: <N>`,
-                //   `> context window <N>`);
-                // - after: an appositive `(context window)` / `(context length)`
-                //   label (`limit of 8192 (context window)`).
-                let beforeWindowStart = lower.index(matchRange.lowerBound, offsetBy: -90, limitedBy: sentenceStart) ?? sentenceStart
-                let beforeMatch = String(lower[beforeWindowStart..<matchRange.lowerBound])
+                    || sentence.contains("output limit")
+
+                // Text in THIS sentence before the captured number (not just
+                // before the whole regex match — `max_tokens ... > N` spans
+                // everything in between, which may name a context limit).
+                let beforeCaptured = String(lower[sentenceStart..<captured.lowerBound])
                 let afterWindowEnd = lower.index(matchRange.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
                 let afterMatch = String(lower[matchRange.upperBound..<afterWindowEnd])
+                // Also look right after the captured digits (for patterns
+                // like `max_tokens ... > N` whose match ends at the digits).
+                let afterDigitsEnd = lower.index(captured.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
+                let afterDigits = String(lower[captured.upperBound..<afterDigitsEnd])
 
-                let contextCueRegex = #"(?:context\s+length|context\s+window|context_length|context\s+range)"#
-                if let lastContext = beforeMatch.range(of: contextCueRegex, options: [.regularExpression, .backwards]) {
-                    let afterContext = String(beforeMatch[lastContext.upperBound...])
-                    let budgetCueAfterContext = afterContext.range(
-                        of: #"(?:max_tokens|max_completion_tokens|output\s+tokens?|output\s+limit|max\s+output)"#,
-                        options: .regularExpression
-                    ) != nil
-                    if !budgetCueAfterContext {
+                let contextCueRegex = #"(?:context\s+length|context\s+window|context_length|context\s+range|context\s+limit|context_limit|context-limit)"#
+                let budgetCueRegex = #"(?:max_tokens|max_completion_tokens|output\s+tokens?|output\s+limit|max\s+output|completion\s+tokens?)"#
+                let inputCueRegex = #"(?:input\s+tokens?|prompt\s+tokens?|input\s+length|input_length|prompt\s+length|input_token|prompt_token)"#
+
+                // 1. A context cue before this number with no budget-field cue
+                // after it (`context limit: 5000 + 16384 > <N>`,
+                // `context window <N>`) bounds the context, never output.
+                if let lastContext = beforeCaptured.range(of: contextCueRegex, options: [.regularExpression, .backwards]) {
+                    let afterContext = String(beforeCaptured[lastContext.upperBound...])
+                    if afterContext.range(of: budgetCueRegex, options: .regularExpression) == nil {
                         continue
                     }
                 }
+                // 2. An input/prompt-token cue before this number with no
+                // budget-field cue after it (`Prompt tokens > <N>`,
+                // `input tokens must be <= <N>`) bounds the prompt.
+                if let lastInput = beforeCaptured.range(of: inputCueRegex, options: [.regularExpression, .backwards]) {
+                    let afterInput = String(beforeCaptured[lastInput.upperBound...])
+                    if afterInput.range(of: budgetCueRegex, options: .regularExpression) == nil {
+                        continue
+                    }
+                }
+                // 3. Sum arithmetic (`5000 + 16384 > <N>`, `prompt tokens plus
+                // max_tokens exceeds <N>`) bounds prompt + output together.
+                if !sentenceNamesOutput,
+                   beforeCaptured.range(of: #"\d[\d,]*\s*\+\s*(?:[a-z_]+\s+)*\d"#, options: .regularExpression) != nil
+                    || beforeCaptured.range(of: #"\+\s*(?:prompt|input)\b"#, options: .regularExpression) != nil
+                    || beforeCaptured.range(of: #"(?:prompt|input)\s+tokens?\s+plus\s+max"#, options: .regularExpression) != nil {
+                    continue
+                }
+                // 4. Appositive labels right after the number:
+                // `(context window)`, `(context limit)`, `for input tokens`.
+                let afterCombined = afterMatch + " " + afterDigits
                 if afterMatch.range(
-                    of: #"^\s*(?:\(\s*context\s+(?:window|length)\s*\)|context\s+(?:window|length)\b(?!\s*(?:is|=|:)))"#,
+                    of: #"^\s*(?:\(\s*context\s+(?:window|length|limit)\s*\)|context\s+(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#,
+                    options: .regularExpression
+                ) != nil || afterDigits.range(
+                    of: #"^\s*(?:\(\s*context\s+(?:window|length|limit)\s*\)|context\s+(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#,
                     options: .regularExpression
                 ) != nil {
                     continue
                 }
-                // Whole-sentence context guard for patterns that do not name
-                // `max_tokens` or `output tokens` themselves: if the sentence
-                // is about context and the match is not tied to a budget field
-                // right before it, skip it.
-                if sentenceNamesContext && !sentenceNamesOutput && entry.needsFieldInScope {
-                    let nearBefore = String(beforeMatch.suffix(60))
-                    if nearBefore.range(
-                        of: #"(?:max_tokens|max_completion_tokens|output\s+tokens?|output\s+limit|max\s+output)"#,
-                        options: .regularExpression
-                    ) == nil {
+                if afterDigits.range(
+                    of: #"^\s*(?:\(\s*(?:input|prompt)\s+tokens?\s*\)|(?:for|of)\s+(?:input|prompt)\s+tokens?\b)"#,
+                    options: .regularExpression
+                ) != nil || afterCombined.range(
+                    of: #"^\s*(?:\(\s*(?:input|prompt)\s+tokens?\s*\)|(?:for|of)\s+(?:input|prompt)\s+tokens?\b)"#,
+                    options: .regularExpression
+                ) != nil {
+                    continue
+                }
+                // 5. Whole-sentence context/input guard when the sentence is
+                // about context or input tokens and names no output cap: only
+                // allow a match explicitly tied to a budget field right before
+                // the number (handled by cues 1 & 2 above for generic patterns).
+                if (sentenceNamesContext || sentenceNamesInput) && !sentenceNamesOutput && entry.needsFieldInScope {
+                    let nearBefore = String(beforeCaptured.suffix(60))
+                    if nearBefore.range(of: budgetCueRegex, options: .regularExpression) == nil {
                         continue
                     }
                 }
@@ -1653,7 +1683,10 @@ public nonisolated enum CloudContextPolicy {
                     var backSteps = 0
                     while scopeStart > lower.startIndex && backSteps < 160 {
                         let prev = lower.index(before: scopeStart)
-                        if lower[prev] == ";" || lower[prev] == "\n" { break }
+                        if lower[prev] == ";" || lower[prev] == "\n"
+                            || (lower[prev] == "." && isNonDecimalPeriod(lower, at: prev)) {
+                            break
+                        }
                         scopeStart = prev
                         backSteps += 1
                     }
@@ -1661,17 +1694,51 @@ public nonisolated enum CloudContextPolicy {
                     var forwardSteps = 0
                     while scopeEnd < lower.endIndex && forwardSteps < 40 {
                         let ch = lower[scopeEnd]
-                        if ch == ";" || ch == "\n" { break }
+                        if ch == ";" || ch == "\n"
+                            || (ch == "." && isNonDecimalPeriod(lower, at: scopeEnd)) {
+                            break
+                        }
                         scopeEnd = lower.index(after: scopeEnd)
                         forwardSteps += 1
                     }
                     let scope = String(lower[scopeStart..<scopeEnd])
-                    let namesBudgetField = scope.contains("max_tokens")
-                        || scope.contains("max_completion_tokens")
-                        || scope.contains("output token")
-                        || scope.contains("output limit")
-                        || scope.contains("max output")
-                        || scope.contains("completion token")
+                    var namesBudgetField = scope.range(of: budgetCueRegex, options: .regularExpression) != nil
+                    if !namesBudgetField {
+                        // Bare numeric continuation of a preceding `max_tokens`
+                        // sentence (`Invalid 'max_tokens': integer above maximum
+                        // value. Current value: 65536, maximum: 32768.`) carries
+                        // no scope noun of its own. A new subject (`Prompt
+                        // tokens > N`, `Maximum tokens: N`) does NOT qualify.
+                        let isBareContinuation = scope.range(
+                            of: #"^\s*(?:current\s+value\s*[:=]?\s*\d[\d,]*\s*,\s*)?(?:maximum|max|limit)\s*[:=]"#,
+                            options: .regularExpression
+                        ) != nil
+                        if isBareContinuation, sentenceStart > lower.startIndex {
+                            var prevEnd = sentenceStart
+                            while prevEnd > lower.startIndex {
+                                let prev = lower.index(before: prevEnd)
+                                if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" || lower[prev].isWhitespace {
+                                    prevEnd = prev
+                                } else {
+                                    break
+                                }
+                            }
+                            var prevStart = prevEnd
+                            while prevStart > lower.startIndex {
+                                let prev = lower.index(before: prevStart)
+                                if lower[prev] == "." || lower[prev] == ";" || lower[prev] == "\n" {
+                                    break
+                                }
+                                prevStart = prev
+                            }
+                            let prevSentence = String(lower[prevStart..<prevEnd])
+                            if prevSentence.range(of: budgetCueRegex, options: .regularExpression) != nil,
+                               !CloudTurnFailure.namesContextScope(prevSentence),
+                               !CloudTurnFailure.namesInputScope(prevSentence) {
+                                namesBudgetField = true
+                            }
+                        }
+                    }
                     if !namesBudgetField { continue }
                 }
 
