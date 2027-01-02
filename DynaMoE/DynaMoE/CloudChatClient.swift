@@ -1511,7 +1511,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "set to", "required", "only", "not support", "unsupported",
             "equal to", "allowed", "permitted", "between", "range", "cannot be changed",
             "must not", "should not", "cannot be", "not allowed", "not permitted", "not valid",
-            "expected", "exceed", "at most", "at least", "cannot", "can't"
+            "expected", "exceed", "at most", "at least", "cannot", "can't",
+            "<=", ">=", "≤", "≥", "<", ">"
         ]
         if slices.contains(where: { slice in markers.contains { slice.contains($0) } }) {
             return true
@@ -1619,7 +1620,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             #"only\s+(?:supports?\s+|allows?\s+)?[`"']?"# + number + #"\s*(?:is\s+)?(?:allowed|supported|permitted)"#,
             #"only\s+[`"']?"# + number,
             #"\bexpected\s+"# + fieldPat + #"\s+to\s+be\s*[`"']?"# + number,
-            #"\bexpected\s*(?:to\s+be\s*|:\s*|\s+)[`"']?"# + number,
+            #"\bexpected\s*(?:to\s+be\s*|[:=]\s*|\s+)[`"']?"# + number,
             fieldPat + #"\s*[=:]\s*[`"']?"# + number
         ]
         for slice in slices {
@@ -1685,6 +1686,23 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "at most", "at least", "maximum", "minimum", "max", "min"
         ]
         if tailBounds.contains(where: { tail.hasPrefix($0) }) {
+            return true
+        }
+        // A list of allowed values (`must be 1 or 2`, `must be 0.7 or 0.6`,
+        // `must be one of 1, 2`, `allowed values: 1, 2`) is NOT a single fixed
+        // value: omit the field on retry rather than blindly taking the first
+        // number. `, got 0.6` / `, received 0.6` trailers do NOT match because
+        // they are followed by a word, not a number.
+        if tail.range(
+            of: #"^\s*(?:or\s+|,\s*)-?(?:\d|\.\d)"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        if head.range(
+            of: #"(?:one\s+of|allowed\s+values?|valid\s+values?|accepted\s+values?|supported\s+values?|options?)\s*[:=\[]?\s*$"#,
+            options: .regularExpression
+        ) != nil {
             return true
         }
         // Range tails after the lower endpoint: `0 to 2`, `0..2`, `0-2`,

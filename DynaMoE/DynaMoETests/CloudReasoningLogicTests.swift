@@ -1613,7 +1613,6 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
         XCTAssertNil(legacy.cloudReasoningEffort)
     }
-}
 
     // MARK: - Round 7 refusal parser coverage
 
@@ -1795,11 +1794,6 @@ final class CloudReasoningLogicTests: XCTestCase {
         }
     }
 
-// MARK: - Probe and retry, over a scripted transport
-
-/// The two seams that only a real request can exercise: what a probe's HTTP
-/// outcome means, and whether the retry's latch and durable record agree with
-/// the body it actually sent.
     // MARK: - Round 6 refusal and sampling parser coverage
 
     func testNonCanonicalValueRefusalsAreValueLevelAndFieldScopeStaysFieldLevel() {
@@ -2032,7 +2026,13 @@ final class CloudReasoningLogicTests: XCTestCase {
             )
         )
     }
+}
 
+// MARK: - Probe and retry, over a scripted transport
+
+/// The two seams that only a real request can exercise: what a probe's HTTP
+/// outcome means, and whether the retry's latch and durable record agree with
+/// the body it actually sent.
 final class CloudReasoningTransportTests: XCTestCase {
 
     private func endpoint(host: String) -> String {
@@ -4436,4 +4436,376 @@ final class CloudRefusalStatefulTransportTests: XCTestCase {
             )
         }
     }
+    // MARK: - Round 9 refusal and sampling coverage
+
+    private static let round9FieldBodies = [
+        "reasoning_effort does not support streaming",
+        "reasoning_effort does not support tools",
+        "reasoning_effort does not support response_format",
+        "reasoning_effort does not support prompt_cache_key",
+        "reasoning_effort does not support thinking_budget",
+        "reasoning_effort does not accept streaming",
+        "reasoning_effort does not accept tools",
+        "this model does not support reasoning_effort when streaming",
+        "this model does not support reasoning_effort when tools are enabled",
+        "this model does not support reasoning_effort if streaming is enabled",
+        "this model does not support reasoning_effort during streaming",
+        "this model does not accept reasoning_effort when streaming",
+        "reasoning_effort is not supported with max thinking tokens",
+        "reasoning_effort cannot be used with max thinking tokens",
+        "reasoning_effort is not supported for max thinking tokens",
+        "reasoning_effort is incompatible with thinking_budget",
+        "reasoning_effort is incompatible with budget_tokens",
+        "reasoning_effort is incompatible with thinking.budget_tokens",
+        "reasoning_effort cannot be disabled",
+        "reasoning_effort cannot be disabled for this model",
+        "reasoning_effort cannot be disabled on this endpoint"
+    ]
+
+    private static let round9ValueBodies = [
+        "reasoning_effort is invalid. Value: 'high'.",
+        "reasoning_effort is invalid. Input: 'high'.",
+        "reasoning_effort is invalid. Input value: 'high'.",
+        "reasoning_effort is invalid. Given: 'high'.",
+        "reasoning_effort is invalid. Provided: 'high'.",
+        "reasoning_effort is invalid. Actual: 'high'.",
+        "reasoning_effort is invalid. Found: 'high'.",
+        "reasoning_effort is invalid. Sent: 'high'.",
+        "reasoning_effort is invalid. Passed: 'high'.",
+        "reasoning_effort is invalid. Supplied: 'high'.",
+        "reasoning_effort is invalid, but got 'high'",
+        "reasoning_effort is invalid, but received 'high'",
+        "reasoning_effort is invalid, but value was 'high'",
+        "reasoning_effort is invalid, but value is 'high'",
+        "reasoning_effort is invalid, but was 'high'",
+        "reasoning_effort is invalid, but is 'high'",
+        "reasoning_effort is invalid, but found 'high'",
+        "reasoning_effort is not supported, value was 'high'",
+        "reasoning_effort is not supported, value is 'high'",
+        "reasoning_effort is not supported, actual: 'high'",
+        "reasoning_effort is not supported, provided: 'high'",
+        "reasoning_effort is not supported, given: 'high'",
+        "reasoning_effort is not supported, supplied: 'high'",
+        "reasoning_effort is not supported, passed: 'high'",
+        "reasoning_effort is not supported, sent: 'high'",
+        "reasoning_effort is not supported, found: 'high'",
+        "reasoning_effort is not supported instead of 'high'",
+        "reasoning_effort is not supported rather than 'high'",
+        "reasoning_effort is invalid instead of 'high'",
+        "reasoning_effort is invalid rather than 'high'",
+        "reasoning_effort is not supported when set to 'high'",
+        "reasoning_effort is not supported if set to 'high'",
+        "reasoning_effort is not supported when 'high'",
+        "reasoning_effort is not supported if 'high'",
+        "reasoning_effort is invalid when set to 'high'",
+        "reasoning_effort is invalid if set to 'high'",
+        "reasoning_effort is invalid when 'high'",
+        "reasoning_effort is invalid if 'high'",
+        "reasoning_effort is not supported for input 'high'",
+        "reasoning_effort is not supported for input value 'high'",
+        "reasoning_effort is not supported for input_value 'high'",
+        "reasoning_effort is invalid for input 'high'",
+        "reasoning_effort does not support the value 'high'",
+        "reasoning_effort does not support this value 'high'",
+        "reasoning_effort does not support the given value 'high'",
+        "reasoning_effort does not support the provided value 'high'",
+        "reasoning_effort does not support the specified value 'high'",
+        "reasoning_effort does not support the requested value 'high'",
+        "reasoning_effort does not support the input value 'high'",
+        "reasoning_effort does not accept the value 'high'",
+        "reasoning_effort does not accept this value 'high'",
+        "reasoning_effort does not accept the given value 'high'",
+        "this model does not support reasoning_effort value 'high'",
+        "this model does not support reasoning_effort value: 'high'",
+        "this model does not support reasoning_effort value='high'",
+        "this model does not support reasoning_effort value = 'high'",
+        "this model does not support reasoning_effort the value 'high'",
+        "this model does not support reasoning_effort this value 'high'",
+        "this model does not support reasoning_effort the given value 'high'",
+        "this model does not accept reasoning_effort value 'high'",
+        "reasoning_effort: 'high' is not an allowed value",
+        "reasoning_effort: 'high' is not an accepted value",
+        "reasoning_effort: 'high' is not a recognized value",
+        "reasoning_effort: 'high' is not a known value",
+        "reasoning_effort: 'high' is not in ['low', 'medium']",
+        "reasoning_effort: 'high' is not in ('low', 'medium')",
+        "reasoning_effort: 'high' is not in low, medium",
+        "'high' not in ['low', 'medium'] for reasoning_effort",
+        "reasoning_effort: invalid 'high'",
+        "reasoning_effort: unsupported 'high'",
+        "reasoning_effort: unknown 'high'",
+        "reasoning_effort: unrecognized 'high'",
+        "unknown reasoning_effort 'high'",
+        "unknown value 'high' for reasoning_effort",
+        "default is not supported for reasoning_effort",
+        "default is invalid for reasoning_effort",
+        "fast is not supported for reasoning_effort",
+        "standard is invalid for reasoning_effort"
+    ]
+
+    func testRound9FieldLevelRefusalsLatchOnceAndProbeRefuses() async {
+        for body in Self.round9FieldBodies {
+            StatefulRefusalURLProtocol.receivedBodies = []
+            // Stateful field-refusing server: refuses `reasoning_effort` for
+            // EVERY value, accepts omission.
+            StatefulRefusalURLProtocol.handler = { req in
+                if req["reasoning_effort"] != nil {
+                    let envelope: [String: Any] = [
+                        "error": ["message": body, "param": "reasoning_effort", "code": "invalid_request_error"]
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data(body.utf8)
+                    return (400, data)
+                }
+                return (200, StatefulRefusalURLProtocol.sseOK)
+            }
+            let host = "r9-field-\(UUID().uuidString).test"
+            let providerId = "r9-field-\(UUID().uuidString)"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, memory: memory, providerId: providerId)
+
+            let events1 = await runTurn(service, reasoningEffort: "high")
+            guard case .finished? = events1.last else {
+                XCTFail("expected field-refusal recovery on turn 1: \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 2, body)
+            XCTAssertFalse(
+                memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+                "process latch must close on field refusal: \(body)"
+            )
+            XCTAssertTrue(
+                CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+                "durable refusal must be written: \(body)"
+            )
+
+            // Turn 2 sends NO reasoning_effort (1 request).
+            StatefulRefusalURLProtocol.receivedBodies = []
+            let events2 = await runTurn(service, reasoningEffort: "high")
+            guard case .finished? = events2.last else {
+                XCTFail("expected turn 2 to succeed without reasoning_effort: \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 1, body)
+            XCTAssertNil(StatefulRefusalURLProtocol.receivedBodies[0]["reasoning_effort"], body)
+
+            // Probe with a pre-existing durable refusal + process latch in place:
+            // must return `.refused` and KEEP both latches (never `.accepted`).
+            memory.declineReasoningEffort(endpoint: endpoint(host: host), model: "m")
+            CloudReasoningPolicy.recordRefusal(model: "m", providerId: providerId)
+            let outcome = await service.probeReasoningLadder(model: "m")
+            XCTAssertEqual(outcome, .refused, "probe must refuse field-level body: \(body)")
+            CloudReasoningPolicy.applyProbeOutcome(
+                outcome,
+                model: "m",
+                providerId: providerId,
+                endpoint: endpoint(host: host),
+                memory: memory
+            )
+            XCTAssertFalse(
+                memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+                "probe must not release process latch: \(body)"
+            )
+            XCTAssertTrue(
+                CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+                "probe must not clear durable refusal: \(body)"
+            )
+            memory.reset()
+            CloudReasoningPolicy.clearProviderState(forProviderId: providerId)
+        }
+    }
+
+    func testRound9ValueLevelRefusalsNeverLatchAndProbeNeverRefuses() async {
+        for body in Self.round9ValueBodies {
+            // Pure classifier checks first.
+            XCTAssertTrue(CloudReasoningProbe.refusalIsAboutTheValue(body), "value-level: \(body)")
+            XCTAssertFalse(OpenAICloudChatService.recordsReasoningRefusal(body: body), "must never latch: \(body)")
+
+            // Stateful server: accepts low/medium/high, refuses ONLY high (sent high).
+            StatefulRefusalURLProtocol.receivedBodies = []
+            StatefulRefusalURLProtocol.handler = { req in
+                if let effort = req["reasoning_effort"] as? String {
+                    if effort == "high" {
+                        let envelope: [String: Any] = [
+                            "error": ["message": body, "param": "reasoning_effort", "code": "invalid_value"]
+                        ]
+                        let data = (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data(body.utf8)
+                        return (400, data)
+                    }
+                    if ["low", "medium"].contains(effort) {
+                        return (200, StatefulRefusalURLProtocol.sseOK)
+                    }
+                }
+                return (200, StatefulRefusalURLProtocol.sseOK)
+            }
+            let host = "r9-val-\(UUID().uuidString).test"
+            let providerId = "r9-val-\(UUID().uuidString)"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, memory: memory, providerId: providerId)
+
+            let events = await runTurn(service, reasoningEffort: "high")
+            guard case .finished? = events.last else {
+                XCTFail("expected value-refusal recovery: \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 2, body)
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies[0]["reasoning_effort"] as? String, "high", body)
+            XCTAssertTrue(
+                memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+                "process latch must stay open: \(body)"
+            )
+            XCTAssertFalse(
+                CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+                "durable refusal must never be written: \(body)"
+            )
+
+            // Subsequent turn with `low` succeeds in ONE request.
+            StatefulRefusalURLProtocol.receivedBodies = []
+            let second = await runTurn(service, reasoningEffort: "low")
+            guard case .finished? = second.last else {
+                XCTFail("expected subsequent low turn to succeed: \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 1, body)
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies[0]["reasoning_effort"] as? String, "low", body)
+
+            // Probe on a fresh model: must NOT return `.refused` or write any refusal.
+            let probeProvider = "r9-probe-\(UUID().uuidString)"
+            let probeMemory = CloudReasoningMemory()
+            let probeHost = "r9-probe-\(UUID().uuidString).test"
+            let probeService = makeService(host: probeHost, memory: probeMemory, providerId: probeProvider)
+            StatefulRefusalURLProtocol.handler = { _ in
+                let envelope: [String: Any] = [
+                    "error": ["message": body, "param": "reasoning_effort", "code": "invalid_value"]
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data(body.utf8)
+                return (400, data)
+            }
+            let outcome = await probeService.probeReasoningLadder(model: "m")
+            XCTAssertNotEqual(outcome, .refused, "probe must never refuse value-level body: \(body)")
+            CloudReasoningPolicy.applyProbeOutcome(
+                outcome,
+                model: "m",
+                providerId: probeProvider,
+                endpoint: endpoint(host: probeHost),
+                memory: probeMemory
+            )
+            XCTAssertTrue(
+                probeMemory.acceptsReasoningEffort(endpoint: endpoint(host: probeHost), model: "m"),
+                "probe outcome must keep process latch open: \(body)"
+            )
+            XCTAssertFalse(
+                CloudReasoningPolicy.refusedModels(forProviderId: probeProvider).contains("m"),
+                "probe outcome must not write durable refusal: \(body)"
+            )
+            memory.reset()
+            probeMemory.reset()
+            CloudReasoningPolicy.clearProviderState(forProviderId: providerId)
+            CloudReasoningPolicy.clearProviderState(forProviderId: probeProvider)
+        }
+    }
+
+    func testRound9RejectedValuesNeverPoisonParsedLadders() {
+        let bases = [
+            "reasoning_effort is not supported, value: turbo.",
+            "reasoning_effort is not supported, value=turbo.",
+            "reasoning_effort is not supported, actual: turbo.",
+            "reasoning_effort is not supported, value was turbo.",
+            "reasoning_effort is not supported when set to turbo.",
+            "reasoning_effort is invalid, but value was turbo.",
+            "reasoning_effort does not support the value 'turbo'.",
+            "this model does not support reasoning_effort value=turbo.",
+            "reasoning_effort: 'turbo' is not an allowed value.",
+            "reasoning_effort: 'turbo' is not in ['low', 'medium', 'turbo'].",
+            "reasoning_effort: invalid 'turbo'.",
+            "unknown reasoning_effort 'turbo'."
+        ]
+        for base in bases {
+            let body = base + " Supported values are: low, medium, turbo."
+            XCTAssertTrue(CloudReasoningProbe.refusalIsAboutTheValue(body), body)
+            XCTAssertEqual(CloudReasoningProbe.ladder(fromRefusalBody: body), ["low", "medium"], body)
+            XCTAssertEqual(CloudReasoningProbe.acceptedEfforts(fromRefusalBody: body), ["low", "medium"], body)
+        }
+    }
+
+    func testRound9SamplingSymbolicBoundsListsAndExpectedEquals() async {
+        // Symbolic bounds and multi-value lists retry ONCE with temperature omitted.
+        let omitBodies = [
+            "temperature <= 1",
+            "temperature ≤ 1",
+            "temperature < 1",
+            "temperature >= 0.5",
+            "temperature must be 1 or 2",
+            "temperature must be 0.7 or 0.6"
+        ]
+        for body in omitBodies {
+            XCTAssertTrue(
+                OpenAICloudChatService.shouldRetryWithAdjustedTemperature(status: 400, body: body, sentTemperature: 0.6),
+                "must retry once: \(body)"
+            )
+            XCTAssertNil(
+                OpenAICloudChatService.temperatureRetryValue(for: body, sentValue: 0.6),
+                "must omit rather than pick a bound/list endpoint: \(body)"
+            )
+
+            StatefulRefusalURLProtocol.receivedBodies = []
+            StatefulRefusalURLProtocol.handler = { req in
+                if req["temperature"] != nil {
+                    let envelope: [String: Any] = [
+                        "error": ["message": body, "param": "temperature", "code": "invalid_value"]
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data(body.utf8)
+                    return (400, data)
+                }
+                return (200, StatefulRefusalURLProtocol.sseOK)
+            }
+            let host = "r9-samp-\(UUID().uuidString).test"
+            let providerId = "r9-samp-\(UUID().uuidString)"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, memory: memory, providerId: providerId)
+            let events = await runTurn(service, temperature: 0.6)
+            guard case .finished? = events.last else {
+                XCTFail("expected omit-temperature recovery for \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 2, body)
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies[0]["temperature"] as? Double, 0.6, body)
+            XCTAssertNil(StatefulRefusalURLProtocol.receivedBodies[1]["temperature"], body)
+            memory.reset()
+            CloudReasoningPolicy.clearProviderState(forProviderId: providerId)
+        }
+
+        // `expected=1` / `expected = 1` on a fixed-at-1 server recovers with 1.
+        for body in ["temperature expected=1", "temperature expected = 1"] {
+            XCTAssertEqual(
+                OpenAICloudChatService.temperatureRetryValue(for: body, sentValue: 0.6),
+                1,
+                body
+            )
+            StatefulRefusalURLProtocol.receivedBodies = []
+            StatefulRefusalURLProtocol.handler = { req in
+                if (req["temperature"] as? Double) == 1 {
+                    return (200, StatefulRefusalURLProtocol.sseOK)
+                }
+                let envelope: [String: Any] = [
+                    "error": ["message": body, "param": "temperature", "code": "invalid_value"]
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data(body.utf8)
+                return (400, data)
+            }
+            let host = "r9-exp-\(UUID().uuidString).test"
+            let providerId = "r9-exp-\(UUID().uuidString)"
+            let memory = CloudReasoningMemory()
+            let service = makeService(host: host, memory: memory, providerId: providerId)
+            let events = await runTurn(service, temperature: 0.6)
+            guard case .finished? = events.last else {
+                XCTFail("expected fixed-at-1 recovery for \(body)")
+                continue
+            }
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies.count, 2, body)
+            XCTAssertEqual(StatefulRefusalURLProtocol.receivedBodies[1]["temperature"] as? Double, 1, body)
+            memory.reset()
+            CloudReasoningPolicy.clearProviderState(forProviderId: providerId)
+        }
+    }
+
 }

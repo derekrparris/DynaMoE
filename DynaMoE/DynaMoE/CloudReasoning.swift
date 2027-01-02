@@ -603,17 +603,24 @@ nonisolated public enum CloudReasoningProbe {
     static func rejectedValues(message: String, envelope: ErrorEnvelope?) -> Set<String> {
         var rejected: Set<String> = [sentinel]
         let sources = [message.lowercased()]
+        let fieldPat = fieldNamePattern
+        let valTok = valueTokenPattern
         let patterns = [
-            #"(?:input_value|value)\s*[:=]\s*['"`]([a-z][a-z0-9_-]*)['"`]"#,
+            #"(?:input_value|input\s+value|input|value)\s*[:=]\s*['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\bvalue\s+(?:was|is)\s+['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\b(?:actual|provided|given|sent|found|passed|supplied)\s*(?:[:=]|\s+(?:was|is))\s*['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\bbut\s+(?:value\s+)?(?:was|is|found)\s+['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\b(?:when|if)\s+set\s+to\s+['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\b(?:when|if)\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
             #"(?:invalid|unsupported)\s+value(?:\s+for\s+['"`]?reasoning[_ -]?effort['"`]?)?\s*[:=]?\s*['"`]?([a-z][a-z0-9_-]*)"#,
             #"reasoning[_ -]?effort['"`]?\s*=\s*['"`]?([a-z][a-z0-9_-]*)['"`]?(?!\s+is\s+(?:required|allowed|supported|expected))"#,
             #"reasoning[_ -]?effort['"`]?\s*[:=]?\s*(?:value\s*[:=]?\s*)?(?!is\b|are\b|was\b|not\b|cannot\b|must\b|should\b|does\b)['"`]?([a-z][a-z0-9_-]*)['"`]?\s+is\s+(?:not\s+(?:a\s+)?(?:valid|supported|allowed)|invalid|unsupported)"#,
             #"reasoning[_ -]?effort['"`]?\s+(?:value\s+)?(?:is|are)\s+(?:invalid|not\s+valid|unsupported|not\s+supported)\s*[:=]\s*['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
             #"(?:invalid|unsupported)\s+reasoning[_ -]?effort['"`]?\s*:\s*['"`]?([a-z][a-z0-9_-]*)"#,
             #"(?:does\s+not|doesn't)\s+(?:support|accept)\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
-            #"(?:is|are)\s+(?:not\s+supported|invalid)\s+for\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
-            #"\bgot\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
-            #"\breceived\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
+            #"(?:is|are)\s+(?:not\s+supported|invalid)\s+for\s+(?:(?:value|input(?:\s+value)?|input_value)\s*[:=]?\s*)?['"`]?([a-z][a-z0-9_-]*)['"`]?(?![a-z0-9_-])"#,
+            #"\bgot\s*[:=]?\s*['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
+            #"\breceived\s*[:=]?\s*['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
             #"\binstead\s+of\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
             #"\brather\s+than\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
             #",\s*not\s+['"`]?([a-z][a-z0-9_-]*)['"`]?"#,
@@ -626,7 +633,17 @@ nonisolated public enum CloudReasoningProbe {
             #"(?:cannot|can't|must\s+not|should\s+not)\s+be\s+set\s+to\s+([a-z][a-z0-9_-]*)\b"#,
             #"(?:cannot|can't|must\s+not|should\s+not)\s+be\s+(none|minimal|low|medium|high|xhigh|max)\b"#,
             #"not\s+(?:allowed|permitted)\s+to\s+be\s+['"`]([a-z][a-z0-9_-]*)['"`]"#,
-            #"not\s+(?:allowed|permitted)\s+to\s+be\s+(none|minimal|low|medium|high|xhigh|max)\b"#
+            #"not\s+(?:allowed|permitted)\s+to\s+be\s+(none|minimal|low|medium|high|xhigh|max)\b"#,
+            // Round 9 value-complaint shapes mirrored so ladders never fold
+            // the rejected value back into the retry/menu options.
+            fieldPat + #"\s+(?:does\s+not|doesn't)\s+(?:support|accept)\s+"# + valueNounPhrasePattern + #"\s*[:=]?\s*("# + valTok + #")"#,
+            #"(?:does\s+not|doesn't)\s+(?:support|accept)\s+['"`]?"# + fieldPat + #"['"`]?\s+"# + valueNounPhrasePattern + #"\s*[:=]?\s*("# + valTok + #")"#,
+            #"("# + valTok + #")\s+is\s+not\s+(?:an?\s+)?(?:allowed|accepted|recognized|known)\s+value\b"#,
+            #"("# + valTok + #")\s+(?:is\s+)?not\s+in\s+(?:[\[(]|['"`]|"# + plausibleBareEffortWordPattern + #")"#,
+            fieldPat + #"\s*[:=]\s*(?:invalid|unsupported|unknown|unrecognized)(?:\s+|[:=]\s*)("# + valTok + #")"#,
+            #"\b(?:unknown|unrecognized)\s+"# + fieldPat + #"\s+("# + valTok + #")"#,
+            #"\b(?:unknown|unrecognized)\s+value\s+("# + valTok + #")\s+for\s+['"`]?"# + fieldPat,
+            #"("# + valTok + #")\s+(?:is|are)\s+(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted)|unsupported|invalid)\b"#
         ]
         for source in sources {
             let nsRange = NSRange(source.startIndex..<source.endIndex, in: source)
@@ -634,8 +651,10 @@ nonisolated public enum CloudReasoningProbe {
                 guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
                 for match in regex.matches(in: source, range: nsRange) where match.numberOfRanges > 1 {
                     guard let range = Range(match.range(at: 1), in: source) else { continue }
-                    let word = String(source[range]).lowercased()
-                    if !isExcludedToken(word) {
+                    let word = String(source[range])
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'`"))
+                        .lowercased()
+                    if isRejectedValueCandidate(word) {
                         rejected.insert(word)
                     }
                 }
@@ -644,12 +663,21 @@ nonisolated public enum CloudReasoningProbe {
         if let envelope {
             for input in envelope.inputs {
                 let word = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if !word.isEmpty, !isExcludedToken(word) {
+                if !word.isEmpty, isRejectedValueCandidate(word) {
                     rejected.insert(word)
                 }
             }
         }
         return rejected
+    }
+
+    /// Whether a token extracted by rejection grammar is a plausible effort
+    /// value rather than a field spelling, scope noun (`streaming`, `tools`,
+    /// `max_tokens`), or prose connective.
+    private static func isRejectedValueCandidate(_ word: String) -> Bool {
+        guard !isExcludedToken(word) else { return false }
+        let scopePattern = "^(?:" + nonValueScopeAfterPrepositionPattern + "|" + fieldScopeAfterPrepositionPattern + ")$"
+        return word.range(of: scopePattern, options: .regularExpression) == nil
     }
 
     /// The ladder a refusal body names, or nil.
@@ -703,7 +731,21 @@ nonisolated public enum CloudReasoningProbe {
     /// `in streaming mode`, `with function calling`). Checked before reading a
     /// bare word after a preposition as an effort value.
     private static let nonValueScopeAfterPrepositionPattern =
-        #"(?:max\s+tokens?|max_tokens|max\s+completion\s+tokens?|max_completion_tokens|context\s+(?:length|window|limit)|input\s+(?:length|tokens?)|prompt\s+tokens?|temperature|top[_ -]?p|presence[_ -]?penalty|frequency[_ -]?penalty|penalties|sampling(?:\s+parameters?)?|parameters?|params?|headers?|requests?|responses?|messages?|prompts?|tools?|tool\s+(?:use|calling)|function\s+calling|streaming(?:\s+mode)?|stream(?:ing)?|batch(?:es|\s+api)?|json(?:\s+mode|\s+schema)?|structured\s+outputs?|response[_ -]?format|thinking(?:\s+mode|\s+budget)?|reasoning(?:\s+mode|\s+tokens?)?|enable[_ -]?thinking|system\s+(?:prompts?|messages?)|assistant\s+(?:messages?|prefill)|prefill(?:ing)?|vision|images?|audio|multimodal|embeddings?|logprobs?|logit[_ -]?bias|stop(?:\s+sequences?)?|seed|n|user|metadata|store|parallel[_ -]?tool[_ -]?calls|service[_ -]?tier|safety[_ -]?identifiers?|prediction|web[_ -]?search(?:[_ -]?options)?|modalities|audio|cache|prompt[_ -]?cache[_ -]?key|session(?:\s+affinity)?|rate\s+limits?|quotas?|billing|plans?|tiers?|accounts?|organizations?|workspaces?|regions?|deployments?|servers?|providers?|engines?|versions?|families|apis?|endpoints?|models?)\b"#
+        #"(?:max[\s_]+thinking[\s_]+tokens?|max[\s_]+tokens?|max[\s_]+completion[\s_]+tokens?|context[_ -]?(?:length|window|limit|size|range)|(?:input|prompt)[_ -]?(?:length|tokens?|limit)|sequence[_ -]?length|n_ctx|total[_ -]?tokens?|temperature|top[_ -]?p|presence[_ -]?penalty|frequency[_ -]?penalty|penalties|sampling(?:\s+parameters?)?|parameters?|params?|headers?|requests?|responses?|messages?|prompts?|tools?|tool[_ -]?(?:use|calling|calls?)|function[_ -]?calling|functions?|streaming(?:\s+mode)?|stream(?:ing)?|batch(?:es|\s+api)?|json(?:[_ -]?(?:mode|schema))?|structured[_ -]+outputs?|response[_ -]?format|thinking(?:\s+mode|\s+budget)?|thinking[_ .]budget(?:[_ .]tokens?)?|budget[_ ]tokens?|thinking[._ -]?type|extra[_ -]?body|reasoning(?:\s+mode|\s+tokens?)?|enable[_ -]?thinking|system\s+(?:prompts?|messages?)|assistant\s+(?:messages?|prefill)|prefill(?:ing)?|vision|images?|audio|multimodal|embeddings?|logprobs?|logit[_ -]?bias|stop(?:\s+sequences?)?|seed|n|user|metadata|store|parallel[_ -]?tool[_ -]?calls|service[_ -]?tier|safety[_ -]?identifiers?|prediction|web[_ -]?search(?:[_ -]?options)?|modalities|cache|prompt[_ -]?cache[_ -]?key|session(?:\s+affinity)?|rate\s+limits?|quotas?|billing|plans?|tiers?|accounts?|organizations?|workspaces?|regions?|deployments?|servers?|providers?|engines?|versions?|families|apis?|endpoints?|models?)\b"#
+
+    /// Scope clauses introduced by `when`/`if`/`during`/`without`/`while`
+    /// (`when streaming`, `when tools are enabled`, `if streaming is enabled`,
+    /// `during streaming`, `without thinking`). These describe WHEN the field
+    /// is refused, never a rejected effort value — unlike `when set to 'high'`
+    /// or `when 'high'`, which name a value condition.
+    private static var fieldScopeClausePattern: String {
+        #"(?:when|if|during|without|while)\s+(?:using\s+|the\s+)?(?:"# + nonValueScopeAfterPrepositionPattern + #"|"# + fieldScopeAfterPrepositionPattern + #")(?:\s+(?:is|are)\s+(?:enabled|used|active|on|present|set|specified|provided))?"#
+    }
+
+    /// Noun phrase referring to the rejected value itself (`value`, `the value`,
+    /// `this value`, `the given value`, `the provided value`, `the input value`).
+    private static let valueNounPhrasePattern =
+        #"(?:(?:the|this|that)\s+)?(?:(?:given|provided|specified|requested|input)\s+)?value\b"#
 
     /// Known non-canonical effort spellings providers use (`off`, `adaptive`,
     /// `turbo`, ...). Bare unquoted words after `for`/`with` or after
@@ -717,20 +759,20 @@ nonisolated public enum CloudReasoningProbe {
 
     private static var plausibleBareEffortWordPattern: String {
         let words = (CloudReasoningVocabulary.canonical + knownNonCanonicalEffortWords).map {
-            $0 == "max" ? #"max(?![\s_]+(?:tokens?|completion)\b)"# : NSRegularExpression.escapedPattern(for: $0)
+            $0 == "max" ? #"max(?![\s_]+(?:tokens?|completion|thinking)\b)"# : NSRegularExpression.escapedPattern(for: $0)
         }
         return #"(?:"# + words.joined(separator: "|") + #")\b"#
     }
 
     /// Value specification after `for`/`with` in `is not supported for X` /
-    /// `is invalid for X`: `value 'high'`, a quoted token (`'off'`, `'turbo'`),
-    /// or a plausible bare effort word (`off`, `adaptive`, `turbo`) that is
-    /// neither a scope phrase (`your model`, `streaming`, `tools`) nor a
-    /// parameter/feature noun (`max tokens`, `max_completion_tokens`,
-    /// `temperature`). Model ids with digits/hyphens (`deepseek-v4`) never
-    /// match the bare-word branch.
+    /// `is invalid for X`: `value 'high'`, `input 'high'`, `input value 'high'`,
+    /// `input_value 'high'`, a quoted token (`'off'`, `'turbo'`), or a plausible
+    /// bare effort word (`off`, `adaptive`, `turbo`) that is neither a scope
+    /// phrase (`your model`, `streaming`, `tools`) nor a parameter/feature noun
+    /// (`max tokens`, `max thinking tokens`, `temperature`). Model ids with
+    /// digits/hyphens (`deepseek-v4`) never match the bare-word branch.
     private static var valueAfterForWithPattern: String {
-        #"(?:value\s*[:=]?\s*['"`]?[a-z][a-z0-9_-]*['"`]?(?![a-z0-9_-])|['"`][a-z][a-z0-9_-]*['"`]|(?!"# + nonValueScopeAfterPrepositionPattern + #")"# + plausibleBareEffortWordPattern + #")"#
+        #"(?:(?:value|input(?:\s+value)?|input_value)\s*[:=]?\s*['"`]?[a-z][a-z0-9_-]*['"`]?(?![a-z0-9_-])|['"`][a-z][a-z0-9_-]*['"`]|(?!"# + nonValueScopeAfterPrepositionPattern + #")"# + plausibleBareEffortWordPattern + #")"#
     }
 
     /// A value token in a value-level complaint: a canonical rung, a known
@@ -738,13 +780,13 @@ nonisolated public enum CloudReasoningProbe {
     /// token (`'ultra'`), or a bare word that is not a preposition, article,
     /// field spelling, scope noun, or field-level verb (`used`, `enabled`,
     /// `specified`, `combined`, `passed`, `set`, `supported`, ...).
-    private static let effortWordAlternation = #"(?:none|minimal|low|medium|high|xhigh|max(?![\s_]+(?:tokens?|completion)\b)|adaptive|off|disabled|turbo|ultra|auto)"#
+    private static let effortWordAlternation = #"(?:none|minimal|low|medium|high|xhigh|max(?![\s_]+(?:tokens?|completion|thinking)\b)|adaptive|off|disabled|turbo|ultra|auto)"#
 
     private static var valueTokenPattern: String {
         let bareEffort = #"['"`]?"# + effortWordAlternation + #"\b['"`]?"#
         let quotedValue = #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]"#
-        let bareValueWord = #"(?!(?:for|with|on|in|by|from|to|the|a|an|this|these|those|all|any|models?|endpoints?|providers?|use|used|using|enable|enabled|disable|disabled|specify|specified|combine|combined|pass|passed|set|support|supported|supports|allow|allowed|allows|accept|accepted|accepts|permit|permitted|require|required|requires|expect|expected|expects|work|works|worked|apply|applied|applies|available|unavailable|compatible|incompatible|valid|invalid|string|integer|int|bool|boolean|number|float|literal|object|array|parameter|param|field|feature|option|options|value|values|max|tokens?|context|length|window|limit|temperature|top_p|top|presence_penalty|frequency_penalty|penalty|is|are|was|were|be|been|being|not|no|cannot|can't|must|should|may|might|will|would|shall|does|do|did)\b)(?!reasoning[_ -]?effort\b)(?!max[_\s])['"`]?[a-z][a-z0-9_-]*['"`]?"#
-        return #"(?:"# + bareEffort + #"|"# + quotedValue + #"|"# + bareValueWord + #")"#
+        let bareValueWord = #"(?!"# + nonValueScopeAfterPrepositionPattern + #")(?!(?:for|with|on|in|by|from|to|the|a|an|this|these|those|all|any|models?|endpoints?|providers?|use|used|using|enable|enabled|disable|disabled|specify|specified|combine|combined|pass|passed|set|support|supported|supports|allow|allowed|allows|accept|accepted|accepts|permit|permitted|require|required|requires|expect|expected|expects|work|works|worked|apply|applied|applies|available|unavailable|compatible|incompatible|valid|invalid|string|integer|int|bool|boolean|number|float|literal|object|array|parameter|param|field|feature|option|options|value|values|max|tokens?|context|length|window|limit|temperature|top_p|top|presence_penalty|frequency_penalty|penalty|is|are|was|were|be|been|being|not|no|cannot|can't|must|should|may|might|will|would|shall|does|do|did|when|if|during|without|while|but|instead|rather|input|request|errors?|message|given|provided|actual|supplied|sent|found|effort)\b)(?!reasoning[_ -]?effort\b)(?<!reasoning\s)(?<!reasoning_)(?<!reasoning-)(?!max[_\s])['"`]?[a-z][a-z0-9_-]*['"`]?"#
+        return #"(?<![a-z0-9_-])(?:"# + bareEffort + #"|"# + quotedValue + #"|"# + bareValueWord + #")"#
     }
 
     private static let fieldNamePattern = #"(?:reasoning[_ -]?effort|reasoningeffort)"#
@@ -755,11 +797,13 @@ nonisolated public enum CloudReasoningProbe {
     /// `is invalid. Expected: low, medium`, `is invalid. Only 'low' and
     /// 'medium' are supported`, `is not supported for off`, `reasoning_effort
     /// turbo is not supported`, `reasoning_effort value is invalid: ultra`,
-    /// `reasoning_effort does not accept 'high'`).
+    /// `reasoning_effort does not accept 'high'`, `Value: 'high'`,
+    /// `when set to 'high'`, `does not support the value 'high'`,
+    /// `'high' is not an allowed value`, `<field>: invalid 'high'`).
     private static func hasExplicitValueGrammar(_ lower: String) -> Bool {
         // Rejection trailers naming what was sent: `got 'high'`, `got: 'high'`,
-        // `(got 'high')`, `[got 'high']`, `received 'high'`.
-        let trailerPattern = #"[,;.(\[\-]\s*(?:got|received)\b|\(\s*(?:got|received)\b|\[\s*(?:got|received)\b|\binput\s+(?:was|is)\s+['"`]?[a-z0-9_-]+"#
+        // `(got 'high')`, `, but got 'high'`, `received 'high'`, `input was 'high'`.
+        let trailerPattern = #"[,;.(\[\-]\s*(?:but\s+)?(?:got|received)\b|\(\s*(?:got|received)\b|\[\s*(?:got|received)\b|\bbut\s+(?:got|received)\b|\binput\s+(?:was|is)\s+['"`]?[a-z0-9_-]+"#
         if lower.range(of: trailerPattern, options: .regularExpression) != nil {
             return true
         }
@@ -767,14 +811,32 @@ nonisolated public enum CloudReasoningProbe {
         if lower.range(of: #"input_value\s*[:=]"#, options: .regularExpression) != nil {
             return true
         }
+        // Value trailers naming the rejected value after `is invalid` /
+        // `is not supported` / `does not support`:
+        // `Value: 'high'`, `Input: 'high'`, `Input value: 'high'`, `Given: 'high'`,
+        // `value was 'high'`, `but value is 'high'`, `instead of 'high'`,
+        // `when set to 'high'`, `when 'high'`, `if set to turbo`.
+        let valueToken = valueTokenPattern
+        let bareOrQuotedEffort = #"(?:['"`][a-z][a-z0-9_-]*['"`]|"# + plausibleBareEffortWordPattern + #")"#
+        let valueTrailers = [
+            #"\b(?:value|input|input\s+value|actual|provided|given|sent|found|passed|supplied)\s*[:=]\s*"# + valueToken,
+            #"\bvalue\s+(?:was|is)\s+"# + valueToken,
+            #"\bbut\s+(?:value\s+(?:was|is)|was|is|found)\s+"# + valueToken,
+            #"\b(?:instead\s+of|rather\s+than)\s+"# + valueToken,
+            #"\b(?:when|if)\s+set\s+to\s+"# + bareOrQuotedEffort,
+            #"\b(?:when|if)\s+"# + bareOrQuotedEffort
+        ]
+        for pattern in valueTrailers where lower.range(of: pattern, options: .regularExpression) != nil {
+            return true
+        }
         // Value specification after `for`/`with` (`for off`, `for 'adaptive'`,
-        // `for value 'high'`, `with 'none'`) that is not a scope phrase.
-        // Strip scope prepositional phrases first (`for this model`, `for
-        // models with thinking`, `with tools`, `with max tokens`) so a `with`
-        // INSIDE a scope phrase is never read as `with <value>`.
+        // `for value 'high'`, `for input 'high'`, `with 'none'`) that is not a
+        // scope phrase. Strip scope prepositional phrases and `when`/`if`/
+        // `during`/`without` scope clauses first so a `with` INSIDE a scope
+        // phrase is never read as `with <value>`.
         var strippedScope = lower
         if let scopeRegex = try? NSRegularExpression(
-            pattern: #"\b(?:for|with|in)\s+(?:the\s+)?(?:"# + fieldScopeAfterPrepositionPattern + #"|"# + nonValueScopeAfterPrepositionPattern + #")"#
+            pattern: #"\b(?:for|with|in)\s+(?:the\s+)?(?:"# + fieldScopeAfterPrepositionPattern + #"|"# + nonValueScopeAfterPrepositionPattern + #")|\b"# + fieldScopeClausePattern
         ) {
             let nsRange = NSRange(strippedScope.startIndex..<strippedScope.endIndex, in: strippedScope)
             strippedScope = scopeRegex.stringByReplacingMatches(
@@ -790,39 +852,63 @@ nonisolated public enum CloudReasoningProbe {
         // Negated value (`cannot be 'high'`, `must not be 'none'`, `is not
         // allowed to be 'none'`) — ONLY canonical/known effort words or quoted
         // tokens, never `cannot be used/enabled/specified/combined/passed` and
-        // never `cannot be disabled` (thinking-only).
+        // never `cannot be disabled` (field-level unless thinking context).
         let negatedValue = #"(?:cannot|can't|must\s+not|should\s+not)\s+be\s+(?:set\s+to\s+)?(?!disabled\b)(?:['"`][a-z][a-z0-9_-]*['"`]|"# + plausibleBareEffortWordPattern + #")|not\s+(?:allowed|permitted)\s+to\s+be\s+(?:['"`][a-z][a-z0-9_-]*['"`]|"# + plausibleBareEffortWordPattern + #")"#
         if lower.range(of: negatedValue, options: .regularExpression) != nil,
            !lower.contains("cannot be disabled") && !lower.contains("can't be disabled") {
             return true
         }
         // Value-as-subject: `'high' is not supported` / `'high' is invalid` /
-        // `high is not a valid ...` / `<field> <value> is not supported` /
-        // `<field>: <value> is not supported` / `<field> value is invalid: <value>`.
-        let valueSubject = #"['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]\s*(?:,\s*which\s+)?is\s+(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted|one\s+of)|unsupported|invalid)|(?:none|minimal|low|medium|high|xhigh|max|off|adaptive|turbo|ultra)\s+is\s+not\s+(?:supported|a\s+valid|valid|allowed)|\bthe\s+value\s+['"`][a-z][a-z0-9_-]*['"`]\s+for\s+(?:reasoning[_ -]?effort)"#
+        // `<valueToken> is not supported` (bare canonical/known effort words
+        // like `default`/`fast`/`standard`, or non-scope bare words) /
+        // `<field> <value> is not supported` / `<field>: <value> is not supported`.
+        let valueSubject = #"(?:['"`](?!reasoning[_ -]?effort)[a-z][a-z0-9_-]*['"`]|"# + valueToken + #")\s*(?:,\s*which\s+)?is\s+(?:not\s+(?:an?\s+)?(?:supported|valid|allowed|permitted|accepted|recognized|known)(?:\s+value)?|unsupported|invalid)|\bthe\s+value\s+['"`][a-z][a-z0-9_-]*['"`]\s+for\s+(?:reasoning[_ -]?effort)"#
         if lower.range(of: valueSubject, options: .regularExpression) != nil {
             return true
         }
-        let fieldValueRejected = fieldNamePattern + #"\s*[:=]?\s*(?:value\s*[:=]?\s*)?"# + valueTokenPattern + #"\s+is\s+(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted)|unsupported|invalid|not\s+one\s+of)"#
+        let fieldValueRejected = fieldNamePattern + #"\s*[:=]?\s*(?:value\s*[:=]?\s*)?"# + valueToken + #"\s+is\s+(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted)|unsupported|invalid|not\s+one\s+of)"#
         if lower.range(of: fieldValueRejected, options: .regularExpression) != nil {
             return true
         }
-        // `<field> [value] is invalid/unsupported: <value>` (reusing
-        // `valueTokenPattern` rather than a narrow hardcoded list so `ultra`
-        // and other provider-specific words match).
-        let fieldInvalidColon = fieldNamePattern + #"\s+(?:value\s+)?(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+valid|unsupported|not\s+supported|not\s+allowed)\s*[:=]\s*"# + valueTokenPattern
-        if lower.range(of: fieldInvalidColon, options: .regularExpression) != nil {
+        // `<value> is not an allowed/accepted/recognized/known value` and
+        // `<value> (is) not in [...]` / `<value> is not in low, medium`.
+        let notAllowedValue = valueToken + #"\s+is\s+not\s+(?:an?\s+)?(?:allowed|accepted|recognized|known)\s+value\b"#
+        let notInList = valueToken + #"\s+(?:is\s+)?not\s+in\s+(?:[\[(]\s*['"`]?[a-z]|['"`][a-z]|"# + plausibleBareEffortWordPattern + #")"#
+        if lower.range(of: notAllowedValue, options: .regularExpression) != nil
+            || lower.range(of: notInList, options: .regularExpression) != nil {
+            return true
+        }
+        // `<field> [value] is invalid/unsupported: <value>` and
+        // `<field>: invalid/unsupported/unknown/unrecognized '<value>'`.
+        let fieldInvalidColon = fieldNamePattern + #"\s+(?:value\s+)?(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+valid|unsupported|not\s+supported|not\s+allowed)\s*[:=]\s*"# + valueToken
+        let fieldColonAdjective = fieldNamePattern + #"\s*[:=]\s*(?:invalid|unsupported|unknown|unrecognized)(?:\s+|[:=]\s*)"# + valueToken
+        if lower.range(of: fieldInvalidColon, options: .regularExpression) != nil
+            || lower.range(of: fieldColonAdjective, options: .regularExpression) != nil {
+            return true
+        }
+        // `unknown/unrecognized reasoning_effort '<value>'` and
+        // `unknown/unrecognized value '<value>' for reasoning_effort`.
+        let unknownFieldValue = #"\b(?:unknown|unrecognized)\s+"# + fieldNamePattern + #"\s+"# + valueToken
+        let unknownValueForField = #"\b(?:unknown|unrecognized)\s+value\s+"# + valueToken + #"\s+for\s+['"`]?"# + fieldNamePattern
+        if lower.range(of: unknownFieldValue, options: .regularExpression) != nil
+            || lower.range(of: unknownValueForField, options: .regularExpression) != nil {
             return true
         }
         // `<field> does not support/accept <value>` (field-first), requiring a
-        // value token after the verb — never `<field> does not support this model`.
-        let fieldDoesNotSupport = fieldNamePattern + #"\s+(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+(?:value\s*[:=]?\s*)?"# + valueTokenPattern
-        if lower.range(of: fieldDoesNotSupport, options: .regularExpression) != nil {
+        // value token after the verb — never `<field> does not support this
+        // model` / `streaming` / `tools` / `max thinking tokens`. Also covers
+        // `<field> does not support [the/this/given...] value '<value>'` and
+        // `<subject> does not support <field> [the...] value[:=] '<value>'`.
+        let doesNotSupportVerb = #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))"#
+        let fieldDoesNotSupport = fieldNamePattern + #"\s+"# + doesNotSupportVerb + #"\s+(?:"# + valueNounPhrasePattern + #"\s*[:=]?\s*)?"# + valueToken
+        let subjectDoesNotSupportFieldValue = doesNotSupportVerb + #"\s+['"`]?"# + fieldNamePattern + #"['"`]?\s*(?:"# + valueNounPhrasePattern + #"\s*[:=]?\s*|[:=]\s*)"# + valueToken
+        if lower.range(of: fieldDoesNotSupport, options: .regularExpression) != nil
+            || lower.range(of: subjectDoesNotSupportFieldValue, options: .regularExpression) != nil {
             return true
         }
         // `is invalid: high` / `is not supported: high` (colon followed by a
         // value token, not `:` introducing a list — lists are handled below).
-        let colonValue = #"(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+supported|unsupported|not\s+allowed)\s*[:=]\s*"# + valueTokenPattern
+        let colonValue = #"(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+supported|unsupported|not\s+allowed)\s*[:=]\s*"# + valueToken
         if lower.range(of: colonValue, options: .regularExpression) != nil {
             return true
         }
@@ -897,6 +983,12 @@ nonisolated public enum CloudReasoningProbe {
                     return true
                 }
             }
+            // Bare `<field> cannot be disabled` tells the caller the parameter
+            // cannot be turned off on this model — omitting it is the recovery.
+            // Only `thinking ... cannot be disabled` is about a value (`none`).
+            if lower.contains("cannot be disabled") || lower.contains("can't be disabled") {
+                return true
+            }
         }
 
         let valueAfterPrepositionGuard =
@@ -904,9 +996,11 @@ nonisolated public enum CloudReasoningProbe {
         // Trailers after `is not supported` / `is invalid` that indicate a
         // value complaint rather than a bare field refusal: `, got`, `(got`,
         // `; got`, `[got`, `, expected`, `. expected`, `. must be`, `. only`,
-        // `: 'high'`, `= 'high'`, `to be`.
+        // `: 'high'`, `= 'high'`, `to be`. Value-naming trailers (`value:`,
+        // `actual:`, `instead of`, `when set to`, `but got`) are already
+        // caught by `hasExplicitValueGrammar` above, and also guarded here.
         let valueTrailerGuard =
-            #"(?!\s*(?:to\s+be\b|:|=)|\s*[,;.(\[\-]\s*(?:got|received|expected|must|only|use|input|choose|allowed|options)\b|\s+(?:got|received)\b)"#
+            #"(?!\s*(?:to\s+be\b|:|=)|\s*[,;.(\[\-]\s*(?:got|received|expected|must|only|use|input|choose|allowed|options|value|actual|provided|given|but)\b|\s+(?:got|received|value|actual|provided|given|instead|rather|but)\b)"#
 
         for spelling in fieldSpellings {
             let escaped = NSRegularExpression.escapedPattern(for: spelling)
@@ -922,9 +1016,16 @@ nonisolated public enum CloudReasoningProbe {
             }
             // `does not support reasoning_effort` is a field refusal only when
             // no specific value or value trailer follows the field name.
-            let prepositionOnly = #"(?:for|with|on|in|by|from|to|the|a|an)\b"#
-            let modelRefusesPattern = #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept)|not\s+support)\s+['"`]?\#(escaped)\b(?!\s*[:=]\s*['"`]?\w|\s*[,;.(\[\-]|\s+['"`]?(?!\#(prepositionOnly))[a-z0-9_'"-]|\s+(?:for|with)\s+(?:the\s+)?(?!\#(Self.fieldScopeAfterPrepositionPattern)|\#(Self.nonValueScopeAfterPrepositionPattern))\#(Self.valueAfterForWithPattern))"#
+            let prepositionOnly = #"(?:for|with|on|in|by|from|to|the|a|an|when|if|during|without|while)\b"#
+            let modelRefusesPattern = #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept)|not\s+support)\s+['"`]?\#(escaped)\b(?!\s*[:=]\s*['"`]?\w|\s*[,;.(\[\-]|\s+['"`]?(?!\#(prepositionOnly))[a-z0-9_'"-]|\s+\#(Self.valueNounPhrasePattern)|\s+(?:for|with)\s+(?:the\s+)?(?!\#(Self.fieldScopeAfterPrepositionPattern)|\#(Self.nonValueScopeAfterPrepositionPattern))\#(Self.valueAfterForWithPattern))"#
             if lower.range(of: modelRefusesPattern, options: .regularExpression) != nil {
+                return true
+            }
+            // `<field> does not support/accept ...` that did not match value
+            // grammar above is refusing the field in a scope/feature context
+            // (`reasoning_effort does not support streaming/tools/response_format`).
+            let fieldDoesNotSupportScope = #"['"`]?\#(escaped)['"`]?\s+(?:does\s+not|doesn't)\s+(?:support|accept)\b"#
+            if lower.range(of: fieldDoesNotSupportScope, options: .regularExpression) != nil {
                 return true
             }
             // Field-level usage/compatibility prohibitions: `<field> cannot be
@@ -1033,7 +1134,7 @@ nonisolated public enum CloudReasoningProbe {
         let scopeAfterPrep = Self.fieldScopeAfterPrepositionPattern
         let valueAfterForWithToken = #"(?:the\s+)?(?!(?:"# + scopeAfterPrep + #"|"# + Self.nonValueScopeAfterPrepositionPattern + #"))"# + valueToken
         let fieldPat = Self.fieldNamePattern
-        let valueRejectedPred = #"(?:not\s+(?:a\s+)?(?:supported|valid|allowed|permitted)|unsupported|invalid|not\s+(?:a\s+)?valid|not\s+allowed|not\s+one\s+of|not\s+among)"#
+        let valueRejectedPred = #"(?:not\s+(?:a\s+|an\s+)?(?:supported|valid|allowed|permitted|accepted|recognized|known)|unsupported|invalid|not\s+allowed|not\s+one\s+of|not\s+among)"#
         let valuePatterns = [
             #"(?:must|should)\s+be\s+(?:one\s+of\s+(?:the\s+following\s+(?:values?\s*)?)?)?(?:either\s+|in\s+)?[:\[]?\s*"# + bareEffort,
             #"expected\s*(?:one\s+of\s*:?|:)\s*"# + bareEffort,
@@ -1049,8 +1150,8 @@ nonisolated public enum CloudReasoningProbe {
             fieldPat + #"\s+(?:value\s+)?(?:is|are)\s+(?:invalid|unrecognized|unknown|not\s+valid|unsupported|not\s+supported|not\s+allowed)\s*[:=]\s*"# + valueToken,
             #"(?:is|are)\s+(?:not\s+(?:supported|allowed|permitted)|unsupported)\s+(?:for|with)\s+"# + valueAfterForWithToken,
             #"(?:is|are)\s+not\s+(?:supported|allowed|permitted)\s*[:=]\s*"# + valueToken,
-            #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+['"`]?"# + fieldPat + #"['"`]?\s*[:=]?\s*"# + valueToken,
-            fieldPat + #"\s+(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+(?:value\s*[:=]?\s*)?"# + valueToken,
+            #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+['"`]?"# + fieldPat + #"['"`]?\s*(?:"# + Self.valueNounPhrasePattern + #"\s*[:=]?\s*|[:=]\s*)"# + valueToken,
+            fieldPat + #"\s+(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+(?:"# + Self.valueNounPhrasePattern + #"\s*[:=]?\s*)?"# + valueToken,
             #"(?:does\s+not\s+(?:support|accept)|doesn't\s+(?:support|accept))\s+['"`]?"# + fieldPat + #"['"`]?\s+(?:for|with)\s+"# + valueAfterForWithToken,
             #"(?:is|are)\s+(?:invalid|unrecognized|unknown)\s+(?:for|with)\s+"# + valueAfterForWithToken,
             // Negated values: only plausible effort words or quoted tokens
@@ -1095,10 +1196,10 @@ nonisolated public enum CloudReasoningProbe {
 
         if message.contains("thinking-only")
             || message.contains("thinking only")
-            || message.contains("cannot be disabled")
-            || message.contains("can't be disabled")
             || message.contains("disabling thinking")
-            || message.contains("cannot disable thinking") {
+            || message.contains("cannot disable thinking")
+            || ((message.contains("cannot be disabled") || message.contains("can't be disabled"))
+                && message.contains("thinking")) {
             return true
         }
 

@@ -1616,9 +1616,13 @@ public nonisolated enum CloudContextPolicy {
                 let afterDigitsEnd = lower.index(captured.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
                 let afterDigits = String(lower[captured.upperBound..<afterDigitsEnd])
 
-                let contextCueRegex = #"(?:context\s+length|context\s+window|context_length|context\s+range|context\s+limit|context_limit|context-limit)"#
-                let budgetCueRegex = #"(?:max_tokens|max_completion_tokens|output\s+tokens?|output\s+limit|max\s+output|completion\s+tokens?)"#
-                let inputCueRegex = #"(?:input\s+tokens?|prompt\s+tokens?|input\s+length|input_length|prompt\s+length|input_token|prompt_token)"#
+                let contextCueRegex = #"(?:context[_ -]?(?:length|window|range|limit|size)|sequence[_ -]?length|n_ctx)"#
+                // `completion tokens` alone is NOT a budget cue: `prompt +
+                // completion tokens cannot exceed N` bounds the SUM. Only
+                // `max completion tokens` / `completion token limit` (or
+                // `output tokens` / `max_tokens`) name an output budget.
+                let budgetCueRegex = #"(?:max_tokens|max_completion_tokens|max\s+completion\s+tokens?|output\s+tokens?|output\s+limit|max\s+output|completion\s+token\s+limit)"#
+                let inputCueRegex = #"(?:(?:input|prompt)[_ -]?(?:tokens?|length|limit))"#
 
                 // 1. A context cue before this number with no budget-field cue
                 // after it (`context limit: 5000 + 16384 > <N>`,
@@ -1638,33 +1642,25 @@ public nonisolated enum CloudContextPolicy {
                         continue
                     }
                 }
-                // 3. Sum arithmetic (`5000 + 16384 > <N>`, `prompt tokens plus
-                // max_tokens exceeds <N>`) bounds prompt + output together.
-                if !sentenceNamesOutput,
-                   beforeCaptured.range(of: #"\d[\d,]*\s*\+\s*(?:[a-z_]+\s+)*\d"#, options: .regularExpression) != nil
-                    || beforeCaptured.range(of: #"\+\s*(?:prompt|input)\b"#, options: .regularExpression) != nil
-                    || beforeCaptured.range(of: #"(?:prompt|input)\s+tokens?\s+plus\s+max"#, options: .regularExpression) != nil {
+                // 3. Sum / combined-token arithmetic (`5000 + 16384 > <N>`,
+                // `input + output tokens cannot exceed <N>`, `prompt +
+                // completion tokens cannot exceed <N>`, `total tokens cannot
+                // exceed <N>`, `input and output tokens must sum to at most <N>`)
+                // bounds prompt + output together, never `max_tokens` alone.
+                if CloudTurnFailure.namesCombinedTokenBound(sentence) {
                     continue
                 }
                 // 4. Appositive labels right after the number:
                 // `(context window)`, `(context limit)`, `for input tokens`.
                 let afterCombined = afterMatch + " " + afterDigits
-                if afterMatch.range(
-                    of: #"^\s*(?:\(\s*context\s+(?:window|length|limit)\s*\)|context\s+(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#,
-                    options: .regularExpression
-                ) != nil || afterDigits.range(
-                    of: #"^\s*(?:\(\s*context\s+(?:window|length|limit)\s*\)|context\s+(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#,
-                    options: .regularExpression
-                ) != nil {
+                let contextLabel = #"^\s*(?:\(\s*context[_ -]?(?:window|length|limit)\s*\)|context[_ -]?(?:window|length|limit)\b(?!\s*(?:is|=|:)))"#
+                if afterMatch.range(of: contextLabel, options: .regularExpression) != nil
+                    || afterDigits.range(of: contextLabel, options: .regularExpression) != nil {
                     continue
                 }
-                if afterDigits.range(
-                    of: #"^\s*(?:\(\s*(?:input|prompt)\s+tokens?\s*\)|(?:for|of)\s+(?:input|prompt)\s+tokens?\b)"#,
-                    options: .regularExpression
-                ) != nil || afterCombined.range(
-                    of: #"^\s*(?:\(\s*(?:input|prompt)\s+tokens?\s*\)|(?:for|of)\s+(?:input|prompt)\s+tokens?\b)"#,
-                    options: .regularExpression
-                ) != nil {
+                let inputLabel = #"^\s*(?:\(\s*(?:input|prompt)[_ -]?(?:tokens?|length)\s*\)|(?:for|of)\s+(?:input|prompt)[_ -]?(?:tokens?|length)\b)"#
+                if afterDigits.range(of: inputLabel, options: .regularExpression) != nil
+                    || afterCombined.range(of: inputLabel, options: .regularExpression) != nil {
                     continue
                 }
                 // 5. Whole-sentence context/input guard when the sentence is

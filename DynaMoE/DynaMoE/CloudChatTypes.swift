@@ -1132,6 +1132,8 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
         let markers = [
             "context_length", "context length", "maximum context", "context window",
             "context limit", "context_limit", "context-limit",
+            "context_window", "context-length", "context-window",
+            "context size", "context_size", "sequence length", "sequence_length", "n_ctx",
             "input length and max_tokens", "input length and max_completion_tokens",
             "input length and max tokens", "prompt tokens plus max_tokens",
             "input tokens plus max_tokens", "input tokens exceed", "prompt tokens exceed",
@@ -1139,7 +1141,14 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
             "prompt token limit", "too many tokens", "token limit", "prompt is too long",
             "input is too long", "input too long", "exceeds the maximum", "reduce the length"
         ]
-        return markers.contains { lower.contains($0) }
+        if markers.contains(where: { lower.contains($0) }) { return true }
+        // Combined prompt+output / total-token bounds and prompt-length /
+        // prompt-token bounds are context-window overflows: lowering
+        // `max_tokens` alone cannot fix a prompt that does not fit, whereas
+        // compacting history can.
+        if namesCombinedTokenBound(lower) { return true }
+        if namesInputScope(lower), hasTokenBoundMarker(lower) { return true }
+        return false
     }
 
     /// Whether a provider's 400/422 body is refusing the size of the REPLY
@@ -1165,8 +1174,10 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
     /// still be over the window on the retry, where the overflow path gets
     /// its turn. A body that only bounds the CONTEXT window, context limit, or context length
     /// ("context length must be between 1 and 32768 tokens", "input length and
-    /// max_tokens exceed context limit: ...") is NOT an output budget refusal:
-    /// its numbers describe the window or input budget, never an output cap.
+    /// max_tokens exceed context limit: ...") or bounds prompt+output together
+    /// ("input + output tokens cannot exceed 8192", "total tokens cannot exceed
+    /// 8192") is NOT an output budget refusal: its numbers describe the window
+    /// or combined token budget, never an output cap.
     public nonisolated static func indicatesOutputBudgetRejection(_ summary: String) -> Bool {
         let lower = summary.lowercased()
         let namesBudget = lower.contains("max_tokens")
@@ -1183,6 +1194,13 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
             || lower.contains("completion token")
         let namesField = lower.contains("max_tokens") || lower.contains("max_completion_tokens")
         if indicatesContextOverflow(lower), !namesOutputCap, !namesField { return false }
+
+        // Combined prompt+output / total-token bounds bound the SUM, never
+        // `max_tokens` alone — even when the sum names `output tokens` or
+        // `completion tokens` (`prompt + completion tokens cannot exceed N`).
+        if namesCombinedTokenBound(lower), !hasDirectMaxTokensBound(lower) {
+            return false
+        }
 
         // Context-window / context-length bounds are not output caps unless
         // the body either names an output cap explicitly or bounds
@@ -1208,34 +1226,70 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
 
     /// Whether `text` names a context-window / context-length / context-limit
     /// scope (`context limit` is Anthropic/vLLM's spelling in `input length
-    /// and max_tokens exceed context limit: ...`).
+    /// and max_tokens exceed context limit: ...`; also covers underscore and
+    /// hyphen spellings like `context_window` / `context-length`, plus
+    /// `context size`, `sequence length`, and `n_ctx`).
     nonisolated static func namesContextScope(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return lower.contains("context length")
-            || lower.contains("context window")
-            || lower.contains("context_length")
-            || lower.contains("context range")
-            || lower.contains("context limit")
-            || lower.contains("context_limit")
-            || lower.contains("context-limit")
-            || lower.contains("input length and max_tokens")
+        if lower.range(
+            of: #"\bcontext[_ -]?(?:length|window|limit|range|size)\b|\bsequence[_ -]?length\b|\bn_ctx\b"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        return lower.contains("input length and max_tokens")
             || lower.contains("input length and max_completion_tokens")
     }
 
-    /// Whether `text` names an input-token / prompt-token / input-length scope.
+    /// Whether `text` names an input-token / prompt-token / input-length /
+    /// input-limit scope in space, underscore, or hyphen spelling.
     nonisolated static func namesInputScope(_ text: String) -> Bool {
+        text.lowercased().range(
+            of: #"\b(?:input|prompt)[_ -]?(?:tokens?|length|limit)\b"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    /// Whether `text` bounds prompt + output TOGETHER (or total / combined
+    /// tokens) rather than `max_tokens` alone:
+    /// `input + output tokens`, `prompt + completion tokens`,
+    /// `input + max_tokens`, `input_tokens + max_tokens`,
+    /// `input and output tokens must sum to at most N`, `total tokens cannot
+    /// exceed N`, `combined input and max_tokens exceed N`, or numeric sum
+    /// arithmetic (`5000 + 16384 > 8192`, `input 5000 + max_tokens 16384 > 8192`).
+    nonisolated static func namesCombinedTokenBound(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return lower.contains("input tokens") || lower.contains("input token")
-            || lower.contains("prompt tokens") || lower.contains("prompt token")
-            || lower.contains("input length") || lower.contains("input_length")
-            || lower.contains("prompt length") || lower.contains("input_token")
-            || lower.contains("prompt_token")
+        let sumPatterns = [
+            // total tokens / total token count / total_tokens (never `total output tokens`)
+            #"\btotal[_ -]+(?:tokens?|token[_ -]+count)\b"#,
+            // combined input / combined prompt / combined tokens
+            #"\bcombined[_ -]+(?:input|prompt|tokens?)\b"#,
+            // input/prompt (+|plus|and) output/completion/max_tokens
+            #"\b(?:input|prompt)(?:[_ -]?(?:tokens?|length))?\s*(?:\+|plus)\s*(?:max[_ -]?(?:completion[_ -]?)?tokens?|output[_ -]?tokens?|completion[_ -]?tokens?)\b"#,
+            #"\b(?:max[_ -]?(?:completion[_ -]?)?tokens?|output[_ -]?tokens?|completion[_ -]?tokens?)\s*(?:\+|plus)\s*(?:input|prompt)\b"#,
+            // `input and output tokens must sum to ...` / `input and max_tokens ...`
+            #"\b(?:input|prompt)(?:[_ -]?(?:tokens?|length))?\s+and\s+(?:output|completion|max[_ -]?tokens?)\b[^.;\n]{0,40}?\b(?:sum|total|combined|together|fit\s+within)\b"#,
+            // numeric sum arithmetic: `5000 + 16384`, `input 5000 + max_tokens 16384`
+            #"\d[\d,]*\s*\+\s*(?:[a-z_]+\s+)*\d"#
+        ]
+        return sumPatterns.contains {
+            lower.range(of: $0, options: .regularExpression) != nil
+        }
+    }
+
+    private nonisolated static func hasTokenBoundMarker(_ lower: String) -> Bool {
+        let markers = [
+            "exceed", "at most", "at least", "maximum", "max ", "limit",
+            "<=", "≥", "≤", "<", ">", "too long", "too large", "between",
+            "range", "must be", "cannot", "sum"
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     /// Whether `lower` bounds `max_tokens` / `max_completion_tokens` directly
     /// by a number in a sentence/segment that is not about context length,
-    /// context window, context limit, or input/prompt tokens (so lowering the
-    /// reply budget is justified).
+    /// context window, context limit, input/prompt tokens, or a combined
+    /// prompt+output sum (so lowering the reply budget is justified).
     private nonisolated static func hasDirectMaxTokensBound(_ lower: String) -> Bool {
         let boundPattern = #"(?:max_tokens|max_completion_tokens)[^.;\n]{0,60}?(?:<=|≥|≤|>|<|at\s+most|up\s+to|less\s+than\s+\d|between\s+\d|range\s*\[\s*\d|limit\s+of\s+\d|maximum\s*:?\s*\d|max\s*:?\s*\d|too\s+large\s*:?\s*\d)"#
         guard let regex = try? NSRegularExpression(pattern: boundPattern) else { return false }
@@ -1257,6 +1311,11 @@ public nonisolated enum CloudTurnFailure: Equatable, Sendable, LocalizedError {
                 end = lower.index(after: end)
             }
             let sentence = String(lower[start..<end])
+            // A combined prompt+output sum in this sentence bounds the sum,
+            // never `max_tokens` alone — even if it says `output tokens`.
+            if namesCombinedTokenBound(sentence) {
+                continue
+            }
             let namesOutput = sentence.contains("output token")
                 || sentence.contains("max output")
                 || sentence.contains("maximum output")

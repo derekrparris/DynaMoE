@@ -4380,6 +4380,99 @@ final class CloudContextPolicyTests: XCTestCase {
         )
     }
 
+    func testContextWindowInputAndCombinedTokenBoundsAreNeverOutputCaps() async throws {
+        let contextWindowBodies = [
+            "context_window must be between 1 and 8192 (max_tokens 16384)",
+            "context-length must be between 1 and 8192 (max_tokens 16384)",
+            "context-window must be between 1 and 8192 (max_tokens 16384)",
+            "max_tokens is too large: context_window maximum: 8192",
+            "max_tokens is too large: context_window must be <= 8192",
+            "max_tokens is too large: context_window range [1, 8192]",
+            "max_tokens is too large: context-length maximum: 8192",
+            "max_tokens is too large: context_window exceeded: 9000 > 8192"
+        ]
+        let inputHyphenBodies = [
+            "input-length must be at most 8192 (max_tokens 16384)",
+            "input-length exceeds 8192 (max_tokens=16384)",
+            "max_tokens is too large: input-length maximum: 8192",
+            "max_tokens is too large: input-tokens maximum: 8192",
+            "input-tokens must be at most 8192 (max_tokens 16384)"
+        ]
+        let combinedBodies = [
+            "max_tokens is too large: total tokens cannot exceed 8192",
+            "max_tokens is too large: total token count cannot exceed 8192",
+            "max_tokens is too large: input + output tokens cannot exceed 8192",
+            "max_tokens is too large: prompt + completion tokens cannot exceed 8192",
+            "max_tokens is too large: input tokens + output tokens cannot exceed 8192",
+            "max_tokens is too large: input and output tokens must sum to at most 8192",
+            "max_tokens is too large: input + max_tokens must be <= 8192",
+            "max_tokens is too large: combined input and max_tokens exceed 8192",
+            "max_tokens is too large: 5000 + 16384 > 8192",
+            "max_tokens is too large: 5000+16384>8192",
+            "max_tokens is too large: input 5000 + max_tokens 16384 > 8192"
+        ]
+        let contextSizeBodies = [
+            "max_tokens exceeds context size of 8192",
+            "max_tokens exceeds sequence length limit of 8192",
+            "max_tokens exceeds n_ctx of 8192",
+            "max_tokens exceeds input limit of 8192",
+            "max_tokens exceeds prompt limit of 8192"
+        ]
+        let allBodies = contextWindowBodies + inputHyphenBodies + combinedBodies + contextSizeBodies
+        let current = CloudContextPolicy.replyBudgetResolution(requested: 25_600, window: 128_000)
+        for body in allBodies {
+            XCTAssertTrue(CloudTurnFailure.indicatesContextOverflow(body), "context/sum overflow: \(body)")
+            XCTAssertFalse(CloudTurnFailure.indicatesOutputBudgetRejection(body), "not an output budget refusal: \(body)")
+            XCTAssertNil(CloudContextPolicy.publishedOutputLimit(in: body), "never extract output cap: \(body)")
+            XCTAssertNil(
+                CloudContextPolicy.summaryBudgetRecovery(afterRejectionOf: 16_384, window: 128_000, outputLimit: nil, body: body),
+                "summaryBudgetRecovery must be nil: \(body)"
+            )
+            XCTAssertNil(
+                CloudContextPolicy.replyBudgetRecovery(afterRejectionOf: current, body: body),
+                "replyBudgetRecovery must be nil: \(body)"
+            )
+
+            var state = CloudSummarizerRunState(knownOutputLimit: nil)
+            var attempts: [Int] = []
+            var persisted: [Int] = []
+            do {
+                _ = try await CloudSummarizerAttemptRunner.run(
+                    initialBudget: CloudSummarizerBudget(window: 128_000),
+                    window: 128_000,
+                    estimatedPromptTokens: 5_000,
+                    pricing: nil,
+                    state: &state,
+                    isConversationLive: { true },
+                    persistOutputLimit: { persisted.append($0) },
+                    complete: { budget, receipt in
+                        attempts.append(budget.maxTokens)
+                        receipt.record(spent: false)
+                        throw CloudTurnFailure.httpStatus(code: 400, summary: body)
+                    }
+                )
+                XCTFail("expected context/sum refusal to throw without budget retry: \(body)")
+            } catch {
+                // Expected: overflow, never an output-budget retry.
+            }
+            XCTAssertEqual(attempts.count, 1, "must not burn budget retries: \(body)")
+            XCTAssertEqual(persisted, [], "must never persist context/sum limit as maxOutput: \(body)")
+            XCTAssertNil(state.knownOutputLimit, body)
+        }
+
+        // Genuine output-cap bodies still classify as output-budget refusals and
+        // still yield their named output cap.
+        let genuineCaps: [(String, Int)] = [
+            ("max_tokens must be at most 8192", 8_192),
+            ("max_tokens: 200000 > 64000", 64_000),
+            ("max_tokens must be between 1 and 32768", 32_768)
+        ]
+        for (body, expected) in genuineCaps {
+            XCTAssertTrue(CloudTurnFailure.indicatesOutputBudgetRejection(body), body)
+            XCTAssertEqual(CloudContextPolicy.publishedOutputLimit(in: body), expected, body)
+        }
+    }
+
     func testWindowOverridesTolerateThousandsSeparatorsAndPruneCleanly() {
         let defaults = scratchDefaults()
         let key = CloudContextPolicy.defaultsKey(for: "p")
