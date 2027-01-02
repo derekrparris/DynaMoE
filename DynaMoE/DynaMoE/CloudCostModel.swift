@@ -1540,19 +1540,29 @@ public nonisolated enum CloudContextPolicy {
         // mention in its surrounding clause (patterns that already name
         // `max_tokens` or `output tokens` themselves pass `false`).
         let patterns: [(pattern: String, needsFieldInScope: Bool)] = [
-            (#"(?:max_tokens|max_completion_tokens)[^\n]{0,80}>\s*(\d[\d,]*)"#, false),
-            (#"(?:at most|up to|cannot exceed|not exceed|exceed(?:s|ing)?|less than(?: or equal to)?|limited\s+to|capped\s+at|<=|≤)\s*(\d[\d,]*)"#, true),
+            // `X > N` comparisons always capture N (the right-hand side, the
+            // cap), never X (the rejected value sent).
+            (#"(?:max_tokens|max_completion_tokens|output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)[^0-9\n()]{0,40}?\d[\d,]*(?:\s+tokens?)?\s*>\s*(\d[\d,]*)"#, false),
+            (#"(?:max_tokens|max_completion_tokens)[^.;\n()]{0,80}?>\s*(\d[\d,]*)"#, false),
+            (#"(?:at most|up to|cannot exceed|not exceed|exceed(?:s|ing)?|less than(?: or equal to)?|(?:cannot|can't|must\s+not|may\s+not)\s+be\s+greater\s+than|not\s+greater\s+than|no\s+more\s+than|limited\s+to|capped\s+at|<=|≤|<)\s*(\d[\d,]*)"#, true),
             (#"exceed(?:s|ing)?\s+(?:the\s+)?(?:limit|maximum|max)(?:\s+of)?\s+(\d[\d,]*)"#, true),
             (#"(?:valid\s+)?range[^0-9]{0,40}?\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, true),
+            (#"(?:in|within)\s*\[\s*\d[\d,]*\s*,\s*(\d[\d,]*)"#, true),
             (#"between\s+\d[\d,]*\s+and\s+(\d[\d,]*)"#, true),
             (#"(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output\s+)?tokens?[^0-9]{0,40}?(\d[\d,]*)"#, true),
             (#"(?:maximum|max)\s+of\s+(\d[\d,]*)\s*(?:output\s+)?tokens?"#, true),
             (#"(?:maximum|max)\s+(?:allowed|supported|permitted)\s+(?:is\s+|:?\s*)(\d[\d,]*)"#, true),
             (#"supports\s+(?:up\s+to\s+|a\s+maximum\s+of\s+)?(\d[\d,]*)\s+output\s+tokens?"#, false),
-            (#"maximum\s*:\s*(\d[\d,]*)"#, true),
-            (#"(?:output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)[^0-9]{0,40}?(\d[\d,]*)"#, false)
+            (#"(?:maximum|max|limit)\s*(?:[:=]|is\b)\s*(\d[\d,]*)"#, true),
+            // Require `:`/`=`/`is`/`of` after the label so `Output token limit
+            // exceeded: 16384 > 8192` never bridges `exceeded:` into 16384
+            // (handled by the `X > N` comparison rule above).
+            (#"(?:output\s+token\s+limit|output\s+limit|max(?:imum)?\s+output(?:\s+tokens?)?)\s*(?:[:=]|is\b|of\b)\s*(\d[\d,]*)"#, false)
         ]
-        let lower = summary.lowercased()
+        // Match on extracted message text (`error.message` / `detail[].msg`)
+        // when `summary` is a JSON envelope so `"param":"max_tokens"` or `loc`
+        // strings and JSON key order never create cross-key matches.
+        let lower = CloudTurnFailure.refusalMessageText(summary).lowercased()
         let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
 
         func isNonDecimalPeriod(_ text: String, at index: String.Index) -> Bool {
@@ -1597,13 +1607,6 @@ public nonisolated enum CloudContextPolicy {
                     }
                     sentenceEnd = lower.index(after: sentenceEnd)
                 }
-                let sentence = String(lower[sentenceStart..<sentenceEnd])
-                let sentenceNamesContext = CloudTurnFailure.namesContextScope(sentence)
-                let sentenceNamesInput = CloudTurnFailure.namesInputScope(sentence)
-                let sentenceNamesOutput = sentence.contains("output token")
-                    || sentence.contains("max output")
-                    || sentence.contains("maximum output")
-                    || sentence.contains("output limit")
 
                 // Text in THIS sentence before the captured number (not just
                 // before the whole regex match — `max_tokens ... > N` spans
@@ -1615,6 +1618,13 @@ public nonisolated enum CloudContextPolicy {
                 // like `max_tokens ... > N` whose match ends at the digits).
                 let afterDigitsEnd = lower.index(captured.upperBound, offsetBy: 40, limitedBy: sentenceEnd) ?? sentenceEnd
                 let afterDigits = String(lower[captured.upperBound..<afterDigitsEnd])
+                // A bare `(context window)` / `(context length)` label right
+                // after the number labels THAT number as the context limit
+                // (`limit of 8192 (context window)`), even when the sentence
+                // also names `max_tokens` earlier.
+                if CloudTurnFailure.startsWithBareContextLabel(afterDigits) {
+                    continue
+                }
 
                 let contextCueRegex = #"(?:context[_ -]?(?:length|window|range|limit|size)|sequence[_ -]?length|n_ctx)"#
                 // `completion tokens` alone is NOT a budget cue: `prompt +
@@ -1647,7 +1657,17 @@ public nonisolated enum CloudContextPolicy {
                 // completion tokens cannot exceed <N>`, `total tokens cannot
                 // exceed <N>`, `input and output tokens must sum to at most <N>`)
                 // bounds prompt + output together, never `max_tokens` alone.
-                if CloudTurnFailure.namesCombinedTokenBound(sentence) {
+                // Evaluate combined-sum scope in the bound clause containing
+                // this match (splitting parentheticals too), so a trailing
+                // parenthetical like `(total tokens ... cannot exceed N)` after
+                // a direct `max_tokens must be at most M` cap does not hide M,
+                // while a real sum bound in the same clause is still skipped.
+                let localClauseRange = CloudTurnFailure.boundClauseRange(
+                    containing: matchRange,
+                    in: lower
+                )
+                let localClause = String(lower[localClauseRange])
+                if CloudTurnFailure.namesCombinedTokenBound(localClause) {
                     continue
                 }
                 // 4. Appositive labels right after the number:
@@ -1663,41 +1683,33 @@ public nonisolated enum CloudContextPolicy {
                     || afterCombined.range(of: inputLabel, options: .regularExpression) != nil {
                     continue
                 }
-                // 5. Whole-sentence context/input guard when the sentence is
-                // about context or input tokens and names no output cap: only
-                // allow a match explicitly tied to a budget field right before
-                // the number (handled by cues 1 & 2 above for generic patterns).
-                if (sentenceNamesContext || sentenceNamesInput) && !sentenceNamesOutput && entry.needsFieldInScope {
-                    let nearBefore = String(beforeCaptured.suffix(60))
-                    if nearBefore.range(of: budgetCueRegex, options: .regularExpression) == nil {
+                // 5. Context/input guard scoped to the bound clause containing
+                // this match (splitting parentheticals too): a parenthetical
+                // like `(context window is 32768)` or `(input tokens max 24576)`
+                // after a direct `max_tokens must be at most 8192` cap is its
+                // own clause and never disqualifies the cap. Within the match's
+                // own clause, a context/input scope with no output cap and no
+                // budget-field cue before the number is not an output cap.
+                let guardClause = String(lower[localClauseRange])
+                let guardNamesContext = CloudTurnFailure.namesContextScope(guardClause)
+                let guardNamesInput = CloudTurnFailure.namesInputScope(guardClause)
+                let guardNamesOutput = guardClause.contains("output token")
+                    || guardClause.contains("max output")
+                    || guardClause.contains("maximum output")
+                    || guardClause.contains("output limit")
+                if (guardNamesContext || guardNamesInput) && !guardNamesOutput {
+                    let clauseBeforeCaptured = String(lower[localClauseRange.lowerBound..<captured.lowerBound])
+                    if clauseBeforeCaptured.range(of: budgetCueRegex, options: .regularExpression) == nil {
                         continue
                     }
                 }
 
                 if entry.needsFieldInScope {
-                    var scopeStart = matchRange.lowerBound
-                    var backSteps = 0
-                    while scopeStart > lower.startIndex && backSteps < 160 {
-                        let prev = lower.index(before: scopeStart)
-                        if lower[prev] == ";" || lower[prev] == "\n"
-                            || (lower[prev] == "." && isNonDecimalPeriod(lower, at: prev)) {
-                            break
-                        }
-                        scopeStart = prev
-                        backSteps += 1
-                    }
-                    var scopeEnd = matchRange.upperBound
-                    var forwardSteps = 0
-                    while scopeEnd < lower.endIndex && forwardSteps < 40 {
-                        let ch = lower[scopeEnd]
-                        if ch == ";" || ch == "\n"
-                            || (ch == "." && isNonDecimalPeriod(lower, at: scopeEnd)) {
-                            break
-                        }
-                        scopeEnd = lower.index(after: scopeEnd)
-                        forwardSteps += 1
-                    }
-                    let scope = String(lower[scopeStart..<scopeEnd])
+                    // Scope `needsFieldInScope` to the bound clause containing
+                    // this match (splitting parentheticals) so a parenthetical
+                    // like `(context window is 32768)` after `max_tokens must
+                    // be at most 8192` never supplies or steals the field cue.
+                    let scope = String(lower[localClauseRange])
                     var namesBudgetField = scope.range(of: budgetCueRegex, options: .regularExpression) != nil
                     if !namesBudgetField {
                         // Bare numeric continuation of a preceding `max_tokens`
@@ -1706,7 +1718,7 @@ public nonisolated enum CloudContextPolicy {
                         // no scope noun of its own. A new subject (`Prompt
                         // tokens > N`, `Maximum tokens: N`) does NOT qualify.
                         let isBareContinuation = scope.range(
-                            of: #"^\s*(?:current\s+value\s*[:=]?\s*\d[\d,]*\s*,\s*)?(?:maximum|max|limit)\s*[:=]"#,
+                            of: #"^\s*(?:current\s+value\s*[:=]?\s*\d[\d,]*\s*,\s*)?(?:maximum(?:\s+allowed)?|max|limit)\s*(?:[:=]|is\b)"#,
                             options: .regularExpression
                         ) != nil
                         if isBareContinuation, sentenceStart > lower.startIndex {

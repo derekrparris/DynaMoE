@@ -803,7 +803,13 @@ nonisolated public enum CloudReasoningProbe {
     private static func hasExplicitValueGrammar(_ lower: String) -> Bool {
         // Rejection trailers naming what was sent: `got 'high'`, `got: 'high'`,
         // `(got 'high')`, `, but got 'high'`, `received 'high'`, `input was 'high'`.
-        let trailerPattern = #"[,;.(\[\-]\s*(?:but\s+)?(?:got|received)\b|\(\s*(?:got|received)\b|\[\s*(?:got|received)\b|\bbut\s+(?:got|received)\b|\binput\s+(?:was|is)\s+['"`]?[a-z0-9_-]+"#
+        // `got`/`received` value trailers with optional `:`/`=` and optional
+        // leading punctuation/whitespace/dash, before OR after the field name
+        // (`reasoning_effort: got 'high'`, `got 'high' for reasoning_effort`,
+        // `<field> is not supported got 'high'`). Never matches prose like
+        // `got rejected` / `got ignored` / `got an error`.
+        let nonValueAfterTrailerVerb = #"(?!reject(?:ed|s|ion)?\b|ignor(?:e|ed|es)\b|omit(?:ted)?\b|drop(?:ped)?\b|missing\b|absent\b|empty\b|null\b|nil\b|wrong\b|bad\b|invalid\b|unsupported\b|unknown\b|unrecognized\b|error\b|errors\b|exception\b|failed\b|failure\b)"#
+        let trailerPattern = #"\b(?:got|received)\b\s*[:=]?\s*"# + nonValueAfterTrailerVerb + #"(?:['"`][a-z0-9_-]+['"`]|['"`]?[a-z_][a-z0-9_-]*\b)|\binput\s+(?:was|is)\s+['"`]?[a-z0-9_-]+"#
         if lower.range(of: trailerPattern, options: .regularExpression) != nil {
             return true
         }
@@ -820,6 +826,7 @@ nonisolated public enum CloudReasoningProbe {
         let bareOrQuotedEffort = #"(?:['"`][a-z][a-z0-9_-]*['"`]|"# + plausibleBareEffortWordPattern + #")"#
         let valueTrailers = [
             #"\b(?:value|input|input\s+value|actual|provided|given|sent|found|passed|supplied)\s*[:=]\s*"# + valueToken,
+            #"\b(?:value|input\s+value)\s+"# + bareOrQuotedEffort,
             #"\bvalue\s+(?:was|is)\s+"# + valueToken,
             #"\bbut\s+(?:value\s+(?:was|is)|was|is|found)\s+"# + valueToken,
             #"\b(?:instead\s+of|rather\s+than)\s+"# + valueToken,
@@ -1000,7 +1007,7 @@ nonisolated public enum CloudReasoningProbe {
         // `actual:`, `instead of`, `when set to`, `but got`) are already
         // caught by `hasExplicitValueGrammar` above, and also guarded here.
         let valueTrailerGuard =
-            #"(?!\s*(?:to\s+be\b|:|=)|\s*[,;.(\[\-]\s*(?:got|received|expected|must|only|use|input|choose|allowed|options|value|actual|provided|given|but)\b|\s+(?:got|received|value|actual|provided|given|instead|rather|but)\b)"#
+            #"(?!\s*(?:to\s+be\b|:|=)|\s*[,;.(\[\-]\s*(?:got|received|expected|must|only|use|input|choose|allowed|options|value|actual|provided|given|but)\b|\s*[:=]\s*(?:got|received|value|actual|provided|given|input)\b|\s+(?:got|received|value|actual|provided|given|instead|rather|but)\b)"#
 
         for spelling in fieldSpellings {
             let escaped = NSRegularExpression.escapedPattern(for: spelling)
@@ -1163,7 +1170,9 @@ nonisolated public enum CloudReasoningProbe {
             #"not\s+(?:allowed|permitted)\s*:\s*"# + valueToken,
             #"(?:the\s+)?value\s+(?:of|for)\s+['"`]?(?:reasoning[_ -]?effort|reasoningeffort)['"`]?\s+is\s+(?:not\s+(?:a\s+)?valid|invalid|unsupported|not\s+supported)\b"#,
             #"\bthe\s+value\s+['"`][a-z][a-z0-9_-]*['"`]\s+for\s+(?:reasoning[_ -]?effort|reasoningeffort)\s+is\s+(?:not\s+(?:a\s+)?(?:valid|supported)|invalid|unsupported)"#,
-            #"\binput\s+(?:was|is)\s+['"`][a-z][a-z0-9_-]*['"`]"#
+            #"\binput\s+(?:was|is)\s+['"`][a-z][a-z0-9_-]*['"`]"#,
+            #"\b(?:got|received)\s*[:=]?\s*['"`][a-z0-9_-]+['"`]"#,
+            #"\b(?:got|received)\s*[:=]?\s*(?!reject|ignor|omit|drop|missing|absent|empty|null|nil\b|wrong|bad|invalid|unsupported|unknown|error)[a-z][a-z0-9_-]*\b"#
         ]
         for pattern in valuePatterns {
             if message.range(of: pattern, options: .regularExpression) != nil { return true }
